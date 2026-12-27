@@ -33,25 +33,28 @@ echo "-- ldd (d3dview)"
 ldd "${GUI}" || true
 
 mkdir -p "${WORK}/home" "${WORK}/cfg" "${WORK}/data" "${WORK}/out"
-CLEAN_ENV=(env -i "HOME=${WORK}/home" "PATH=/usr/bin:/bin" "XDG_CONFIG_HOME=${WORK}/cfg"
+# CLI checks run with a truly headless minimal environment (no display, no Cargo in PATH).
+CLI_ENV=(env -i "HOME=${WORK}/home" "PATH=/usr/bin:/bin" "XDG_CONFIG_HOME=${WORK}/cfg"
   "XDG_DATA_HOME=${WORK}/data" "DISPLAY=" "WAYLAND_DISPLAY=")
-if [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]]; then
-  # preserve the real display only for the optional GUI smoke below
-  CLEAN_ENV=("${CLEAN_ENV[@]}" "WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}" "DISPLAY=${DISPLAY:-}")
+
+echo "-- clean environment check: no cargo/dev tools on PATH"
+if "${CLI_ENV[@]}" sh -c 'command -v cargo >/dev/null 2>&1'; then
+  echo "unexpected: cargo visible in clean PATH" >&2; exit 1
 fi
 
-echo "-- version"
-"${CLEAN_ENV[@]}" "${CLI}" --version
-"${CLEAN_ENV[@]}" "${CLI}" --json self-check | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['ok'], d; print('self-check ok, netcdf:', d.get('netcdf'))"
+echo "-- version / help"
+"${CLI_ENV[@]}" "${CLI}" --version
+"${CLI_ENV[@]}" "${CLI}" --help >/dev/null
+"${CLI_ENV[@]}" "${CLI}" --json self-check | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['ok'], d; print('self-check ok, netcdf:', d.get('netcdf'))"
 
 echo "-- headless inspect"
-"${CLEAN_ENV[@]}" "${CLI}" --json --no-timing inspect "${TINY}" \
+"${CLI_ENV[@]}" "${CLI}" --json --no-timing inspect "${TINY}" \
   | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['ok'] and d['counts']['faces']==4, d; print('inspect ok:', d['counts'])"
 
 echo "-- headless CPU render (no display)"
-"${CLEAN_ENV[@]}" "${CLI}" --json --no-timing --backend cpu render "${TINY}" \
+"${CLI_ENV[@]}" "${CLI}" --json --no-timing --backend cpu render "${TINY}" \
   -o "${WORK}/out/tiny1.png" --width 320 --height 240 --colorbar > "${WORK}/out/r1.json"
-"${CLEAN_ENV[@]}" "${CLI}" --json --no-timing --backend cpu render "${TINY}" \
+"${CLI_ENV[@]}" "${CLI}" --json --no-timing --backend cpu render "${TINY}" \
   -o "${WORK}/out/tiny2.png" --width 320 --height 240 --colorbar > "${WORK}/out/r2.json"
 python3 - "${WORK}/out" <<'PY'
 import json, sys, pathlib
@@ -65,12 +68,12 @@ print("render deterministic:", a["pixel_hash"], "adapter:", a["adapter"]["name"]
 PY
 
 echo "-- workspace create → render round-trip"
-"${CLEAN_ENV[@]}" "${CLI}" --json workspace create "${WORK}/out/demo.d3dv.json" >/dev/null
-"${CLEAN_ENV[@]}" "${CLI}" --json workspace add-layer "${WORK}/out/demo.d3dv.json" \
+"${CLI_ENV[@]}" "${CLI}" --json workspace create "${WORK}/out/demo.d3dv.json" >/dev/null
+"${CLI_ENV[@]}" "${CLI}" --json workspace add-layer "${WORK}/out/demo.d3dv.json" \
   --id bathy --name Bathymetry --source "${TINY}" --kind mesh_fill --scalar z >/dev/null
-"${CLEAN_ENV[@]}" "${CLI}" --json workspace set-style "${WORK}/out/demo.d3dv.json" \
+"${CLI_ENV[@]}" "${CLI}" --json workspace set-style "${WORK}/out/demo.d3dv.json" \
   --id bathy --colormap viridis --stretch symlog >/dev/null
-"${CLEAN_ENV[@]}" "${CLI}" --json --no-timing --backend cpu render "${WORK}/out/demo.d3dv.json" \
+"${CLI_ENV[@]}" "${CLI}" --json --no-timing --backend cpu render "${WORK}/out/demo.d3dv.json" \
   -o "${WORK}/out/ws.png" --width 320 --height 240 > "${WORK}/out/ws.json"
 python3 -c "import json; d=json.load(open('${WORK}/out/ws.json')); assert d['ok'] and d['scalar']['colormap']=='viridis', d; print('workspace render ok')"
 
@@ -78,14 +81,16 @@ echo "-- batch"
 cat > "${WORK}/out/batch.json" <<EOF
 {"ops":[{"op":"inspect","file":"${TINY}"},{"op":"query","file":"${TINY}","lon":0.5,"lat":0.5}]}
 EOF
-"${CLEAN_ENV[@]}" "${CLI}" --json batch "${WORK}/out/batch.json" \
+"${CLI_ENV[@]}" "${CLI}" --json batch "${WORK}/out/batch.json" \
   | python3 -c "import sys,json; d=json.load(sys.stdin); assert isinstance(d,list) and d[0]['ok'], d; print('batch ok:', len(d), 'ops')"
 
 if [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]]; then
-  echo "-- GUI smoke (display available)"
+  echo "-- GUI smoke (display available) + --version/--help"
   GUI_ENV=(env -i "HOME=${WORK}/home" "PATH=/usr/bin:/bin" "XDG_CONFIG_HOME=${WORK}/cfg"
     "XDG_DATA_HOME=${WORK}/data" "WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}" "DISPLAY=${DISPLAY:-}"
     "D3D_SMOKE_SECS=2")
+  "${GUI_ENV[@]}" "${GUI}" --version
+  "${GUI_ENV[@]}" "${GUI}" --help >/dev/null
   timeout 20s "${GUI_ENV[@]}" "${GUI}" "${TINY}" 2>&1 | grep -E "smoke:" || true
 else
   echo "-- GUI smoke skipped (no display in clean env)"
