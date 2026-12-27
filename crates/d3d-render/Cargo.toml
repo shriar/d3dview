@@ -10,6 +10,7 @@ d3d-core = { path = "../d3d-core" }
 fontdue.workspace = true
 png.workspace = true
 pollster.workspace = true
+rayon.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

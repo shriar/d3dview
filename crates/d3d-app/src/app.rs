@@ -1,24 +1,53 @@
-//! `D3dApp` — M0.5 window shell wiring theme, fixed collapsible `egui::Panel`s,
-//! persisted layout (`schema_version: 1`), welcome screen, drag-drop, toasts, error
-//! dialog, `F1` shortcut sheet, `F3` perf HUD, and idle-zero offscreen canvas host.
+//! `D3dApp` — wires the M0.5 shell to the M2 sparse-tile renderer, f64 camera/input,
+//! quality governor, background UGRID loader (`rfd` + drag-drop + CLI arg), and progressive upload.
 
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-use d3d_core::{Quality, logging};
-use d3d_render::AdapterReport;
-use d3d_render::adapter::adapter_report;
+use d3d_core::ugrid::read_ugrid;
+use d3d_core::{CancelToken, OverlayConfig, ReadOptions, logging};
+use d3d_render::{
+    AdapterReport, Camera2D, CameraAnimator, DEFAULT_TARGET_FACES, LayerDrawOptions, MeshCpuTiles,
+    QualityGovernor, TileAabb, build_tiles, dynamic_utm_label, inverse_web_mercator,
+};
 use eframe::egui;
 
 use crate::canvas::CanvasHost;
-use crate::layout::{LoadOutcome, UiLayoutState, default_layout_path, load_layout, save_layout};
+use crate::layout::{
+    LoadOutcome, SecondaryCrsReadout, UiLayoutState, default_layout_path, load_layout, save_layout,
+};
 use crate::panels::{
-    self, ShellAction, show_error_dialog, show_left_panel, show_log_panel, show_perf_hud,
-    show_right_panel, show_shortcut_sheet, show_status_bar, show_time_bar_slot, show_toasts,
-    show_toolbar,
+    self, ShellAction, StatusInfo, show_error_dialog, show_left_panel, show_log_panel,
+    show_perf_hud, show_right_panel, show_shortcut_sheet, show_status_bar, show_time_bar_slot,
+    show_toasts, show_toolbar,
 };
 use crate::theme::{Palette, apply_theme, install_fonts};
 use crate::ui_state::{AppLog, ErrorDialog, LogLevel, SavedPanels, ToastAction, ToastQueue};
+
+enum LoadEvent {
+    Progress {
+        stage: String,
+        fraction: f32,
+    },
+    Done {
+        path: PathBuf,
+        crs_label: String,
+        cpu: Box<MeshCpuTiles>,
+        elapsed_ms: f64,
+    },
+    Failed {
+        path: PathBuf,
+        error: String,
+    },
+}
+
+struct ActiveLoad {
+    rx: Receiver<LoadEvent>,
+    cancel: CancelToken,
+    stage: String,
+    fraction: f32,
+}
 
 pub struct D3dApp {
     report: AdapterReport,
@@ -28,16 +57,28 @@ pub struct D3dApp {
     layout_dirty: bool,
     applied_dark: bool,
     needs_render: bool,
+    camera: Camera2D,
+    cam_anim: Option<CameraAnimator>,
+    view_history: Vec<Camera2D>,
+    view_hist_idx: usize,
     zoom_box_mode: bool,
+    zoom_box_start: Option<egui::Pos2>,
+    last_canvas_px: (f64, f64),
+    cursor_text: String,
+    loaded_crs_label: String,
+    quality_gov: QualityGovernor,
+    last_frame_start: Option<Instant>,
+    rolling_frame_ms: f64,
     show_help: bool,
     show_perf_hud: bool,
     saved_panels: Option<SavedPanels>,
     canvas_only_chip_until: Option<Instant>,
     open_files: Vec<String>,
+    active_load: Option<ActiveLoad>,
     log: AppLog,
     toasts: ToastQueue,
     error_dialog: Option<ErrorDialog>,
-    // Optional M0/M0.5 smoke & bench drivers
+    // Optional smoke & bench drivers
     smoke_start: Option<Instant>,
     smoke_secs: Option<f32>,
     bench_frames: Option<u32>,
@@ -62,7 +103,7 @@ impl D3dApp {
             .wgpu_render_state
             .as_ref()
             .ok_or("eframe wgpu render state unavailable")?;
-        let report = adapter_report(&rs.adapter);
+        let report = d3d_render::adapter::adapter_report(&rs.adapter);
         let canvas = CanvasHost::new(rs, dark);
 
         let mut log = AppLog::default();
@@ -84,16 +125,7 @@ impl D3dApp {
             .ok()
             .and_then(|v| v.parse().ok());
 
-        // Optional CLI file arg (adds stub entry / recent without blocking launch).
-        let mut open_files = Vec::new();
-        for arg in std::env::args().skip(1) {
-            if !arg.starts_with('-') {
-                log.push(LogLevel::Info, format!("CLI argument received: {arg}"));
-                open_files.push(arg);
-            }
-        }
-
-        Ok(Self {
+        let mut app = Self {
             report,
             canvas,
             layout,
@@ -101,12 +133,24 @@ impl D3dApp {
             layout_dirty: false,
             applied_dark: dark,
             needs_render: true,
+            camera: Camera2D::default(),
+            cam_anim: None,
+            view_history: Vec::new(),
+            view_hist_idx: 0,
             zoom_box_mode: false,
+            zoom_box_start: None,
+            last_canvas_px: (800.0, 600.0),
+            cursor_text: "—°E, —°N".into(),
+            loaded_crs_label: String::new(),
+            quality_gov: QualityGovernor::default(),
+            last_frame_start: None,
+            rolling_frame_ms: 0.0,
             show_help: false,
             show_perf_hud: false,
             saved_panels: None,
             canvas_only_chip_until: None,
-            open_files,
+            open_files: Vec::new(),
+            active_load: None,
             log,
             toasts,
             error_dialog: None,
@@ -116,11 +160,208 @@ impl D3dApp {
             bench_last: None,
             bench_times: Vec::new(),
             bench_done: false,
-        })
+        };
+
+        // Optional CLI file path (`d3dview path/to/grid_net.nc`).
+        if let Some(arg) = std::env::args().skip(1).find(|a| !a.starts_with('-')) {
+            app.start_load(PathBuf::from(arg));
+        }
+
+        Ok(app)
     }
 
-    fn use_msaa4(&self) -> bool {
-        matches!(self.layout.quality, Quality::High)
+    fn start_load(&mut self, path: PathBuf) {
+        let lower = path.display().to_string().to_ascii_lowercase();
+        if !lower.ends_with(".nc") {
+            let p_str = path.display().to_string();
+            if lower.ends_with(".pli") || lower.ends_with(".d3dv.json") {
+                self.layout.push_recent(p_str.clone());
+                self.layout_dirty = true;
+                self.toasts.push(
+                    LogLevel::Info,
+                    "PLI / workspace overlay wiring arrives in M4a/M4b.",
+                    None,
+                );
+            } else {
+                self.show_unsupported_error(&p_str, "Unsupported file extension");
+            }
+            return;
+        }
+        if let Some(prev) = self.active_load.take() {
+            prev.cancel.cancel();
+        }
+        let cancel = CancelToken::new();
+        let (tx, rx) = mpsc::channel();
+        let tx_prog = tx.clone();
+        let cancel_bg = cancel.clone();
+        let path_bg = path.clone();
+        self.log
+            .push(LogLevel::Info, format!("Loading {}", path.display()));
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let opts = ReadOptions::new()
+                .with_cancel(cancel_bg)
+                .with_progress(move |ev| {
+                    let _ = tx_prog.send(LoadEvent::Progress {
+                        stage: ev.stage,
+                        fraction: ev.fraction * 0.75,
+                    });
+                });
+            match read_ugrid(&path_bg, &opts) {
+                Ok(mesh) => {
+                    let _ = tx.send(LoadEvent::Progress {
+                        stage: "tiling".into(),
+                        fraction: 0.80,
+                    });
+                    let crs_label = mesh.crs.label();
+                    let cpu = build_tiles(&mesh, DEFAULT_TARGET_FACES);
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let _ = tx.send(LoadEvent::Done {
+                        path: path_bg,
+                        crs_label,
+                        cpu: Box::new(cpu),
+                        elapsed_ms,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(LoadEvent::Failed {
+                        path: path_bg,
+                        error: e.to_string(),
+                    });
+                }
+            }
+        });
+        self.active_load = Some(ActiveLoad {
+            rx,
+            cancel,
+            stage: "open".into(),
+            fraction: 0.0,
+        });
+    }
+
+    fn show_unsupported_error(&mut self, path: &str, msg: &str) {
+        let diag = format!(
+            "d3dview {}\nadapter: {} [{}]\nlog_dir: {}\nfile: {path}\nerror: {msg}",
+            env!("CARGO_PKG_VERSION"),
+            self.report.name,
+            self.report.backend,
+            logging::log_dir().display()
+        );
+        self.log
+            .push(LogLevel::Error, format!("Failed to open `{path}`: {msg}"));
+        self.error_dialog = Some(ErrorDialog {
+            title: "Cannot open file".into(),
+            message: format!("{msg}\n\nFile: {path}"),
+            hint: "Phase 1 supports FM UGRID *_net.nc (netCDF3/4) with cf_role=mesh_topology and .pli overlays.".into(),
+            diagnostics: diag,
+        });
+    }
+
+    fn poll_loader(&mut self, ctx: &egui::Context) {
+        let mut finished = false;
+        let mut loaded_event = None;
+        let mut failed_event = None;
+        if let Some(load) = &mut self.active_load {
+            while let Ok(ev) = load.rx.try_recv() {
+                match ev {
+                    LoadEvent::Progress { stage, fraction } => {
+                        load.stage = stage;
+                        load.fraction = fraction;
+                    }
+                    LoadEvent::Done {
+                        path,
+                        crs_label,
+                        cpu,
+                        elapsed_ms,
+                    } => {
+                        loaded_event = Some((path, crs_label, cpu, elapsed_ms));
+                        finished = true;
+                        break;
+                    }
+                    LoadEvent::Failed { path, error } => {
+                        failed_event = Some((path, error));
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if finished {
+            self.active_load = None;
+        } else if self.active_load.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
+
+        if let Some((path, crs_label, cpu, elapsed_ms)) = loaded_event {
+            let faces = cpu.face_count;
+            let nodes = cpu.node_count;
+            let tiles = cpu.tiles.len();
+            let bounds = cpu.bounds;
+            self.canvas.set_mesh(*cpu);
+            let p_str = path.display().to_string();
+            let short = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| p_str.clone());
+            self.open_files.clear();
+            self.open_files.push(short.clone());
+            self.layout.push_recent(p_str);
+            self.layout_dirty = true;
+            self.loaded_crs_label = crs_label;
+            let fit =
+                Camera2D::fit_bounds(bounds, self.last_canvas_px.0, self.last_canvas_px.1, 0.05);
+            self.camera = fit;
+            self.cam_anim = None;
+            self.view_history.clear();
+            self.view_history.push(fit);
+            self.view_hist_idx = 0;
+            self.needs_render = true;
+            let msg = format!(
+                "Loaded {short}: {faces} faces, {nodes} nodes, {tiles} tiles ({elapsed_ms:.0} ms)"
+            );
+            self.log.push(LogLevel::Info, msg.clone());
+            self.toasts.push(LogLevel::Info, msg, None);
+        }
+
+        if let Some((path, error)) = failed_event {
+            if error.to_ascii_lowercase().contains("cancelled") {
+                self.log
+                    .push(LogLevel::Info, format!("Cancelled {}", path.display()));
+                self.toasts.push(LogLevel::Info, "Load cancelled.", None);
+            } else {
+                self.show_unsupported_error(&path.display().to_string(), &error);
+            }
+        }
+    }
+
+    fn animate_to(&mut self, target: Camera2D, duration_ms: u64) {
+        self.cam_anim = Some(CameraAnimator::new(self.camera, target, duration_ms));
+        self.needs_render = true;
+    }
+
+    fn push_history(&mut self, cam: Camera2D) {
+        if self.view_history.len() > self.view_hist_idx + 1 {
+            self.view_history.truncate(self.view_hist_idx + 1);
+        }
+        self.view_history.push(cam);
+        if self.view_history.len() > 32 {
+            self.view_history.remove(0);
+        }
+        self.view_hist_idx = self.view_history.len().saturating_sub(1);
+    }
+
+    fn fit_mesh(&mut self) {
+        let Some(mesh) = self.canvas.mesh() else {
+            return;
+        };
+        let target = Camera2D::fit_bounds(
+            mesh.bounds,
+            self.last_canvas_px.0,
+            self.last_canvas_px.1,
+            0.05,
+        );
+        self.push_history(self.camera);
+        self.animate_to(target, 200);
     }
 
     fn save_layout_if_dirty(&mut self) {
@@ -137,98 +378,47 @@ impl D3dApp {
         self.layout_dirty = false;
     }
 
-    fn handle_dropped_files(&mut self, files: &[egui::DroppedFileHandle]) {
-        for f in files {
-            let path = f.path().display().to_string();
-            let lower = path.to_ascii_lowercase();
-            if lower.ends_with(".nc") || lower.ends_with(".pli") || lower.ends_with(".d3dv.json") {
-                self.layout.push_recent(path.clone());
-                self.layout_dirty = true;
-                self.log.push(
-                    LogLevel::Info,
-                    format!("Queued file (stub in M0.5): {path}"),
-                );
-                self.toasts.push(
-                    LogLevel::Info,
-                    format!(
-                        "Added to recents (grid loading wires in M4a): {}",
-                        std::path::Path::new(&path)
-                            .file_name()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or(path)
-                    ),
-                    None,
-                );
-            } else {
-                let diag = format!(
-                    "d3dview {}\nadapter: {} [{}]\nlog_dir: {}\nfile: {path}\nerror: unsupported extension",
-                    env!("CARGO_PKG_VERSION"),
-                    self.report.name,
-                    self.report.backend,
-                    logging::log_dir().display()
-                );
-                self.log
-                    .push(LogLevel::Error, format!("Unsupported file dropped: {path}"));
-                self.error_dialog = Some(ErrorDialog {
-                    title: "Unsupported file format".into(),
-                    message: format!("Cannot open `{}`.", path),
-                    hint: "Phase 1 supports FM UGRID *_net.nc (netCDF3/4), .pli, and .d3dv.json workspaces.".into(),
-                    diagnostics: diag,
-                });
-            }
+    fn open_file_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Delft3D UGRID / PLI", &["nc", "pli"])
+            .pick_file()
+        {
+            self.start_load(path);
         }
     }
 
     fn handle_actions(&mut self, ctx: &egui::Context, actions: Vec<ShellAction>) {
         for action in actions {
             match action {
-                ShellAction::OpenStub => {
-                    self.toasts.push(
-                        LogLevel::Info,
-                        "File picker wires in M4a — drag & drop a .nc or .pli file to test.",
-                        None,
-                    );
-                }
-                ShellAction::FitStub => {
-                    self.needs_render = true;
-                    self.toasts.push(
-                        LogLevel::Info,
-                        "Zoom to fit (map renderer wires in M2).",
-                        None,
-                    );
-                }
+                ShellAction::OpenStub => self.open_file_dialog(),
+                ShellAction::FitStub => self.fit_mesh(),
                 ShellAction::ZoomBoxToggle => {
                     self.zoom_box_mode = !self.zoom_box_mode;
+                    self.zoom_box_start = None;
                 }
-                ShellAction::HistoryBack | ShellAction::HistoryForward => {
-                    self.toasts
-                        .push(LogLevel::Info, "View history wires in M4a.", None);
-                }
-                ShellAction::OpenRecent(p) => {
-                    if !std::path::Path::new(&p).exists() {
-                        let diag = format!(
-                            "d3dview {}\nadapter: {} [{}]\nlog_dir: {}\nmissing_file: {p}",
-                            env!("CARGO_PKG_VERSION"),
-                            self.report.name,
-                            self.report.backend,
-                            logging::log_dir().display()
-                        );
-                        self.error_dialog = Some(ErrorDialog {
-                            title: "File not found".into(),
-                            message: format!("`{p}` no longer exists at that path."),
-                            hint: "Remove it from Recent or open the moved file (\"Locate…\" flow arrives in M4b).".into(),
-                            diagnostics: diag,
-                        });
-                    } else {
-                        self.layout.push_recent(p.clone());
-                        self.layout_dirty = true;
-                        self.toasts
-                            .push(LogLevel::Info, "Loading wires in M4a.", None);
+                ShellAction::HistoryBack => {
+                    if self.view_hist_idx > 0 {
+                        self.view_hist_idx -= 1;
+                        let target = self.view_history[self.view_hist_idx];
+                        self.animate_to(target, 180);
                     }
                 }
+                ShellAction::HistoryForward => {
+                    if self.view_hist_idx + 1 < self.view_history.len() {
+                        self.view_hist_idx += 1;
+                        let target = self.view_history[self.view_hist_idx];
+                        self.animate_to(target, 180);
+                    }
+                }
+                ShellAction::OpenRecent(p) => self.start_load(PathBuf::from(p)),
                 ShellAction::RemoveRecent(p) => {
                     self.layout.recent_files.retain(|x| x != &p);
                     self.layout_dirty = true;
+                }
+                ShellAction::CancelLoad => {
+                    if let Some(load) = &self.active_load {
+                        load.cancel.cancel();
+                    }
                 }
                 ShellAction::ToggleLeft => {
                     self.saved_panels = None;
@@ -272,14 +462,13 @@ impl D3dApp {
                     let dark = self.layout.theme_mode.resolve_dark(ctx.system_theme());
                     apply_theme(ctx, Palette::for_dark(dark), self.layout.ui_scale);
                     self.applied_dark = dark;
-                    self.canvas.update_grid_theme(dark);
+                    self.canvas.set_dark_theme(dark);
                     self.needs_render = true;
                     self.toasts
                         .push(LogLevel::Info, "Layout reset to defaults.", None);
                 }
                 ShellAction::CycleTheme => {
-                    let next = self.layout.theme_mode.cycle();
-                    self.layout.theme_mode = next;
+                    self.layout.theme_mode = self.layout.theme_mode.cycle();
                     self.layout_dirty = true;
                 }
                 ShellAction::SetTheme(m) => {
@@ -302,15 +491,9 @@ impl D3dApp {
                     self.layout.secondary_crs = c;
                     self.layout_dirty = true;
                 }
-                ShellAction::ToggleHelp => {
-                    self.show_help = !self.show_help;
-                }
-                ShellAction::TogglePerfHud => {
-                    self.show_perf_hud = !self.show_perf_hud;
-                }
-                ShellAction::DismissToast(id) => {
-                    self.toasts.dismiss(id);
-                }
+                ShellAction::ToggleHelp => self.show_help = !self.show_help,
+                ShellAction::TogglePerfHud => self.show_perf_hud = !self.show_perf_hud,
+                ShellAction::DismissToast(id) => self.toasts.dismiss(id),
                 ShellAction::ToastViewLog => {
                     self.layout.show_log = true;
                     self.layout_dirty = true;
@@ -319,21 +502,144 @@ impl D3dApp {
                     ctx.copy_text(text);
                     self.toasts.push(LogLevel::Info, label, None);
                 }
-                ShellAction::ClearLog => {
-                    self.log.clear();
-                }
+                ShellAction::ClearLog => self.log.clear(),
                 ShellAction::OpenLogPath => {
                     let p = logging::log_dir().join("d3dview.log").display().to_string();
                     ctx.copy_text(p.clone());
                     self.toasts
                         .push(LogLevel::Info, format!("Log path copied: {p}"), None);
                 }
-                ShellAction::CloseErrorDialog => {
-                    self.error_dialog = None;
-                }
+                ShellAction::CloseErrorDialog => self.error_dialog = None,
                 ShellAction::RequestRedraw => {
                     self.layout_dirty = true;
                     self.needs_render = true;
+                }
+            }
+        }
+    }
+
+    fn handle_canvas_input(
+        &mut self,
+        ctx: &egui::Context,
+        canvas_rect: egui::Rect,
+        resp: &egui::Response,
+        ppp: f32,
+        palette: Palette,
+    ) {
+        let Some(mesh) = self.canvas.mesh() else {
+            return;
+        };
+        let is_geo = mesh.is_geographic;
+        let vw = (canvas_rect.width() * ppp).max(1.0) as f64;
+        let vh = (canvas_rect.height() * ppp).max(1.0) as f64;
+        self.last_canvas_px = (vw, vh);
+
+        // Live cursor coordinate readout (dynamic UTM zone).
+        if let Some(pos) = resp.hover_pos() {
+            let local = [
+                (pos.x - canvas_rect.left()) * ppp,
+                (pos.y - canvas_rect.top()) * ppp,
+            ];
+            let world = self
+                .camera
+                .screen_to_world([local[0] as f64, local[1] as f64], vw, vh);
+            if is_geo {
+                let ll = inverse_web_mercator(world[0], world[1]);
+                self.cursor_text = match self.layout.secondary_crs {
+                    SecondaryCrsReadout::AutoUtm => format!(
+                        "{:.4}°E, {:.4}°N · {}",
+                        ll[0],
+                        ll[1],
+                        dynamic_utm_label(ll[0], ll[1])
+                    ),
+                    SecondaryCrsReadout::Off => format!("{:.4}°E, {:.4}°N", ll[0], ll[1]),
+                };
+            } else {
+                self.cursor_text = format!("{:.1} m, {:.1} m", world[0], world[1]);
+            }
+        }
+
+        let shift = ctx.input(|i| i.modifiers.shift);
+        let box_active = self.zoom_box_mode || shift;
+
+        // Zoom box (`Shift+drag` or toolbar toggle).
+        if box_active && resp.drag_started_by(egui::PointerButton::Primary) {
+            self.zoom_box_start = resp.interact_pointer_pos();
+            self.cam_anim = None;
+        }
+        if let Some(start) = self.zoom_box_start {
+            if let Some(cur) = ctx.input(|i| i.pointer.interact_pos()) {
+                let r = egui::Rect::from_two_pos(start, cur);
+                ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::unique("zoom_box"),
+                ))
+                .rect_stroke(
+                    r,
+                    2.0,
+                    egui::Stroke::new(1.5, palette.accent_primary),
+                    egui::StrokeKind::Inside,
+                );
+                if resp.drag_stopped() && r.width() > 6.0 && r.height() > 6.0 {
+                    let p0 = [
+                        ((r.left() - canvas_rect.left()) * ppp) as f64,
+                        ((r.top() - canvas_rect.top()) * ppp) as f64,
+                    ];
+                    let p1 = [
+                        ((r.right() - canvas_rect.left()) * ppp) as f64,
+                        ((r.bottom() - canvas_rect.top()) * ppp) as f64,
+                    ];
+                    let w0 = self.camera.screen_to_world(p0, vw, vh);
+                    let w1 = self.camera.screen_to_world(p1, vw, vh);
+                    let box_b = TileAabb {
+                        min_x: w0[0].min(w1[0]),
+                        max_x: w0[0].max(w1[0]),
+                        min_y: w0[1].min(w1[1]),
+                        max_y: w0[1].max(w1[1]),
+                    };
+                    self.push_history(self.camera);
+                    let target = Camera2D::fit_bounds(box_b, vw, vh, 0.0);
+                    self.animate_to(target, 200);
+                    self.zoom_box_start = None;
+                    self.zoom_box_mode = false;
+                }
+            }
+            if resp.drag_stopped() {
+                self.zoom_box_start = None;
+            }
+        } else if resp.dragged_by(egui::PointerButton::Primary)
+            || resp.dragged_by(egui::PointerButton::Middle)
+        {
+            let d = resp.drag_delta();
+            if d.x != 0.0 || d.y != 0.0 {
+                self.cam_anim = None;
+                self.camera
+                    .pan_by_pixels([(d.x * ppp) as f64, (d.y * ppp) as f64]);
+                self.needs_render = true;
+            }
+        }
+
+        // Scroll wheel pan/zoom + trackpad pinch zoom.
+        if resp.hovered() {
+            let (scroll, pinch) = ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
+            if let Some(pos) = resp.hover_pos() {
+                let cursor = [
+                    ((pos.x - canvas_rect.left()) * ppp) as f64,
+                    ((pos.y - canvas_rect.top()) * ppp) as f64,
+                ];
+                if (pinch - 1.0).abs() > 1e-4 {
+                    self.cam_anim = None;
+                    self.camera = self.camera.zoomed_at_cursor(cursor, vw, vh, pinch as f64);
+                    self.needs_render = true;
+                } else if scroll.y.abs() > 0.01 {
+                    let factor = (scroll.y as f64 * 0.0025).exp();
+                    let base = self
+                        .cam_anim
+                        .as_ref()
+                        .map(|a| a.target())
+                        .unwrap_or(self.camera);
+                    let target = base.zoomed_at_cursor(cursor, vw, vh, factor);
+                    self.animate_to(target, 140);
                 }
             }
         }
@@ -342,15 +648,53 @@ impl D3dApp {
 
 impl eframe::App for D3dApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let frame_start = Instant::now();
+        if let Some(prev) = self.last_frame_start {
+            let dt_ms = frame_start.duration_since(prev).as_secs_f64() * 1000.0;
+            // Only feed active interaction/animation frames into the quality governor.
+            if self.needs_render || self.cam_anim.is_some() {
+                self.rolling_frame_ms = if self.rolling_frame_ms <= 0.0 {
+                    dt_ms
+                } else {
+                    self.rolling_frame_ms * 0.85 + dt_ms * 0.15
+                };
+                self.quality_gov.record_frame_ms(dt_ms, self.layout.quality);
+            }
+        }
+        self.last_frame_start = Some(frame_start);
+
         let ctx = ui.ctx().clone();
         let ppp = ctx.pixels_per_point();
+
+        self.poll_loader(&ctx);
+
+        // Progressive tile upload (3 ms/frame budget so existing map never stalls).
+        let (_up, more_uploads) = self.canvas.pump_uploads(Duration::from_millis(3));
+        if _up > 0 {
+            self.needs_render = true;
+        }
+        if more_uploads {
+            ctx.request_repaint();
+        }
+
+        // Advance active camera easing animation.
+        if let Some(anim) = &self.cam_anim {
+            let (cam, done) = anim.sample();
+            self.camera = cam;
+            self.needs_render = true;
+            if done {
+                self.cam_anim = None;
+            } else {
+                ctx.request_repaint();
+            }
+        }
 
         // Sync theme if System mode changed or user toggled theme.
         let want_dark = self.layout.theme_mode.resolve_dark(ctx.system_theme());
         if want_dark != self.applied_dark {
             self.applied_dark = want_dark;
             apply_theme(&ctx, Palette::for_dark(want_dark), self.layout.ui_scale);
-            self.canvas.update_grid_theme(want_dark);
+            self.canvas.set_dark_theme(want_dark);
             self.needs_render = true;
         }
         let palette = Palette::for_dark(self.applied_dark);
@@ -358,11 +702,11 @@ impl eframe::App for D3dApp {
         // Full-window drag-and-drop.
         let (dropped, drag_hovering) =
             ctx.input(|i| (i.raw.dropped_files.clone(), !i.raw.hovered_files.is_empty()));
-        if !dropped.is_empty() {
-            self.handle_dropped_files(&dropped);
+        for f in dropped {
+            self.start_load(f.path().to_path_buf());
         }
 
-        // Shortcuts (never steal single keys while typing in text fields).
+        // Keyboard shortcuts (never steal single keys while typing).
         let typing = ctx.egui_wants_keyboard_input();
         let any_modal = self.show_help || self.error_dialog.is_some();
         let mut actions = Vec::new();
@@ -376,6 +720,12 @@ impl eframe::App for D3dApp {
             if i.modifiers.command && i.key_pressed(egui::Key::O) {
                 actions.push(ShellAction::OpenStub);
             }
+            if i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft) {
+                actions.push(ShellAction::HistoryBack);
+            }
+            if i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight) {
+                actions.push(ShellAction::HistoryForward);
+            }
             if i.key_pressed(egui::Key::Escape) {
                 if self.error_dialog.is_some() {
                     actions.push(ShellAction::CloseErrorDialog);
@@ -383,6 +733,8 @@ impl eframe::App for D3dApp {
                     actions.push(ShellAction::ToggleHelp);
                 } else if self.zoom_box_mode {
                     actions.push(ShellAction::ZoomBoxToggle);
+                } else if self.active_load.is_some() {
+                    actions.push(ShellAction::CancelLoad);
                 }
             }
             if !typing && !any_modal {
@@ -401,12 +753,18 @@ impl eframe::App for D3dApp {
             }
         });
 
+        let quality = self.quality_gov.decide(self.layout.quality);
         let canvas_only = self.saved_panels.is_some();
-        let before_layout_sizes = (
+        let before_sizes = (
             self.layout.left_width,
             self.layout.right_width,
             self.layout.log_height,
         );
+        let gpu_mb = self
+            .canvas
+            .mesh()
+            .map(|m| m.gpu_bytes as f64 / (1024.0 * 1024.0))
+            .unwrap_or(0.0);
 
         if !canvas_only {
             show_toolbar(
@@ -428,13 +786,25 @@ impl eframe::App for D3dApp {
             if self.layout.show_right {
                 show_right_panel(ui, palette, &mut self.layout, &self.report, &mut actions);
             }
+            let loading = self
+                .active_load
+                .as_ref()
+                .map(|l| (l.stage.as_str(), l.fraction));
             show_status_bar(
                 ui,
                 palette,
                 &self.layout,
-                &self.report,
-                ppp,
-                self.open_files.len(),
+                StatusInfo {
+                    report: &self.report,
+                    ppp,
+                    open_count: self.open_files.len(),
+                    cursor_text: &self.cursor_text,
+                    crs_label: &self.loaded_crs_label,
+                    loading,
+                    stepped_down: quality.stepped_down,
+                    gpu_mb,
+                },
+                &mut actions,
             );
             show_time_bar_slot(ui, palette, false);
             if self.layout.show_log {
@@ -442,16 +812,16 @@ impl eframe::App for D3dApp {
             }
         }
 
-        if (self.layout.left_width - before_layout_sizes.0).abs() > 0.5
-            || (self.layout.right_width - before_layout_sizes.1).abs() > 0.5
-            || (self.layout.log_height - before_layout_sizes.2).abs() > 0.5
+        if (self.layout.left_width - before_sizes.0).abs() > 0.5
+            || (self.layout.right_width - before_sizes.1).abs() > 0.5
+            || (self.layout.log_height - before_sizes.2).abs() > 0.5
         {
             self.layout_dirty = true;
         }
 
-        // Central offscreen canvas.
         let mut canvas_rect = egui::Rect::NOTHING;
-        let use_msaa4 = self.use_msaa4();
+        let use_msaa4 = quality.sample_count == 4;
+        let mut canvas_resp: Option<egui::Response> = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(palette.bg_canvas))
             .show(ui, |ui| {
@@ -459,24 +829,41 @@ impl eframe::App for D3dApp {
                 canvas_rect = ui.max_rect();
                 let w = ((avail.x * ppp).round() as u32).max(1);
                 let h = ((avail.y * ppp).round() as u32).max(1);
+                self.last_canvas_px = (w as f64, h as f64);
                 if self.canvas.ensure_target(w, h, use_msaa4) {
                     self.needs_render = true;
                 }
                 if self.bench_frames.is_some() && !self.bench_done {
                     self.needs_render = true;
                 }
-                ui.add(
+                let img = ui.add(
                     egui::Image::new(egui::load::SizedTexture::new(self.canvas.texture_id, avail))
-                        .fit_to_exact_size(avail),
+                        .fit_to_exact_size(avail)
+                        .sense(egui::Sense::click_and_drag()),
                 );
+                canvas_resp = Some(img);
             });
 
+        if let Some(resp) = &canvas_resp {
+            self.handle_canvas_input(&ctx, canvas_rect, resp, ppp, palette);
+        }
+
         if self.needs_render {
-            self.canvas.render_placeholder(
+            let overlays = OverlayConfig {
+                colorbar: self.layout.show_colorbar && self.canvas.mesh().is_some(),
+                scale_bar: self.layout.show_scale_bar && self.canvas.mesh().is_some(),
+                graticule: self.layout.show_graticule && self.canvas.mesh().is_some(),
+                title: None,
+                timestamp: None,
+                nan_swatch: false,
+            };
+            self.canvas.render_frame(
                 palette,
-                use_msaa4,
+                &self.camera,
+                &LayerDrawOptions::default(),
+                quality,
+                &overlays,
                 &self.report,
-                !self.open_files.is_empty(),
             );
             self.needs_render = false;
         }
@@ -518,16 +905,24 @@ impl eframe::App for D3dApp {
 
         if self.show_perf_hud {
             let t = self.canvas.active_target(use_msaa4);
+            let fps = if self.rolling_frame_ms > 0.0 {
+                1000.0 / self.rolling_frame_ms
+            } else {
+                0.0
+            };
             show_perf_hud(
                 &ctx,
                 palette,
                 panels::PerfHudInfo {
                     report: &self.report,
                     quality: self.layout.quality,
+                    stepped_down: quality.stepped_down,
+                    fps,
+                    frame_ms: self.rolling_frame_ms,
+                    stats: self.canvas.last_stats,
                     offscreen_renders: self.canvas.offscreen_renders,
                     target_resizes: self.canvas.target_resizes,
                     target_size: (t.width, t.height),
-                    msaa: t.sample_count,
                 },
             );
         }
@@ -547,7 +942,7 @@ impl eframe::App for D3dApp {
         self.handle_actions(&ctx, actions);
         self.save_layout_if_dirty();
 
-        // Optional bench / idle smoke drivers (same interface as M0).
+        // Optional bench / idle smoke drivers.
         if let Some(target_frames) = self.bench_frames
             && !self.bench_done
         {
@@ -564,7 +959,7 @@ impl eframe::App for D3dApp {
                 let p50 = t[t.len() / 2];
                 let p95 = t[((t.len() - 1) as f64 * 0.95).round() as usize];
                 eprintln!(
-                    "bench: frames={} avg_frame_ms={:.2} p50={:.2} p95={:.2} fps={:.1} offscreen_renders={} target_resizes={} (shell placeholder only)",
+                    "bench: frames={} avg_frame_ms={:.2} p50={:.2} p95={:.2} fps={:.1} offscreen_renders={} target_resizes={}",
                     t.len(),
                     avg,
                     p50,

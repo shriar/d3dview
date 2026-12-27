@@ -20,6 +20,7 @@ pub enum ShellAction {
     HistoryForward,
     OpenRecent(String),
     RemoveRecent(String),
+    CancelLoad,
     ToggleLeft,
     ToggleRight,
     ToggleLog,
@@ -562,13 +563,23 @@ pub fn show_time_bar_slot(ui: &mut egui::Ui, palette: Palette, has_time_data: bo
         });
 }
 
+pub struct StatusInfo<'a> {
+    pub report: &'a AdapterReport,
+    pub ppp: f32,
+    pub open_count: usize,
+    pub cursor_text: &'a str,
+    pub crs_label: &'a str,
+    pub loading: Option<(&'a str, f32)>,
+    pub stepped_down: bool,
+    pub gpu_mb: f64,
+}
+
 pub fn show_status_bar(
     ui: &mut egui::Ui,
     palette: Palette,
     layout: &UiLayoutState,
-    report: &AdapterReport,
-    ppp: f32,
-    open_count: usize,
+    info: StatusInfo<'_>,
+    actions: &mut Vec<ShellAction>,
 ) {
     let frame = Frame::NONE
         .fill(palette.bg_panel)
@@ -580,44 +591,74 @@ pub fn show_status_bar(
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                let ready_text = if open_count == 0 {
-                    "Ready · No file loaded · Drag & drop anywhere to open".to_string()
+                if let Some((stage, frac)) = info.loading {
+                    ui.add(
+                        egui::ProgressBar::new(frac.clamp(0.0, 1.0))
+                            .desired_width(140.0)
+                            .text(format!("{stage} {:>3.0}%", frac * 100.0)),
+                    );
+                    if ui.small_button("Cancel").clicked() {
+                        actions.push(ShellAction::CancelLoad);
+                    }
                 } else {
-                    format!("Ready · {open_count} file(s)")
-                };
-                ui.label(
-                    RichText::new(ready_text)
-                        .size(11.5)
-                        .color(palette.text_secondary),
-                );
+                    let ready_text = if info.open_count == 0 {
+                        "Ready · No file loaded · Drag & drop anywhere to open".to_string()
+                    } else {
+                        format!("Ready · {} file(s)", info.open_count)
+                    };
+                    ui.label(
+                        RichText::new(ready_text)
+                            .size(11.5)
+                            .color(palette.text_secondary),
+                    );
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!("ppp {ppp:.2}"))
+                        RichText::new(format!("ppp {:.2}", info.ppp))
                             .size(11.5)
                             .color(palette.text_disabled),
                     );
                     ui.separator();
                     ui.label(
                         RichText::new(format!(
-                            "GPU: {} ({})",
-                            short_gpu_name(&report.name),
-                            quality_label(layout.quality)
+                            "GPU: {} ({}){}",
+                            short_gpu_name(&info.report.name),
+                            quality_label(layout.quality),
+                            if info.gpu_mb > 0.05 {
+                                format!(" · {:.1} MB", info.gpu_mb)
+                            } else {
+                                String::new()
+                            }
                         ))
                         .size(11.5)
                         .color(palette.text_secondary),
                     );
-                    let (dot_rect, _) =
+                    let dot_color = if info.stepped_down {
+                        palette.status_warn
+                    } else {
+                        palette.status_ok
+                    };
+                    let (dot_rect, dot_resp) =
                         ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
                     ui.painter()
-                        .circle_filled(dot_rect.center(), 3.5, palette.status_ok);
+                        .circle_filled(dot_rect.center(), 3.5, dot_color);
+                    if info.stepped_down {
+                        dot_resp
+                            .on_hover_text("Auto quality stepped down to maintain smooth 60 fps");
+                    }
+                    if !info.crs_label.is_empty() {
+                        ui.separator();
+                        ui.label(
+                            RichText::new(info.crs_label)
+                                .size(11.5)
+                                .color(palette.text_secondary),
+                        );
+                    }
                     ui.separator();
                     ui.label(
-                        RichText::new(match layout.secondary_crs {
-                            SecondaryCrsReadout::AutoUtm => "—°E, —°N · Auto UTM",
-                            SecondaryCrsReadout::Off => "—°E, —°N",
-                        })
-                        .size(11.5)
-                        .color(palette.text_disabled),
+                        RichText::new(info.cursor_text)
+                            .size(11.5)
+                            .color(palette.text_secondary),
                     );
                 });
             });
@@ -936,10 +977,13 @@ pub fn show_shortcut_sheet(ctx: &egui::Context, palette: Palette, open: &mut boo
 pub struct PerfHudInfo<'a> {
     pub report: &'a AdapterReport,
     pub quality: Quality,
+    pub stepped_down: bool,
+    pub fps: f64,
+    pub frame_ms: f64,
+    pub stats: d3d_render::FrameStats,
     pub offscreen_renders: u64,
     pub target_resizes: u64,
     pub target_size: (u32, u32),
-    pub msaa: u32,
 }
 
 pub fn show_perf_hud(ctx: &egui::Context, palette: Palette, info: PerfHudInfo<'_>) {
@@ -965,19 +1009,40 @@ pub fn show_perf_hud(ctx: &egui::Context, palette: Palette, info: PerfHudInfo<'_
                     );
                     ui.label(
                         RichText::new(format!(
-                            "quality: {} · msaa: {}× · target: {}×{}",
-                            quality_label(info.quality),
-                            info.msaa,
-                            info.target_size.0,
-                            info.target_size.1
+                            "{:.1} fps · {:.2} ms · {}× MSAA · {}",
+                            info.fps,
+                            info.frame_ms,
+                            info.stats.sample_count,
+                            if info.stepped_down {
+                                "Auto (stepped down)"
+                            } else {
+                                quality_label(info.quality)
+                            }
                         ))
                         .monospace()
                         .size(11.0),
                     );
                     ui.label(
                         RichText::new(format!(
-                            "offscreen renders: {} · resizes: {}",
-                            info.offscreen_renders, info.target_resizes
+                            "tiles: {}/{} (up {}) · preview: {} · tris: {} · lines: {}",
+                            info.stats.visible_tiles,
+                            info.stats.total_tiles,
+                            info.stats.uploaded_tiles,
+                            info.stats.used_preview,
+                            info.stats.triangles_submitted,
+                            info.stats.lines_submitted
+                        ))
+                        .monospace()
+                        .size(11.0),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "target: {}×{} · gpu: {:.1} MB · renders: {} · resizes: {}",
+                            info.target_size.0,
+                            info.target_size.1,
+                            info.stats.gpu_bytes as f64 / (1024.0 * 1024.0),
+                            info.offscreen_renders,
+                            info.target_resizes
                         ))
                         .monospace()
                         .size(11.0)

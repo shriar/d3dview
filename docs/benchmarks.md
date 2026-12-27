@@ -76,3 +76,53 @@ Normal (non-smoke) runs use render-on-demand only — no repaint timer.
 - 2D pass has no depth attachment; depth is deferred to M2 when 3D/vector depth testing arrives.
 - Production reader (M1) replaces the M0 `spike_grid` NetCDF loader; tiling/LOD/preview raster
   (M2) supersede the naive single-buffer draw benchmarked in §1.
+
+---
+
+# Benchmarks — M2 sparse-tile renderer (`task112`)
+
+Release build (`cargo build --release -p d3d-render --example m2_bench`), 2560×1440 offscreen target,
+`queue.submit` + `device.poll(Wait)` per frame (120 timed frames after 5 warm-up frames), including
+renderer-owned overlays (colorbar shell + scale bar + Inter text). Date: 2026-12-28.
+
+## 1. `test_water_grid_net.nc` (99 MB, 1,046,218 faces, 6.4% sparse occupancy)
+
+- Tiles: **205** sparse tiles (**0 empty**), **55.6 MB VRAM**
+- Load pipeline: cold `read_ugrid` 1,917.6 ms / **warm `read_ugrid` 150.8–178.5 ms**, `build_tiles`
+  **~743 ms** (single-threaded; easy `rayon` target for M5), progressive GPU upload @ 3 ms budget
+  **16.1–31.1 ms (5–10 slices)**.
+
+| Adapter | View | MSAA | Avg ms | p95 ms | FPS | Tiles | Preview | Tris | Lines |
+|---|---|---|---:|---:|---:|---|---|---|---|
+| GTX 1650 | overview_fit | 4× | **1.01** | 1.07 | 991.6 | 205/205 | yes | 0 | 0 |
+| GTX 1650 | zoomed_edges | 4× | **1.29** | 1.41 | 775.3 | 19/205 | no | 212,480 | 254,151 |
+| GTX 1650 | overview_fit | 1× | **0.79** | 0.84 | 1,271.8 | 205/205 | yes | 0 | 0 |
+| GTX 1650 | zoomed_edges | 1× | **0.53** | 0.56 | 1,881.1 | 19/205 | no | 212,480 | 254,151 |
+| Intel UHD 630 | overview_fit | 4× | **5.56** | 6.24 | 180.0 | 205/205 | yes | 0 | 0 |
+| Intel UHD 630 | zoomed_edges | 4× | 37.36 | 40.18 | 26.8 | 19/205 | no | 212,480 | 254,151 |
+| Intel UHD 630 | overview_fit | 1× | **4.47** | 6.77 | 223.7 | 205/205 | yes | 0 | 0 |
+| Intel UHD 630 | zoomed_edges | 1× | **4.72** | 6.56 | 211.8 | 19/205 | no | 212,480 | 254,151 |
+
+Key finding: on Intel UHD 630, switching from 4× to 1× MSAA via the `QualityGovernor` speeds up
+zoomed edge rendering by **7.9×** (37.36 ms → 4.72 ms, 26.8 → 211.8 fps) with zero target
+reallocation because both 1× and 4× `OffscreenTarget`s are preallocated.
+
+## 2. `Whole_BoB_v5_net.nc` (18 MB, NETCDF3_CLASSIC, multi-scale 445 m–32.9 km edges)
+
+- Tiles: **16** sparse tiles (**0 empty**), **6.4 MB VRAM**
+- Load: `read_ugrid` 436.0 ms, `build_tiles` 47.8 ms, upload @ 3 ms budget **3.4 ms (1 slice)**
+- `overview_fit` (GTX 1650, 4×): **0.85 ms / 1,183.3 fps** — preview raster + **13,851 coarse
+  offshore lines** visible while dense 445 m Meghna edges stay auto-hidden via per-tile `p90` LOD.
+- `zoomed_edges` (GTX 1650, 4×): **0.83 ms / 1,210.7 fps** — BVH culled to **1/16 tiles**
+  (7,441 tris, 5,592 lines).
+
+## 3. M2 caveats / M5 follow-ups
+
+- `build_tiles` is currently single-threaded (~743 ms on 1M faces); parallelizing tile packing &
+  preview rasterization with `rayon` is flagged for M5 to bring warm open-to-first-frame well under
+  0.5 s.
+- `TextRenderer::draw_text` still allocates per call when overlay text draws (acceptable in M2;
+  cached glyph atlas / label cache flagged for M5).
+- `Render` pass has no depth attachment yet (2D painter order); depth deferred until needed.
+- Metadata-only `<50 ms` tree preview + scripted 10 s GUI pan/zoom trace + `puffin` allocation
+  audit are part of the M4b/M5 gate (`task115`).

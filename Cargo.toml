@@ -20,6 +20,7 @@ directories = "6"
 geographiclib-rs = "0.2"
 memmap2 = "0.9"
 rayon = "1"
+rfd = "0.15"
 eframe = { version = "0.38.1" }
 egui = "0.38.1"
 fontdue = "0.9"
