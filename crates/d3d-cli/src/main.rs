@@ -1861,6 +1861,7 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
                     })?;
                     let mut locked_json = Value::Null;
                     if spec.range.is_none()
+                        && spec.auto_percentile.is_none()
                         && ws_style.and_then(|s| s.range_min).is_none()
                         && let Ok((lo, hi, samples)) =
                             compute_global_range(&base_src, &var_name, None, 2.0, 98.0)
@@ -1891,9 +1892,12 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
             }
         }
     } else if spec.time.is_some() || spec.var.is_some() {
-        return Err(D3dError::UnsupportedFormat(
-            "time slicing (`--time`) requires a *_map.nc file with a CF time axis".into(),
-        ));
+        let what = if spec.var.is_some() && spec.time.is_none() {
+            "`--var` requires a *_map.nc file with a CF time axis"
+        } else {
+            "time slicing (`--time`) requires a *_map.nc file with a CF time axis"
+        };
+        return Err(D3dError::UnsupportedFormat(what.into()));
     }
 
     let mut scalar_data: Option<(ScalarLocation, String, String, Vec<f32>)> = time_scalar;
@@ -2261,6 +2265,52 @@ fn cmd_times(file: &Path) -> Result<Value, D3dError> {
     }
 }
 
+/// Parses an inclusive `--time-range a:b` where endpoints may be 0-based indices or ISO-8601
+/// UTC timestamps (which themselves contain `:`). Empty endpoints mean start/end.
+fn resolve_time_range(
+    raw: &str,
+    axis: &d3d_core::time::TimeAxis,
+) -> Result<(usize, usize), D3dError> {
+    let r = raw.trim();
+    let nt = axis.len();
+    if nt == 0 {
+        return Err(D3dError::BadArgs("time axis is empty".into()));
+    }
+    let resolve = |tok: &str, is_start: bool| -> Option<usize> {
+        let t = tok.trim();
+        if t.is_empty() {
+            return Some(if is_start { 0 } else { nt - 1 });
+        }
+        axis.resolve_selector(t).ok()
+    };
+    // Support `a..b` / `a,b` as unambiguous aliases, then any `:` split where both sides resolve.
+    let mut candidates: Vec<&str> = Vec::new();
+    if r.contains("..") {
+        candidates.push("..");
+    }
+    if r.contains(',') {
+        candidates.push(",");
+    }
+    candidates.push(":");
+    for sep in candidates {
+        for (idx, _) in r.match_indices(sep) {
+            let left = &r[..idx];
+            let right = &r[idx + sep.len()..];
+            if let (Some(a), Some(b)) = (resolve(left, true), resolve(right, false)) {
+                if a > b {
+                    return Err(D3dError::BadArgs(format!(
+                        "--time-range start {a} is after end {b}"
+                    )));
+                }
+                return Ok((a, b));
+            }
+        }
+    }
+    Err(D3dError::BadArgs(format!(
+        "--time-range `{raw}` is invalid (use `start:end` with 0-based indices or ISO-8601 UTC timestamps)"
+    )))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_animate(cli: &Cli) -> Result<Value, D3dError> {
     let Some(Commands::Animate {
@@ -2358,27 +2408,7 @@ fn cmd_animate(cli: &Cli) -> Result<Value, D3dError> {
         return Err(D3dError::BadArgs("time axis is empty".into()));
     }
     let (t0, t1) = match time_range {
-        Some(r) => {
-            let (a, b) = r.split_once(':').ok_or_else(|| {
-                D3dError::BadArgs("--time-range needs `a:b` (indices or ISO UTC)".into())
-            })?;
-            let a = if a.trim().is_empty() {
-                0
-            } else {
-                axis.resolve_selector(a)?
-            };
-            let b = if b.trim().is_empty() {
-                nt - 1
-            } else {
-                axis.resolve_selector(b)?
-            };
-            if a > b {
-                return Err(D3dError::BadArgs(format!(
-                    "--time-range start {a} is after end {b}"
-                )));
-            }
-            (a, b)
-        }
+        Some(r) => resolve_time_range(r, axis)?,
         None => (0, nt - 1),
     };
     let indices: Vec<usize> = (t0..=t1).step_by(stride).collect();
@@ -2590,12 +2620,18 @@ fn cmd_animate(cli: &Cli) -> Result<Value, D3dError> {
     if is_workspace && let Ok(ws) = workspace_read(input) {
         ws_overlays = Some(ws.overlays);
     }
-    let title_text = title.clone().or_else(|| {
-        ws_overlays
-            .as_ref()
-            .and_then(|o| o.title.clone())
-            .filter(|s| !s.is_empty())
-    });
+    let title_text = title
+        .clone()
+        .or_else(|| {
+            ws_overlays
+                .as_ref()
+                .and_then(|o| o.title.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            let stem = input.file_name().and_then(|n| n.to_str()).unwrap_or("map");
+            Some(format!("{var_name} — {stem}"))
+        });
     let overlays_base = OverlayConfig {
         colorbar: *colorbar || ws_overlays.as_ref().is_some_and(|o| o.colorbar),
         scale_bar: *scale_bar || ws_overlays.as_ref().is_some_and(|o| o.scale_bar),
@@ -2799,7 +2835,7 @@ fn describe_value() -> Value {
             "query": {"args": ["file", "--lon X --lat Y | --face ID | --node ID | --points ..."], "output": "hit, face{face_id,nodes,centroid,z,area_m2}, nearest_node; CPU only (no GPU)"},
             "render": {"args": ["input", "-o out.png", "--width/--height", "--bbox|--fit", "--colormap", "--range|--auto-percentile", "--stretch", "--colorbar", "--scale-bar", "--graticule", "--edges", "--nodes", "--theme", "--quality", "--time idx|iso", "--var name", "--save-workspace"], "output": "png + pixel hash + scalar/time metadata"},
             "workspace": {"subcommands": ["create", "add-layer", "set-style", "remove-layer", "list", "validate", "inspect"], "kinds": ["mesh_fill", "mesh_edges", "mesh_nodes", "polyline"], "stretches": ["linear", "symlog", "power"]},
-            "animate": {"args": ["input", "-o out.mp4|webm|gif|dir/", "--width/--height", "--fps", "--format", "--crf", "--time-range a:b", "--stride N", "--var", "--colormap", "--range", "--stretch", "--colorbar", "--scale-bar", "--graticule", "--title", "--no-timestamp", "--edges", "--nodes", "--progress-jsonl", "--ffmpeg"], "output": "deterministic animation; final JSON output/frames/duration/hash/bytes; PNG sequence fallback when ffmpeg missing"},
+            "animate": {"args": ["input", "-o out.mp4|webm|gif|dir/", "--width/--height", "--fps", "--format mp4|webm|gif|png|png_sequence|png-sequence|sequence", "--crf", "--time-range a:b (indices or ISO UTC; also a..b)", "--stride N", "--var", "--colormap", "--reverse", "--range", "--auto-percentile", "--stretch", "--colorbar", "--scale-bar", "--graticule", "--title", "--no-timestamp", "--edges auto|on|off", "--nodes auto|on|off", "--quality", "--layers id1,id2", "--progress-jsonl", "--ffmpeg path"], "output": "deterministic animation; final JSON output/frames/duration/hash/bytes; PNG sequence fallback when ffmpeg missing"},
             "batch": {"args": ["script.json|-"], "output": "JSON array of per-op results; each file loaded once"},
             "adapters": {"output": "list of wgpu adapters (device_type Cpu = software fallback)"},
             "self-check": {"output": "version, adapters, selected adapter, ffmpeg, netcdf_c_linked, log/config paths"},

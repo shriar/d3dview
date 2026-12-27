@@ -1020,6 +1020,30 @@ fn phase2_map_times_and_render_time_fixtures() {
         v9["time"]["locked_range"]["range_max"]
     );
     assert_eq!(v1["scalar"]["range_min"], v9["scalar"]["range_min"]);
+    // --auto-percentile opts out of the locked global range (per-slice range)
+    let png_ap = dir.join("ap.png");
+    let oap = run(&[
+        "--json",
+        "--no-timing",
+        "--backend",
+        "cpu",
+        "render",
+        map4.to_str().unwrap(),
+        "-o",
+        png_ap.to_str().unwrap(),
+        "--width",
+        "160",
+        "--height",
+        "120",
+        "--time",
+        "0",
+        "--auto-percentile",
+        "0,100",
+    ]);
+    assert_eq!(code(&oap), 0, "{}", String::from_utf8_lossy(&oap.stdout));
+    let vap = json_out(&oap);
+    assert!(vap["time"]["locked_range"].is_null());
+    assert_ne!(vap["scalar"]["range_min"], v1["scalar"]["range_min"]);
 
     // node variable time slice + NETCDF3 variant
     let png_n = dir.join("node5.png");
@@ -1159,6 +1183,22 @@ fn phase2_animate_png_sequence_deterministic_and_ffmpeg() {
     assert!((va["duration_s"].as_f64().unwrap() - 0.6).abs() < 1e-9);
     assert_eq!(va["hash"], vb["hash"]);
     assert_eq!(va["bytes"], vb["bytes"]);
+    // ISO-8601 time-range endpoints (contain ':') resolve to the same indices/frames
+    let seq_iso = dir.join("seq_iso");
+    let oiso = run(&[
+        &common[..],
+        &[
+            "-o",
+            seq_iso.to_str().unwrap(),
+            "--time-range",
+            "2025-07-15T00:00:00Z:2025-07-15T04:00:00Z",
+        ],
+    ]
+    .concat());
+    assert_eq!(code(&oiso), 0, "{}", String::from_utf8_lossy(&oiso.stdout));
+    let viso = json_out(&oiso);
+    assert_eq!(viso["time_indices"], serde_json::json!([0, 2, 4]));
+    assert_eq!(viso["hash"], va["hash"]);
     let mut fa: Vec<PathBuf> = std::fs::read_dir(&seq_a)
         .unwrap()
         .map(|e| e.unwrap().path())
