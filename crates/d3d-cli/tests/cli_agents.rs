@@ -526,3 +526,62 @@ fn render_command_deterministic_and_workspace_batch() {
     assert_eq!(code(&ot), 3);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tiny_fixture_render_headless_and_deterministic() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny_grid.nc");
+    assert!(fixture.exists());
+    let dir = temp_dir("tiny");
+    let a = dir.join("a.png");
+    let b = dir.join("b.png");
+    let out_a = run(&[
+        "--json",
+        "--no-timing",
+        "--backend",
+        "cpu",
+        "render",
+        fixture.to_str().unwrap(),
+        "-o",
+        a.to_str().unwrap(),
+        "--width",
+        "320",
+        "--height",
+        "240",
+        "--colorbar",
+    ]);
+    assert_eq!(
+        code(&out_a),
+        0,
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out_a.stdout),
+        String::from_utf8_lossy(&out_a.stderr)
+    );
+    let va = json_out(&out_a);
+    assert_eq!(va["ok"], true);
+    assert_eq!(va["stats"]["triangles_submitted"], 8);
+    assert_eq!(va["stats"]["lines_submitted"], 12);
+    let out_b = run(&[
+        "--json",
+        "--no-timing",
+        "--backend",
+        "cpu",
+        "render",
+        fixture.to_str().unwrap(),
+        "-o",
+        b.to_str().unwrap(),
+        "--width",
+        "320",
+        "--height",
+        "240",
+        "--colorbar",
+    ]);
+    assert_eq!(code(&out_b), 0);
+    let vb = json_out(&out_b);
+    assert_eq!(va["pixel_hash"], vb["pixel_hash"]);
+    assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap());
+
+    // unsupported extension / non-mesh file error paths via workspace: missing file
+    let out = run(&["--json", "stats", "/tmp/no-such-grid-cli.nc"]);
+    assert_eq!(code(&out), 5);
+    let _ = std::fs::remove_dir_all(&dir);
+}
