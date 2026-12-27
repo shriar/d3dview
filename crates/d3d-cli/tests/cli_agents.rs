@@ -689,3 +689,120 @@ fn render_scalar_flags_and_stretch_resolved() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn workspace_relative_source_topmost_mesh_and_layer_filter() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny_grid.nc");
+    let dir = temp_dir("wsrel");
+    std::fs::copy(&fixture, dir.join("grid.nc")).unwrap();
+    // Overlay source intentionally does not exist: render must skip polyline layers.
+    std::fs::write(dir.join("lines.pli"), b"*\n").unwrap();
+    let ws = dir.join("demo.d3dv.json");
+    let ws_s = ws.to_str().unwrap();
+    let out = run(&["--json", "workspace", "create", ws_s]);
+    assert_eq!(code(&out), 0);
+    for (id, kind, source) in [
+        ("bottom", "mesh_fill", "grid.nc"),
+        ("top", "mesh_fill", "grid.nc"),
+        ("overlay", "polyline", "lines.pli"),
+    ] {
+        let out = run(&[
+            "--json",
+            "workspace",
+            "add-layer",
+            ws_s,
+            "--id",
+            id,
+            "--source",
+            source,
+            "--kind",
+            kind,
+            "--scalar",
+            if kind == "mesh_fill" { "z" } else { "" },
+        ]);
+        assert_eq!(
+            code(&out),
+            0,
+            "{id}: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+    let out = run(&[
+        "--json",
+        "workspace",
+        "set-style",
+        ws_s,
+        "--id",
+        "top",
+        "--colormap",
+        "viridis",
+    ]);
+    assert_eq!(code(&out), 0);
+    let out = run(&["--json", "workspace", "validate", ws_s]);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(json_out(&out)["valid"], true);
+
+    let png = dir.join("top.png");
+    let png_s = png.to_str().unwrap();
+    // Default: topmost visible mesh layer (polyline overlay skipped, relative source resolved).
+    let out = run(&[
+        "--json",
+        "--no-timing",
+        "--backend",
+        "cpu",
+        "render",
+        ws_s,
+        "-o",
+        png_s,
+        "--width",
+        "320",
+        "--height",
+        "240",
+    ]);
+    assert_eq!(
+        code(&out),
+        0,
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = json_out(&out);
+    assert_eq!(v["scalar"]["colormap"], "viridis");
+    assert!(png.exists());
+
+    // Explicit --layers filter selects the bottom layer style.
+    let out = run(&[
+        "--json",
+        "--no-timing",
+        "--backend",
+        "cpu",
+        "render",
+        ws_s,
+        "-o",
+        png_s,
+        "--width",
+        "320",
+        "--height",
+        "240",
+        "--layers",
+        "bottom",
+    ]);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
+    let v = json_out(&out);
+    assert_eq!(v["scalar"]["colormap"], "bathymetry");
+
+    // Filtering to only the polyline layer has no mesh -> validation exit 7.
+    let out = run(&[
+        "--json",
+        "--backend",
+        "cpu",
+        "render",
+        ws_s,
+        "-o",
+        png_s,
+        "--layers",
+        "overlay",
+    ]);
+    assert_eq!(code(&out), 7);
+    let _ = std::fs::remove_dir_all(&dir);
+}

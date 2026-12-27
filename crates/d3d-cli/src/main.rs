@@ -1556,19 +1556,25 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
             .layers
             .as_ref()
             .map(|s| s.split(',').map(|v| v.trim().to_string()).collect());
+        // Topmost visible mesh layer (index order = z-order, last is topmost). Polyline
+        // overlay layers are skipped for the base mesh render.
         let layer = ws
             .layers
             .iter()
+            .rev()
             .find(|l| {
                 l.visible
                     && !l.source.is_empty()
+                    && !matches!(l.kind, LayerKind::Polyline)
                     && wanted
                         .as_ref()
                         .is_none_or(|ids| ids.iter().any(|id| id == &l.id))
             })
             .cloned()
             .ok_or_else(|| {
-                D3dError::Validation("workspace has no matching visible layer with a source".into())
+                D3dError::Validation(
+                    "workspace has no matching visible mesh layer with a source".into(),
+                )
             })?;
         let src = resolve_workspace_source(&spec.input, &layer.source);
         let mesh = read_ugrid(&src, &read_opts(cli))?;
@@ -1677,10 +1683,14 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
         colormap_name.to_ascii_lowercase().as_str(),
         "flat" | "none" | "off"
     );
+    let layer_kind = layer.as_ref().map(|l| l.kind);
     let scalar_choice = layer
         .as_ref()
         .and_then(|l| l.scalar.clone())
-        .unwrap_or_else(|| "z".into());
+        .unwrap_or_else(|| match layer_kind {
+            Some(LayerKind::MeshEdges) => "edge_length".into(),
+            _ => "z".into(),
+        });
     let mut scalar_data: Option<(ScalarLocation, String, String, Vec<f32>)> = None;
     if !flat {
         match scalar_choice.as_str() {
@@ -1782,9 +1792,10 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
             show_nan_swatch: true,
             nan_color: [0.33, 0.37, 0.41],
             opacity,
-            draw_edges: lo.draw_edges,
+            draw_edges: lo.draw_edges || matches!(layer_kind, Some(LayerKind::MeshEdges)),
             force_edges: lo.force_edges,
         };
+        overlays.nan_swatch = true;
         let (rgba, stats, style) = renderer
             .render_to_image_with_style(
                 &ctx.device,
