@@ -256,7 +256,12 @@ pub fn symmetric_range(min: f64, max: f64) -> (f64, f64) {
 }
 
 /// Nice rounded colorbar ticks `(data_value, normalized_pos_0_to_1)` following `stretch`.
-pub fn colorbar_ticks(min: f64, max: f64, stretch: Stretch, target_count: usize) -> Vec<(f64, f32)> {
+pub fn colorbar_ticks(
+    min: f64,
+    max: f64,
+    stretch: Stretch,
+    target_count: usize,
+) -> Vec<(f64, f32)> {
     let count = target_count.clamp(2, 9);
     let lo = min.min(max);
     let hi = max.max(min);
@@ -284,14 +289,15 @@ fn round_nice(v: f64, span: f64) -> f64 {
 
 /// Formats a colorbar tick label cleanly (no trailing `.00000`).
 pub fn format_tick(v: f64) -> String {
-    if v.abs() >= 10_000.0 {
-        format!("{v:.0}")
-    } else if v.abs() >= 100.0 {
+    if v.abs() >= 100.0 {
         format!("{v:.0}")
     } else if v.abs() >= 10.0 {
         format!("{v:.1}").trim_end_matches(".0").to_string()
     } else if v.abs() >= 1e-4 {
-        format!("{v:.2}").trim_end_matches('0').trim_end_matches('.').to_string()
+        format!("{v:.2}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
     } else {
         "0".to_string()
     }

@@ -1,15 +1,18 @@
-//! `D3dApp` — wires the M0.5 shell to the M2 sparse-tile renderer, f64 camera/input,
-//! quality governor, background UGRID loader (`rfd` + drag-drop + CLI arg), and progressive upload.
+//! `D3dApp` — wires the M0.5 shell to the M2 sparse-tile renderer and M3 node/face/edge
+//! scalar coloring, LUT colormaps, smart bathymetry defaults, Inspector style controls,
+//! edge-scalar zoom-hint pill, f64 camera/input, quality governor, and background loader.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
+use d3d_core::geo::{ScalarLocation, edge_lengths, face_areas};
 use d3d_core::ugrid::read_ugrid;
-use d3d_core::{CancelToken, OverlayConfig, ReadOptions, logging};
+use d3d_core::{CancelToken, Mesh, OverlayConfig, ReadOptions, logging};
 use d3d_render::{
-    AdapterReport, Camera2D, CameraAnimator, DEFAULT_TARGET_FACES, LayerDrawOptions, MeshCpuTiles,
-    QualityGovernor, TileAabb, build_tiles, dynamic_utm_label, inverse_web_mercator,
+    AdapterReport, Camera2D, CameraAnimator, Colormap, DEFAULT_TARGET_FACES, LayerDrawOptions,
+    MeshCpuTiles, QualityGovernor, ScalarStyle, TileAabb, build_tiles, dynamic_utm_label,
+    inverse_web_mercator, smart_default_range, symmetric_range,
 };
 use eframe::egui;
 
@@ -18,9 +21,9 @@ use crate::layout::{
     LoadOutcome, SecondaryCrsReadout, UiLayoutState, default_layout_path, load_layout, save_layout,
 };
 use crate::panels::{
-    self, ShellAction, StatusInfo, show_error_dialog, show_left_panel, show_log_panel,
-    show_perf_hud, show_right_panel, show_shortcut_sheet, show_status_bar, show_time_bar_slot,
-    show_toasts, show_toolbar,
+    self, InspectorState, ScalarChoice, ShellAction, StatusInfo, show_error_dialog,
+    show_left_panel, show_log_panel, show_perf_hud, show_right_panel, show_shortcut_sheet,
+    show_status_bar, show_time_bar_slot, show_toasts, show_toolbar,
 };
 use crate::theme::{Palette, apply_theme, install_fonts};
 use crate::ui_state::{AppLog, ErrorDialog, LogLevel, SavedPanels, ToastAction, ToastQueue};
@@ -34,6 +37,8 @@ enum LoadEvent {
         path: PathBuf,
         crs_label: String,
         cpu: Box<MeshCpuTiles>,
+        node_z: Option<Vec<f32>>,
+        mesh_for_derived: Box<Mesh>,
         elapsed_ms: f64,
     },
     Failed {
@@ -66,6 +71,15 @@ pub struct D3dApp {
     last_canvas_px: (f64, f64),
     cursor_text: String,
     loaded_crs_label: String,
+    // M3 scalar state
+    loaded_mesh: Option<Mesh>,
+    node_z_f32: Option<Vec<f32>>,
+    face_area_f32: Option<Vec<f32>>,
+    edge_len_f32: Option<Vec<f32>>,
+    scalar_choice: ScalarChoice,
+    scalar_style: ScalarStyle,
+    draw_edges: bool,
+    force_edges: bool,
     quality_gov: QualityGovernor,
     last_frame_start: Option<Instant>,
     rolling_frame_ms: f64,
@@ -78,7 +92,6 @@ pub struct D3dApp {
     log: AppLog,
     toasts: ToastQueue,
     error_dialog: Option<ErrorDialog>,
-    // Optional smoke & bench drivers
     smoke_start: Option<Instant>,
     smoke_secs: Option<f32>,
     bench_frames: Option<u32>,
@@ -142,6 +155,14 @@ impl D3dApp {
             last_canvas_px: (800.0, 600.0),
             cursor_text: "—°E, —°N".into(),
             loaded_crs_label: String::new(),
+            loaded_mesh: None,
+            node_z_f32: None,
+            face_area_f32: None,
+            edge_len_f32: None,
+            scalar_choice: ScalarChoice::Flat,
+            scalar_style: ScalarStyle::default(),
+            draw_edges: true,
+            force_edges: false,
             quality_gov: QualityGovernor::default(),
             last_frame_start: None,
             rolling_frame_ms: 0.0,
@@ -162,7 +183,6 @@ impl D3dApp {
             bench_done: false,
         };
 
-        // Optional CLI file path (`d3dview path/to/grid_net.nc`).
         if let Some(arg) = std::env::args().skip(1).find(|a| !a.starts_with('-')) {
             app.start_load(PathBuf::from(arg));
         }
@@ -170,12 +190,97 @@ impl D3dApp {
         Ok(app)
     }
 
+    fn current_scalar_values(&self) -> Option<&[f32]> {
+        match self.scalar_choice {
+            ScalarChoice::Flat => None,
+            ScalarChoice::NodeZ => self.node_z_f32.as_deref(),
+            ScalarChoice::FaceArea => self.face_area_f32.as_deref(),
+            ScalarChoice::EdgeLength => self.edge_len_f32.as_deref(),
+        }
+    }
+
+    fn select_scalar(&mut self, choice: ScalarChoice) {
+        self.scalar_choice = choice;
+        match choice {
+            ScalarChoice::Flat => {
+                self.scalar_style.active = false;
+                self.canvas.recolor_preview(&self.scalar_style);
+                self.canvas.reset_geom_upload_counter();
+            }
+            ScalarChoice::NodeZ => {
+                if let Some(vals) = self.node_z_f32.clone() {
+                    let (lo, hi) = smart_default_range(&vals, Colormap::Bathymetry);
+                    self.scalar_style = ScalarStyle {
+                        active: true,
+                        domain: ScalarLocation::Node,
+                        name: "z".into(),
+                        units: "m".into(),
+                        colormap: Colormap::Bathymetry,
+                        range_min: lo,
+                        range_max: hi,
+                        ..self.scalar_style.clone()
+                    };
+                    self.canvas.write_scalar_slice(ScalarLocation::Node, &vals);
+                    self.canvas.recolor_preview(&self.scalar_style);
+                    self.canvas.reset_geom_upload_counter();
+                }
+            }
+            ScalarChoice::FaceArea => {
+                if self.face_area_f32.is_none()
+                    && let Some(m) = &self.loaded_mesh
+                    && let Ok(areas) = face_areas(m, None)
+                {
+                    self.face_area_f32 = Some(areas.into_iter().map(|v| v as f32).collect());
+                }
+                if let Some(vals) = self.face_area_f32.clone() {
+                    let (lo, hi) = smart_default_range(&vals, Colormap::Viridis);
+                    self.scalar_style = ScalarStyle {
+                        active: true,
+                        domain: ScalarLocation::Face,
+                        name: "area".into(),
+                        units: "m2".into(),
+                        colormap: Colormap::Viridis,
+                        range_min: lo,
+                        range_max: hi,
+                        ..self.scalar_style.clone()
+                    };
+                    self.canvas.write_scalar_slice(ScalarLocation::Face, &vals);
+                    self.canvas.reset_geom_upload_counter();
+                }
+            }
+            ScalarChoice::EdgeLength => {
+                if self.edge_len_f32.is_none()
+                    && let Some(m) = &self.loaded_mesh
+                    && let Ok(lens) = edge_lengths(m, None)
+                {
+                    self.edge_len_f32 = Some(lens.into_iter().map(|v| v as f32).collect());
+                }
+                if let Some(vals) = self.edge_len_f32.clone() {
+                    let (lo, hi) = smart_default_range(&vals, Colormap::Turbo);
+                    self.scalar_style = ScalarStyle {
+                        active: true,
+                        domain: ScalarLocation::Edge,
+                        name: "edge_length".into(),
+                        units: "m".into(),
+                        colormap: Colormap::Turbo,
+                        range_min: lo,
+                        range_max: hi,
+                        ..self.scalar_style.clone()
+                    };
+                    self.canvas.write_scalar_slice(ScalarLocation::Edge, &vals);
+                    self.canvas.reset_geom_upload_counter();
+                }
+            }
+        }
+        self.needs_render = true;
+    }
+
     fn start_load(&mut self, path: PathBuf) {
         let lower = path.display().to_string().to_ascii_lowercase();
         if !lower.ends_with(".nc") {
             let p_str = path.display().to_string();
             if lower.ends_with(".pli") || lower.ends_with(".d3dv.json") {
-                self.layout.push_recent(p_str.clone());
+                self.layout.push_recent(p_str);
                 self.layout_dirty = true;
                 self.toasts.push(
                     LogLevel::Info,
@@ -214,12 +319,18 @@ impl D3dApp {
                         fraction: 0.80,
                     });
                     let crs_label = mesh.crs.label();
+                    let node_z = mesh
+                        .node_z
+                        .as_ref()
+                        .map(|z| z.iter().map(|&v| v as f32).collect::<Vec<f32>>());
                     let cpu = build_tiles(&mesh, DEFAULT_TARGET_FACES);
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let _ = tx.send(LoadEvent::Done {
                         path: path_bg,
                         crs_label,
                         cpu: Box::new(cpu),
+                        node_z,
+                        mesh_for_derived: Box::new(mesh),
                         elapsed_ms,
                     });
                 }
@@ -272,9 +383,12 @@ impl D3dApp {
                         path,
                         crs_label,
                         cpu,
+                        node_z,
+                        mesh_for_derived,
                         elapsed_ms,
                     } => {
-                        loaded_event = Some((path, crs_label, cpu, elapsed_ms));
+                        loaded_event =
+                            Some((path, crs_label, cpu, node_z, mesh_for_derived, elapsed_ms));
                         finished = true;
                         break;
                     }
@@ -292,12 +406,22 @@ impl D3dApp {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
 
-        if let Some((path, crs_label, cpu, elapsed_ms)) = loaded_event {
+        if let Some((path, crs_label, cpu, node_z, mesh, elapsed_ms)) = loaded_event {
             let faces = cpu.face_count;
             let nodes = cpu.node_count;
             let tiles = cpu.tiles.len();
             let bounds = cpu.bounds;
             self.canvas.set_mesh(*cpu);
+            self.loaded_mesh = Some(*mesh);
+            self.node_z_f32 = node_z;
+            self.face_area_f32 = None;
+            self.edge_len_f32 = None;
+            self.force_edges = false;
+            if self.node_z_f32.is_some() {
+                self.select_scalar(ScalarChoice::NodeZ);
+            } else {
+                self.select_scalar(ScalarChoice::Flat);
+            }
             let p_str = path.display().to_string();
             let short = path
                 .file_name()
@@ -420,6 +544,51 @@ impl D3dApp {
                         load.cancel.cancel();
                     }
                 }
+                ShellAction::SelectScalar(c) => self.select_scalar(c),
+                ShellAction::StyleChanged => {
+                    if self.scalar_style.active && self.scalar_style.domain == ScalarLocation::Node
+                    {
+                        self.canvas.recolor_preview(&self.scalar_style);
+                    }
+                    self.canvas.reset_geom_upload_counter();
+                    self.needs_render = true;
+                }
+                ShellAction::ResetRange => {
+                    if let Some(vals) = self.current_scalar_values() {
+                        let (lo, hi) = smart_default_range(vals, self.scalar_style.colormap);
+                        self.scalar_style.range_min = lo;
+                        self.scalar_style.range_max = hi;
+                        if self.scalar_style.domain == ScalarLocation::Node {
+                            self.canvas.recolor_preview(&self.scalar_style);
+                        }
+                        self.canvas.reset_geom_upload_counter();
+                        self.needs_render = true;
+                    }
+                }
+                ShellAction::SymmetricRange => {
+                    let (lo, hi) =
+                        symmetric_range(self.scalar_style.range_min, self.scalar_style.range_max);
+                    self.scalar_style.range_min = lo;
+                    self.scalar_style.range_max = hi;
+                    if self.scalar_style.domain == ScalarLocation::Node {
+                        self.canvas.recolor_preview(&self.scalar_style);
+                    }
+                    self.canvas.reset_geom_upload_counter();
+                    self.needs_render = true;
+                }
+                ShellAction::ZoomInEdges => {
+                    let target = Camera2D {
+                        center_x: self.camera.center_x,
+                        center_y: self.camera.center_y,
+                        pixels_per_meter: (self.camera.pixels_per_meter * 4.0)
+                            .clamp(Camera2D::MIN_PPM, Camera2D::MAX_PPM),
+                    };
+                    self.animate_to(target, 200);
+                }
+                ShellAction::ForceEdgesToggle => {
+                    self.force_edges = !self.force_edges;
+                    self.needs_render = true;
+                }
                 ShellAction::ToggleLeft => {
                     self.saved_panels = None;
                     self.layout.show_left = !self.layout.show_left;
@@ -534,7 +703,6 @@ impl D3dApp {
         let vh = (canvas_rect.height() * ppp).max(1.0) as f64;
         self.last_canvas_px = (vw, vh);
 
-        // Live cursor coordinate readout (dynamic UTM zone).
         if let Some(pos) = resp.hover_pos() {
             let local = [
                 (pos.x - canvas_rect.left()) * ppp,
@@ -562,7 +730,6 @@ impl D3dApp {
         let shift = ctx.input(|i| i.modifiers.shift);
         let box_active = self.zoom_box_mode || shift;
 
-        // Zoom box (`Shift+drag` or toolbar toggle).
         if box_active && resp.drag_started_by(egui::PointerButton::Primary) {
             self.zoom_box_start = resp.interact_pointer_pos();
             self.cam_anim = None;
@@ -619,7 +786,6 @@ impl D3dApp {
             }
         }
 
-        // Scroll wheel pan/zoom + trackpad pinch zoom.
         if resp.hovered() {
             let (scroll, pinch) = ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
             if let Some(pos) = resp.hover_pos() {
@@ -651,7 +817,6 @@ impl eframe::App for D3dApp {
         let frame_start = Instant::now();
         if let Some(prev) = self.last_frame_start {
             let dt_ms = frame_start.duration_since(prev).as_secs_f64() * 1000.0;
-            // Only feed active interaction/animation frames into the quality governor.
             if self.needs_render || self.cam_anim.is_some() {
                 self.rolling_frame_ms = if self.rolling_frame_ms <= 0.0 {
                     dt_ms
@@ -668,16 +833,14 @@ impl eframe::App for D3dApp {
 
         self.poll_loader(&ctx);
 
-        // Progressive tile upload (3 ms/frame budget so existing map never stalls).
-        let (_up, more_uploads) = self.canvas.pump_uploads(Duration::from_millis(3));
-        if _up > 0 {
+        let (up, more_uploads) = self.canvas.pump_uploads(Duration::from_millis(3));
+        if up > 0 {
             self.needs_render = true;
         }
         if more_uploads {
             ctx.request_repaint();
         }
 
-        // Advance active camera easing animation.
         if let Some(anim) = &self.cam_anim {
             let (cam, done) = anim.sample();
             self.camera = cam;
@@ -689,7 +852,6 @@ impl eframe::App for D3dApp {
             }
         }
 
-        // Sync theme if System mode changed or user toggled theme.
         let want_dark = self.layout.theme_mode.resolve_dark(ctx.system_theme());
         if want_dark != self.applied_dark {
             self.applied_dark = want_dark;
@@ -699,14 +861,12 @@ impl eframe::App for D3dApp {
         }
         let palette = Palette::for_dark(self.applied_dark);
 
-        // Full-window drag-and-drop.
         let (dropped, drag_hovering) =
             ctx.input(|i| (i.raw.dropped_files.clone(), !i.raw.hovered_files.is_empty()));
         for f in dropped {
             self.start_load(f.path().to_path_buf());
         }
 
-        // Keyboard shortcuts (never steal single keys while typing).
         let typing = ctx.egui_wants_keyboard_input();
         let any_modal = self.show_help || self.error_dialog.is_some();
         let mut actions = Vec::new();
@@ -784,7 +944,21 @@ impl eframe::App for D3dApp {
                 );
             }
             if self.layout.show_right {
-                show_right_panel(ui, palette, &mut self.layout, &self.report, &mut actions);
+                show_right_panel(
+                    ui,
+                    palette,
+                    &mut self.layout,
+                    &self.report,
+                    InspectorState {
+                        has_mesh: self.canvas.mesh().is_some(),
+                        has_z: self.node_z_f32.is_some(),
+                        choice: self.scalar_choice,
+                        style: &mut self.scalar_style,
+                        draw_edges: &mut self.draw_edges,
+                        force_edges: &mut self.force_edges,
+                    },
+                    &mut actions,
+                );
             }
             let loading = self
                 .active_load
@@ -850,22 +1024,65 @@ impl eframe::App for D3dApp {
 
         if self.needs_render {
             let overlays = OverlayConfig {
-                colorbar: self.layout.show_colorbar && self.canvas.mesh().is_some(),
+                colorbar: self.layout.show_colorbar
+                    && self.canvas.mesh().is_some()
+                    && self.scalar_style.active,
                 scale_bar: self.layout.show_scale_bar && self.canvas.mesh().is_some(),
                 graticule: self.layout.show_graticule && self.canvas.mesh().is_some(),
                 title: None,
                 timestamp: None,
-                nan_swatch: false,
+                nan_swatch: self.scalar_style.show_nan_swatch,
+            };
+            let draw_opts = LayerDrawOptions {
+                draw_fill: self.scalar_choice != ScalarChoice::EdgeLength,
+                draw_edges: self.draw_edges || self.scalar_choice == ScalarChoice::EdgeLength,
+                force_edges: self.force_edges,
+                use_preview: self.scalar_choice == ScalarChoice::NodeZ
+                    || self.scalar_choice == ScalarChoice::Flat,
+                scalar: self.scalar_style.clone(),
+                ..Default::default()
             };
             self.canvas.render_frame(
                 palette,
                 &self.camera,
-                &LayerDrawOptions::default(),
+                &draw_opts,
                 quality,
                 &overlays,
                 &self.report,
             );
             self.needs_render = false;
+        }
+
+        // Edge-scalar zoom-hint pill (when an explicit edge scalar layer is LOD-hidden).
+        if self.scalar_choice == ScalarChoice::EdgeLength
+            && self.canvas.last_stats.edges_lod_hidden
+            && !self.force_edges
+        {
+            egui::Area::new(egui::Id::unique("edge_lod_hint"))
+                .fixed_pos(egui::pos2(canvas_rect.center().x, canvas_rect.top() + 26.0))
+                .pivot(egui::Align2::CENTER_CENTER)
+                .show(&ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(palette.bg_elevated.linear_multiply(0.95))
+                        .stroke(egui::Stroke::new(1.0, palette.accent_primary))
+                        .corner_radius(egui::CornerRadius::same(16))
+                        .inner_margin(egui::Margin::symmetric(12, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Edges hidden at this zoom")
+                                        .size(12.0)
+                                        .color(palette.text_primary),
+                                );
+                                if ui.small_button("Zoom in").clicked() {
+                                    actions.push(ShellAction::ZoomInEdges);
+                                }
+                                if ui.small_button("Show anyway").clicked() {
+                                    actions.push(ShellAction::ForceEdgesToggle);
+                                }
+                            });
+                        });
+                });
         }
 
         if self.open_files.is_empty() && !canvas_only {
@@ -959,14 +1176,15 @@ impl eframe::App for D3dApp {
                 let p50 = t[t.len() / 2];
                 let p95 = t[((t.len() - 1) as f64 * 0.95).round() as usize];
                 eprintln!(
-                    "bench: frames={} avg_frame_ms={:.2} p50={:.2} p95={:.2} fps={:.1} offscreen_renders={} target_resizes={}",
+                    "bench: frames={} avg_frame_ms={:.2} p50={:.2} p95={:.2} fps={:.1} offscreen_renders={} target_resizes={} style_updates={}",
                     t.len(),
                     avg,
                     p50,
                     p95,
                     if avg > 0.0 { 1000.0 / avg } else { 0.0 },
                     self.canvas.offscreen_renders,
-                    self.canvas.target_resizes
+                    self.canvas.target_resizes,
+                    self.canvas.style_updates()
                 );
                 self.bench_done = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);

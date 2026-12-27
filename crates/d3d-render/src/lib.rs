@@ -6,6 +6,7 @@
 
 pub mod adapter;
 pub mod camera;
+pub mod colormap;
 pub mod perf;
 pub mod quality;
 pub mod renderer;
@@ -18,9 +19,16 @@ pub use adapter::{
     parse_backend, select_adapter,
 };
 pub use camera::{Camera2D, CameraAnimator, dynamic_utm_label, inverse_web_mercator};
+pub use colormap::{
+    Colormap, LUT_SIZE, build_lut_rgba, colorbar_ticks, format_tick, normalize_scalar,
+    percentile_range, sample_lut, smart_default_range, symmetric_range,
+};
 pub use perf::{PerfResult, run_perf_spike};
 pub use quality::{QualityDecision, QualityGovernor};
-pub use renderer::{FrameStats, LayerDrawOptions, MeshGpuResource, ReadbackRing, SceneRenderer};
+pub use renderer::{
+    FrameStats, LayerDrawOptions, MeshGpuResource, ReadbackRing, ScalarRenderOptions, ScalarStyle,
+    SceneRenderer,
+};
 pub use target::{
     OffscreenTarget, TARGET_FORMAT, readback_rgba, render_only, render_to_png, render_to_rgba,
     write_png,

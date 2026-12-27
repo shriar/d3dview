@@ -79,6 +79,16 @@ pub struct TileData {
     pub positions: Vec<[f32; 2]>,
     pub tri_indices: Vec<u32>,
     pub edge_indices: Vec<u32>,
+    /// Global node id for each vertex in `positions` (used by node `write_scalar_slice`).
+    pub local_to_node: Vec<u32>,
+    /// Non-indexed face-corner positions (`3 * tri_count`) for exact per-face scalar coloring.
+    pub face_corner_positions: Vec<[f32; 2]>,
+    /// Global face id for each triangle (`face_corner_positions.len() / 3`).
+    pub tri_face_ids: Vec<u32>,
+    /// Non-indexed edge vertex positions (`2 * edge_count`) for exact per-edge scalar coloring.
+    pub edge_vertex_positions: Vec<[f32; 2]>,
+    /// Global edge id for each line segment (`edge_vertex_positions.len() / 2`).
+    pub edge_ids: Vec<u32>,
     pub face_count: usize,
     pub edge_count: usize,
     pub edge_len_median_m: f64,
@@ -192,6 +202,10 @@ pub struct PreviewRaster {
     pub height: u32,
     /// Mip levels from level 0 (`width × height`) down to `1×1`, RGBA8 premultiplied.
     pub mips: Vec<(u32, u32, Vec<u8>)>,
+    /// Per-pixel mean scalar (`NaN` for empty/uncovered pixels) for LUT recoloring.
+    pub mean_scalar: Vec<f32>,
+    /// Per-pixel hit count (`0` = transparent background).
+    pub coverage: Vec<u32>,
 }
 
 /// Complete CPU tiled representation of a mesh ready for progressive GPU upload.
@@ -288,6 +302,8 @@ pub fn build_preview_raster(
     };
     let n_px = (w as usize) * (h as usize);
     let mut coverage = vec![0u32; n_px];
+    let mut scalar_sum = vec![0.0f64; n_px];
+    let mut scalar_cnt = vec![0u32; n_px];
     let sx = (w as f64 - 1.0) / bw;
     let sy = (h as f64 - 1.0) / bh;
     for f in 0..mesh.face_count() {
@@ -299,13 +315,27 @@ pub fn build_preview_raster(
         let mut fmax_x = f64::NEG_INFINITY;
         let mut fmin_y = f64::INFINITY;
         let mut fmax_y = f64::NEG_INFINITY;
+        let mut fz_sum = 0.0f64;
+        let mut fz_cnt = 0u32;
         for &n in corners {
             let p = disp_xy[n as usize];
             fmin_x = fmin_x.min(p[0]);
             fmax_x = fmax_x.max(p[0]);
             fmin_y = fmin_y.min(p[1]);
             fmax_y = fmax_y.max(p[1]);
+            if let Some(nz) = &mesh.node_z {
+                let z = nz[n as usize];
+                if z.is_finite() {
+                    fz_sum += z;
+                    fz_cnt += 1;
+                }
+            }
         }
+        let fz_mean = if fz_cnt > 0 {
+            Some(fz_sum / fz_cnt as f64)
+        } else {
+            None
+        };
         let x0 =
             (((fmin_x - bounds.min_x) * sx).floor() as isize).clamp(0, w as isize - 1) as usize;
         let x1 = (((fmax_x - bounds.min_x) * sx).ceil() as isize).clamp(0, w as isize - 1) as usize;
@@ -318,13 +348,29 @@ pub fn build_preview_raster(
             for y in y0..=y1 {
                 let row = y * w as usize;
                 for x in x0..=x1 {
-                    coverage[row + x] = coverage[row + x].saturating_add(1);
+                    let idx = row + x;
+                    coverage[idx] = coverage[idx].saturating_add(1);
+                    if let Some(z) = fz_mean {
+                        scalar_sum[idx] += z;
+                        scalar_cnt[idx] = scalar_cnt[idx].saturating_add(1);
+                    }
                 }
             }
         } else {
             let cx = ((x0 + x1) / 2).min(w as usize - 1);
             let cy = ((y0 + y1) / 2).min(h as usize - 1);
-            coverage[cy * w as usize + cx] = coverage[cy * w as usize + cx].saturating_add(1);
+            let idx = cy * w as usize + cx;
+            coverage[idx] = coverage[idx].saturating_add(1);
+            if let Some(z) = fz_mean {
+                scalar_sum[idx] += z;
+                scalar_cnt[idx] = scalar_cnt[idx].saturating_add(1);
+            }
+        }
+    }
+    let mut mean_scalar = vec![f32::NAN; n_px];
+    for i in 0..n_px {
+        if scalar_cnt[i] > 0 {
+            mean_scalar[i] = (scalar_sum[i] / scalar_cnt[i] as f64) as f32;
         }
     }
     let mut level0 = vec![0u8; n_px * 4];
@@ -337,6 +383,19 @@ pub fn build_preview_raster(
             level0[i * 4 + 3] = 255;
         }
     }
+    let mips = build_premultiplied_mips(w, h, level0);
+    PreviewRaster {
+        bounds,
+        width: w,
+        height: h,
+        mips,
+        mean_scalar,
+        coverage,
+    }
+}
+
+/// Builds box-filtered premultiplied-alpha mip levels down to `1×1`.
+pub fn build_premultiplied_mips(w: u32, h: u32, level0: Vec<u8>) -> Vec<(u32, u32, Vec<u8>)> {
     let mut mips = vec![(w, h, level0)];
     loop {
         let (pw, ph, prev) = mips.last().expect("mip 0 exists");
@@ -371,12 +430,7 @@ pub fn build_preview_raster(
         }
         mips.push((nw, nh, next));
     }
-    PreviewRaster {
-        bounds,
-        width: w,
-        height: h,
-        mips,
-    }
+    mips
 }
 
 /// Converts a `Mesh` into sparse occupancy tiles (zero empty tiles), per-tile LOD metrics,
@@ -532,18 +586,25 @@ pub fn build_tiles(mesh: &Mesh, target_faces: usize) -> MeshCpuTiles {
         let origin = tb.center();
         node_map.clear();
         let mut positions: Vec<[f32; 2]> = Vec::new();
+        let mut local_to_node: Vec<u32> = Vec::new();
+        let local_pos = |global: u32| -> [f32; 2] {
+            let p = disp_xy[global as usize];
+            [(p[0] - origin[0]) as f32, (p[1] - origin[1]) as f32]
+        };
         let mut intern = |global: u32| -> u32 {
             if let Some(&local) = node_map.get(&global) {
                 return local;
             }
             let local = positions.len() as u32;
-            let p = disp_xy[global as usize];
-            positions.push([(p[0] - origin[0]) as f32, (p[1] - origin[1]) as f32]);
+            positions.push(local_pos(global));
+            local_to_node.push(global);
             node_map.insert(global, local);
             local
         };
 
         let mut tri_indices = Vec::with_capacity(faces.len() * 6);
+        let mut face_corner_positions: Vec<[f32; 2]> = Vec::with_capacity(faces.len() * 6);
+        let mut tri_face_ids: Vec<u32> = Vec::with_capacity(faces.len() * 2);
         for &f in &faces {
             let corners = mesh.face(f);
             if corners.len() < 3 {
@@ -554,10 +615,16 @@ pub fn build_tiles(mesh: &Mesh, target_faces: usize) -> MeshCpuTiles {
                 let c1 = intern(corners[k]);
                 let c2 = intern(corners[k + 1]);
                 tri_indices.extend_from_slice(&[c0, c1, c2]);
+                face_corner_positions.push(local_pos(corners[0]));
+                face_corner_positions.push(local_pos(corners[k]));
+                face_corner_positions.push(local_pos(corners[k + 1]));
+                tri_face_ids.push(f as u32);
             }
         }
 
         let mut edge_indices = Vec::with_capacity(edges.len() * 2);
+        let mut edge_vertex_positions: Vec<[f32; 2]> = Vec::with_capacity(edges.len() * 2);
+        let mut edge_ids: Vec<u32> = Vec::with_capacity(edges.len());
         let mut tile_edge_lens = Vec::with_capacity(edges.len());
         for &ei in &edges {
             let [a, b] = mesh.edges[ei];
@@ -565,6 +632,9 @@ pub fn build_tiles(mesh: &Mesh, target_faces: usize) -> MeshCpuTiles {
             let lb = intern(b);
             edge_indices.push(la);
             edge_indices.push(lb);
+            edge_vertex_positions.push(local_pos(a));
+            edge_vertex_positions.push(local_pos(b));
+            edge_ids.push(ei as u32);
             let pa = disp_xy[a as usize];
             let pb = disp_xy[b as usize];
             let len = ((pb[0] - pa[0]).powi(2) + (pb[1] - pa[1]).powi(2)).sqrt();
@@ -587,6 +657,11 @@ pub fn build_tiles(mesh: &Mesh, target_faces: usize) -> MeshCpuTiles {
             positions,
             tri_indices,
             edge_indices,
+            local_to_node,
+            face_corner_positions,
+            tri_face_ids,
+            edge_vertex_positions,
+            edge_ids,
             face_count: faces.len(),
             edge_count: edges.len(),
             edge_len_median_m,

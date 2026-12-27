@@ -55,7 +55,7 @@ fn main() {
     let mut gpu = renderer.create_mesh_resource(&ctx.device, &ctx.queue, cpu);
     let mut upload_frames = 0u32;
     while !gpu.is_fully_uploaded() {
-        gpu.upload_next_within_budget(&renderer, &ctx.device, Duration::from_millis(3));
+        gpu.upload_next_within_budget(&renderer, &ctx.device, &ctx.queue, Duration::from_millis(3));
         upload_frames += 1;
     }
     let upload_ms = t2.elapsed().as_secs_f64() * 1000.0;

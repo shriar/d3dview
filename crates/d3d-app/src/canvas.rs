@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use d3d_core::OverlayConfig;
+use d3d_core::geo::ScalarLocation;
 use d3d_render::target::{OffscreenTarget, render_only};
 use d3d_render::{
     AdapterReport, Camera2D, FrameStats, LayerDrawOptions, MeshCpuTiles, MeshGpuResource,
-    QualityDecision, SceneRenderer,
+    QualityDecision, ScalarStyle, SceneRenderer,
 };
 use eframe::egui;
 use eframe::egui_wgpu;
@@ -72,6 +73,28 @@ impl CanvasHost {
         self.mesh.as_ref()
     }
 
+    pub fn write_scalar_slice(&mut self, domain: ScalarLocation, values: &[f32]) {
+        if let Some(mesh) = &mut self.mesh {
+            mesh.write_scalar_slice(&self.queue, domain, values);
+        }
+    }
+
+    pub fn recolor_preview(&mut self, style: &ScalarStyle) {
+        if let Some(mesh) = &mut self.mesh {
+            mesh.recolor_preview(&self.queue, style);
+        }
+    }
+
+    pub fn reset_geom_upload_counter(&mut self) {
+        if let Some(mesh) = &mut self.mesh {
+            mesh.reset_geom_upload_counter();
+        }
+    }
+
+    pub fn style_updates(&self) -> u64 {
+        self.scene.style_updates
+    }
+
     /// Uploads queued sparse tiles within `budget` (2–4 ms/frame). Returns `true` if more remain.
     pub fn pump_uploads(&mut self, budget: Duration) -> (usize, bool) {
         let Some(mesh) = self.mesh.as_mut() else {
@@ -80,7 +103,7 @@ impl CanvasHost {
         if mesh.is_fully_uploaded() {
             return (0, false);
         }
-        let n = mesh.upload_next_within_budget(&self.scene, &self.device, budget);
+        let n = mesh.upload_next_within_budget(&self.scene, &self.device, &self.queue, budget);
         (n, !mesh.is_fully_uploaded())
     }
 
@@ -96,8 +119,7 @@ impl CanvasHost {
         self.scene.dark_theme = dark;
     }
 
-    /// Updates target size (only when real physical pixels change) and MSAA view binding
-    /// (never reallocates on MSAA toggles). Returns `true` if a canvas redraw is needed.
+    /// Updates target size (only when real physical pixels change) and MSAA view binding.
     pub fn ensure_target(&mut self, width: u32, height: u32, use_msaa4: bool) -> bool {
         let w = width.max(1);
         let h = height.max(1);
@@ -174,16 +196,5 @@ impl CanvasHost {
             };
         }
         self.offscreen_renders += 1;
-        tracing::debug!(
-            "offscreen render #{} target={}x{} msaa={}x tiles={}/{} tris={} lines={}",
-            self.offscreen_renders,
-            target.width,
-            target.height,
-            target.sample_count,
-            self.last_stats.visible_tiles,
-            self.last_stats.total_tiles,
-            self.last_stats.triangles_submitted,
-            self.last_stats.lines_submitted
-        );
     }
 }

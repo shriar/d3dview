@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use d3d_core::geo::{derive_scalars, quantile_stats_slice};
+use d3d_core::geo::{ScalarLocation, derive_scalars, quantile_stats_slice};
 use d3d_core::logging;
 use d3d_core::mesh::{Mesh, VariableClass};
 use d3d_core::netcdf_probe::probe_netcdf;
@@ -21,8 +21,9 @@ use d3d_core::types::{
 use d3d_core::ugrid::{inspect_dataset, read_node_bbox, read_ugrid, read_variable_f64};
 use d3d_core::{CancelToken, ReadOptions};
 use d3d_render::{
-    AdapterOptions, Camera2D, DEFAULT_TARGET_FACES, GpuContext, LayerDrawOptions, QualityGovernor,
-    SceneRenderer, TileAabb, build_tiles, describe_adapters, write_png,
+    AdapterOptions, Camera2D, Colormap, DEFAULT_TARGET_FACES, GpuContext, LayerDrawOptions,
+    QualityGovernor, ScalarRenderOptions, SceneRenderer, TileAabb, build_tiles, describe_adapters,
+    write_png,
 };
 use serde_json::{Value, json};
 
@@ -126,6 +127,8 @@ enum Commands {
         layers: Option<String>,
         #[arg(long)]
         colormap: Option<String>,
+        #[arg(long)]
+        reverse: bool,
         #[arg(long, allow_hyphen_values = true)]
         range: Option<String>,
         #[arg(long)]
@@ -288,11 +291,15 @@ fn adapter_opts(cli: &Cli) -> AdapterOptions {
 fn read_opts(cli: &Cli) -> ReadOptions {
     let token = CancelToken::new();
     if let Some(secs) = cli.timeout {
-        let t = token.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(secs));
-            t.cancel();
-        });
+        if secs == 0 {
+            token.cancel();
+        } else {
+            let t = token.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(secs));
+                t.cancel();
+            });
+        }
     }
     ReadOptions::new().with_cancel(token)
 }
@@ -1398,6 +1405,7 @@ struct RenderSpec {
     bbox: Option<String>,
     layers: Option<String>,
     colormap: Option<String>,
+    reverse: bool,
     range: Option<String>,
     auto_percentile: Option<String>,
     stretch: Option<String>,
@@ -1422,6 +1430,7 @@ fn render_spec_from_cmd(cli: &Cli) -> Option<RenderSpec> {
         fit: _,
         layers,
         colormap,
+        reverse,
         range,
         auto_percentile,
         stretch,
@@ -1444,6 +1453,7 @@ fn render_spec_from_cmd(cli: &Cli) -> Option<RenderSpec> {
             bbox: bbox.clone(),
             layers: layers.clone(),
             colormap: colormap.clone(),
+            reverse: *reverse,
             range: range.clone(),
             auto_percentile: auto_percentile.clone(),
             stretch: stretch.clone(),
@@ -1482,6 +1492,7 @@ fn render_spec_from_json(v: &Value) -> Result<RenderSpec, D3dError> {
         bbox: v.get("bbox").and_then(|x| x.as_str()).map(String::from),
         layers: v.get("layers").and_then(|x| x.as_str()).map(String::from),
         colormap: v.get("colormap").and_then(|x| x.as_str()).map(String::from),
+        reverse: v.get("reverse").and_then(|x| x.as_bool()).unwrap_or(false),
         range: v.get("range").and_then(|x| x.as_str()).map(String::from),
         auto_percentile: v
             .get("auto_percentile")
@@ -1562,7 +1573,7 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
     let mut renderer = SceneRenderer::new(&ctx.device);
     let cpu = build_tiles(&mesh, DEFAULT_TARGET_FACES);
     let mut gpu = renderer.create_mesh_resource(&ctx.device, &ctx.queue, cpu);
-    gpu.upload_all(&renderer, &ctx.device);
+    gpu.upload_all(&renderer, &ctx.device, &ctx.queue);
 
     let (w, h) = (spec.width.unwrap_or(1280), spec.height.unwrap_or(800));
     let bounds: TileAabb = if let Some(bb) = &spec.bbox {
@@ -1640,19 +1651,179 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
         b: 0.075,
         a: 1.0,
     };
-    let (rgba, stats) = renderer
-        .render_to_image(
-            &ctx.device,
-            &ctx.queue,
-            &gpu,
-            &camera,
-            &lo,
-            decision,
-            &overlays,
-            (w, h),
-            clear,
+
+    // ---- scalar style resolution (M3) ----
+    let ws_style = layer.as_ref().map(|l| &l.style);
+    let colormap_name = spec
+        .colormap
+        .clone()
+        .or_else(|| {
+            ws_style
+                .map(|s| s.colormap.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "bathymetry".into());
+    let flat = matches!(
+        colormap_name.to_ascii_lowercase().as_str(),
+        "flat" | "none" | "off"
+    );
+    let scalar_choice = layer
+        .as_ref()
+        .and_then(|l| l.scalar.clone())
+        .unwrap_or_else(|| "z".into());
+    let mut scalar_data: Option<(ScalarLocation, String, String, Vec<f32>)> = None;
+    if !flat {
+        match scalar_choice.as_str() {
+            "z" | "node_z" | "bathymetry" | "" => {
+                if let Some(zs) = &mesh.node_z {
+                    let values: Vec<f32> = zs.iter().map(|&v| v as f32).collect();
+                    if values.iter().any(|v| v.is_finite()) {
+                        scalar_data = Some((ScalarLocation::Node, "z".into(), "m".into(), values));
+                    }
+                }
+            }
+            "area" | "face_area" => {
+                let d = derive_scalars(&mesh, None)?;
+                let values: Vec<f32> = d.face_area.values.iter().map(|&v| v as f32).collect();
+                scalar_data = Some((ScalarLocation::Face, "area".into(), "m2".into(), values));
+            }
+            "edge_length" => {
+                let d = derive_scalars(&mesh, None)?;
+                let values: Vec<f32> = d.edge_length.values.iter().map(|&v| v as f32).collect();
+                scalar_data = Some((
+                    ScalarLocation::Edge,
+                    "edge_length".into(),
+                    "m".into(),
+                    values,
+                ));
+            }
+            other => {
+                return Err(D3dError::BadArgs(format!(
+                    "unknown scalar `{other}` for render (z|area|edge_length|flat)"
+                )));
+            }
+        }
+    }
+
+    let (range_min, range_max) = if let Some(r) = &spec.range {
+        let parts: Vec<f64> = r
+            .split(',')
+            .map(|t| t.trim().parse::<f64>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| D3dError::BadArgs("--range needs two numbers min,max".into()))?;
+        if parts.len() != 2 {
+            return Err(D3dError::BadArgs(
+                "--range needs two numbers min,max".into(),
+            ));
+        }
+        (Some(parts[0]), Some(parts[1]))
+    } else {
+        (
+            ws_style.and_then(|s| s.range_min),
+            ws_style.and_then(|s| s.range_max),
         )
-        .map_err(map_render_err)?;
+    };
+    let auto_percentile = if let Some(ap) = &spec.auto_percentile {
+        let parts: Vec<f64> = ap
+            .split(',')
+            .map(|t| t.trim().parse::<f64>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| D3dError::BadArgs("--auto-percentile needs two numbers lo,hi".into()))?;
+        if parts.len() != 2 {
+            return Err(D3dError::BadArgs(
+                "--auto-percentile needs two numbers lo,hi".into(),
+            ));
+        }
+        Some((parts[0], parts[1]))
+    } else {
+        None
+    };
+    let stretch = match &spec.stretch {
+        Some(s) => parse_stretch(s)?,
+        None => ws_style.map(|s| s.stretch).unwrap_or_default(),
+    };
+    let reverse = spec.reverse || ws_style.is_some_and(|s| s.reverse);
+    let opacity = ws_style
+        .map(|s| s.opacity)
+        .filter(|v| *v > 0.0 && *v <= 1.0)
+        .unwrap_or(1.0);
+
+    let mut resolved_scalar: Option<Value> = None;
+    let (rgba, stats) = if let (Some((domain, name, units, values)), Some(cmap)) = (
+        scalar_data,
+        if flat {
+            None
+        } else {
+            Colormap::parse(&colormap_name)
+        },
+    ) {
+        let scalar_opts = ScalarRenderOptions {
+            domain,
+            name: name.clone(),
+            units: units.clone(),
+            values,
+            colormap: cmap,
+            reverse,
+            stretch,
+            range_min,
+            range_max,
+            auto_percentile,
+            clip: true,
+            show_nan_swatch: true,
+            nan_color: [0.33, 0.37, 0.41],
+            opacity,
+            draw_edges: lo.draw_edges,
+            force_edges: lo.force_edges,
+        };
+        let (rgba, stats, style) = renderer
+            .render_to_image_with_style(
+                &ctx.device,
+                &ctx.queue,
+                &mut gpu,
+                &camera,
+                &scalar_opts,
+                decision,
+                &overlays,
+                (w, h),
+                clear,
+            )
+            .map_err(map_render_err)?;
+        resolved_scalar = Some(json!({
+            "active": style.active,
+            "domain": style.domain,
+            "name": style.name,
+            "units": style.units,
+            "colormap": style.colormap.id(),
+            "reverse": style.reverse,
+            "stretch": style.stretch,
+            "range_min": style.range_min,
+            "range_max": style.range_max,
+        }));
+        (rgba, stats)
+    } else {
+        if !flat
+            && !colormap_name.eq_ignore_ascii_case("bathymetry")
+            && Colormap::parse(&colormap_name).is_none()
+        {
+            return Err(D3dError::BadArgs(format!(
+                "unknown colormap `{colormap_name}` (bathymetry|viridis|turbo|inferno|grayscale|flat)"
+            )));
+        }
+        let (rgba, stats) = renderer
+            .render_to_image(
+                &ctx.device,
+                &ctx.queue,
+                &gpu,
+                &camera,
+                &lo,
+                decision,
+                &overlays,
+                (w, h),
+                clear,
+            )
+            .map_err(map_render_err)?;
+        (rgba, stats)
+    };
     let png = write_png(w, h, &rgba).map_err(map_render_err)?;
     if let Some(parent) = spec.out.parent()
         && !parent.as_os_str().is_empty()
@@ -1711,6 +1882,8 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
             "drew_nodes": stats.drew_nodes,
             "sample_count": stats.sample_count,
             "gpu_bytes": stats.gpu_bytes,
+            "edges_lod_hidden": stats.edges_lod_hidden,
+            "geom_uploads_since_style": stats.geom_uploads_since_style,
         },
         "style": {
             "colormap": spec.colormap,
@@ -1719,8 +1892,8 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
             "stretch": spec.stretch,
             "theme": spec.theme,
             "layers": spec.layers,
-            "note": "M2 flat fill; colormap/LUT coloring arrives in task113 (M3)",
         },
+        "scalar": resolved_scalar,
     });
     if !cli.no_timing {
         out["timing"] = json!({ "load_ms": load_ms });

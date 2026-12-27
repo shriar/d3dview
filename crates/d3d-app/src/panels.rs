@@ -40,6 +40,31 @@ pub enum ShellAction {
     OpenLogPath,
     CloseErrorDialog,
     RequestRedraw,
+    SelectScalar(ScalarChoice),
+    StyleChanged,
+    ResetRange,
+    SymmetricRange,
+    ZoomInEdges,
+    ForceEdgesToggle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarChoice {
+    Flat,
+    NodeZ,
+    FaceArea,
+    EdgeLength,
+}
+
+impl ScalarChoice {
+    pub fn label(self) -> &'static str {
+        match self {
+            ScalarChoice::Flat => "Flat mesh",
+            ScalarChoice::NodeZ => "z (node, m)",
+            ScalarChoice::FaceArea => "area (face, m²)",
+            ScalarChoice::EdgeLength => "edge_length (edge, m)",
+        }
+    }
 }
 
 fn quality_label(q: Quality) -> &'static str {
@@ -354,11 +379,21 @@ pub fn show_left_panel(
         .clamp(spacing::LEFT_MIN, spacing::LEFT_MAX);
 }
 
+pub struct InspectorState<'a> {
+    pub has_mesh: bool,
+    pub has_z: bool,
+    pub choice: ScalarChoice,
+    pub style: &'a mut d3d_render::ScalarStyle,
+    pub draw_edges: &'a mut bool,
+    pub force_edges: &'a mut bool,
+}
+
 pub fn show_right_panel(
     ui: &mut egui::Ui,
     palette: Palette,
     layout: &mut UiLayoutState,
     report: &AdapterReport,
+    insp: InspectorState<'_>,
     actions: &mut Vec<ShellAction>,
 ) {
     let frame = Frame::NONE
@@ -400,21 +435,167 @@ pub fn show_right_panel(
             ui.separator();
             match layout.right_tab {
                 RightTab::Inspector => {
+                    if !insp.has_mesh {
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new("No active layer")
+                                .color(palette.text_secondary)
+                                .size(13.0),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Open a *_net.nc grid to style scalars, colormaps, stretch, and ranges.")
+                                .color(palette.text_disabled)
+                                .size(11.5),
+                        );
+                    } else {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Scalar field")
+                                    .size(11.5)
+                                    .color(palette.text_secondary),
+                            );
+                            egui::ComboBox::from_id_salt("scalar_choice")
+                                .selected_text(insp.choice.label())
+                                .width(220.0)
+                                .show_ui(ui, |ui| {
+                                    for c in [
+                                        ScalarChoice::NodeZ,
+                                        ScalarChoice::FaceArea,
+                                        ScalarChoice::EdgeLength,
+                                        ScalarChoice::Flat,
+                                    ] {
+                                        if c == ScalarChoice::NodeZ && !insp.has_z {
+                                            continue;
+                                        }
+                                        if ui.selectable_label(insp.choice == c, c.label()).clicked()
+                                        {
+                                            actions.push(ShellAction::SelectScalar(c));
+                                        }
+                                    }
+                                });
+
+                            if insp.choice != ScalarChoice::Flat {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("Colormap")
+                                        .size(11.5)
+                                        .color(palette.text_secondary),
+                                );
+                                let cur_cm = insp.style.colormap;
+                                egui::ComboBox::from_id_salt("colormap_choice")
+                                    .selected_text(cur_cm.label())
+                                    .width(220.0)
+                                    .show_ui(ui, |ui| {
+                                        for cm in d3d_render::Colormap::ALL {
+                                            if ui
+                                                .selectable_label(cur_cm == cm, cm.label())
+                                                .clicked()
+                                            {
+                                                insp.style.colormap = cm;
+                                                actions.push(ShellAction::StyleChanged);
+                                            }
+                                        }
+                                    });
+                                if ui
+                                    .checkbox(&mut insp.style.reverse, "Reverse colormap")
+                                    .changed()
+                                {
+                                    actions.push(ShellAction::StyleChanged);
+                                }
+
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("Stretch")
+                                        .size(11.5)
+                                        .color(palette.text_secondary),
+                                );
+                                ui.horizontal(|ui| {
+                                    for (s, lbl) in [
+                                        (d3d_core::Stretch::Linear, "Linear"),
+                                        (d3d_core::Stretch::Symlog, "Symlog"),
+                                        (d3d_core::Stretch::Power, "Power"),
+                                    ] {
+                                        if ui
+                                            .selectable_label(insp.style.stretch == s, lbl)
+                                            .clicked()
+                                        {
+                                            insp.style.stretch = s;
+                                            actions.push(ShellAction::StyleChanged);
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("Range")
+                                        .size(11.5)
+                                        .color(palette.text_secondary),
+                                );
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut insp.style.range_min)
+                                                .speed(0.1)
+                                                .prefix("min "),
+                                        )
+                                        .changed()
+                                    {
+                                        actions.push(ShellAction::StyleChanged);
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut insp.style.range_max)
+                                                .speed(0.1)
+                                                .prefix("max "),
+                                        )
+                                        .changed()
+                                    {
+                                        actions.push(ShellAction::StyleChanged);
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Reset (p2–p98)").clicked() {
+                                        actions.push(ShellAction::ResetRange);
+                                    }
+                                    if ui.small_button("Sym 0").clicked() {
+                                        actions.push(ShellAction::SymmetricRange);
+                                    }
+                                });
+                                if ui
+                                    .checkbox(&mut insp.style.clip, "Clip out-of-range")
+                                    .changed()
+                                {
+                                    actions.push(ShellAction::StyleChanged);
+                                }
+                                if ui
+                                    .checkbox(&mut insp.style.show_nan_swatch, "Show NaN gray")
+                                    .changed()
+                                {
+                                    actions.push(ShellAction::StyleChanged);
+                                }
+                            }
+
+                            ui.add_space(8.0);
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut insp.style.opacity, 0.05..=1.0)
+                                        .text("Opacity"),
+                                )
+                                .changed()
+                            {
+                                actions.push(ShellAction::StyleChanged);
+                            }
+                            ui.add_space(6.0);
+                            if ui.checkbox(insp.draw_edges, "Show mesh edges (LOD)").changed() {
+                                actions.push(ShellAction::StyleChanged);
+                            }
+                            if ui.checkbox(insp.force_edges, "Bypass edge LOD").changed() {
+                                actions.push(ShellAction::StyleChanged);
+                            }
+                        });
+                    }
                     ui.add_space(12.0);
-                    ui.label(
-                        RichText::new("No active layer")
-                            .color(palette.text_secondary)
-                            .size(13.0),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(
-                            "Scalar, colormap (0 m bathymetry, Viridis, Turbo, Gray), stretch (Linear/Symlog/Power), range (p2–p98), and opacity controls wire in M3/M4a.",
-                        )
-                        .color(palette.text_disabled)
-                        .size(11.5),
-                    );
-                    ui.add_space(16.0);
                     ui.separator();
                     ui.label(
                         RichText::new("Renderer")
@@ -1037,10 +1218,11 @@ pub fn show_perf_hud(ctx: &egui::Context, palette: Palette, info: PerfHudInfo<'_
                     );
                     ui.label(
                         RichText::new(format!(
-                            "target: {}×{} · gpu: {:.1} MB · renders: {} · resizes: {}",
+                            "target: {}×{} · gpu: {:.1} MB · geom_up: {} · renders: {} · resizes: {}",
                             info.target_size.0,
                             info.target_size.1,
                             info.stats.gpu_bytes as f64 / (1024.0 * 1024.0),
+                            info.stats.geom_uploads_since_style,
                             info.offscreen_renders,
                             info.target_resizes
                         ))

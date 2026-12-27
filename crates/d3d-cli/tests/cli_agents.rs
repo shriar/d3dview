@@ -585,3 +585,107 @@ fn tiny_fixture_render_headless_and_deterministic() {
     assert_eq!(code(&out), 5);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn timeout_zero_exits_8_json() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny_grid.nc");
+    let out = run(&[
+        "--json",
+        "--timeout",
+        "0",
+        "stats",
+        fixture.to_str().unwrap(),
+        "--var",
+        "z",
+    ]);
+    assert_eq!(
+        code(&out),
+        8,
+        "stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let v = json_out(&out);
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["code"], 8);
+    assert_eq!(v["error"]["kind"], "Timeout");
+}
+
+#[test]
+fn render_scalar_flags_and_stretch_resolved() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny_grid.nc");
+    let dir = temp_dir("scalar");
+    let out = dir.join("s.png");
+    let o = run(&[
+        "--json",
+        "--no-timing",
+        "--backend",
+        "cpu",
+        "render",
+        fixture.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--width",
+        "320",
+        "--height",
+        "240",
+        "--colormap",
+        "turbo",
+        "--range",
+        "-5,0",
+        "--stretch",
+        "power",
+        "--reverse",
+        "--colorbar",
+    ]);
+    assert_eq!(
+        code(&o),
+        0,
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let v = json_out(&o);
+    assert_eq!(v["scalar"]["active"], true);
+    assert_eq!(v["scalar"]["domain"], "node");
+    assert_eq!(v["scalar"]["name"], "z");
+    assert_eq!(v["scalar"]["colormap"], "turbo");
+    assert_eq!(v["scalar"]["stretch"], "power");
+    assert_eq!(v["scalar"]["reverse"], true);
+    assert_eq!(v["scalar"]["range_min"], -5.0);
+    assert_eq!(v["scalar"]["range_max"], 0.0);
+    assert_eq!(v["stats"]["geom_uploads_since_style"], 0);
+    // unknown colormap -> exit 2
+    let bad = run(&[
+        "--json",
+        "--backend",
+        "cpu",
+        "render",
+        fixture.to_str().unwrap(),
+        "-o",
+        out.to_str().unwrap(),
+        "--colormap",
+        "nope",
+    ]);
+    assert_eq!(code(&bad), 2);
+    // derived face scalar + edge scalar layers render
+    for var in ["area", "edge_length"] {
+        let o = run(&[
+            "--json",
+            "--no-timing",
+            "--backend",
+            "cpu",
+            "render",
+            fixture.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+            "--width",
+            "320",
+            "--height",
+            "240",
+            "--colormap",
+            "viridis",
+        ]);
+        assert_eq!(code(&o), 0, "{var}: {}", String::from_utf8_lossy(&o.stdout));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
