@@ -1,9 +1,13 @@
 [Desktop Entry]
 Type=Application
 Name=d3dview
-Comment=Fast Delft3D grid viewer
-Exec=d3dview %f
+GenericName=Delft3D Grid Viewer
+Comment=Fast Delft3D grid viewer (UGRID / D-Flow FM)
+Exec=d3dview %F
+TryExec=d3dview
 Icon=d3dview
 Terminal=false
-Categories=Science;Geography;
+Categories=Science;Geography;Geology;
+Keywords=Delft3D;UGRID;NetCDF;Grid;Hydrology;Bathymetry;D-Flow FM;
+StartupNotify=true
 MimeType=application/x-netcdf;

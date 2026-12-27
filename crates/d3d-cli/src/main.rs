@@ -1836,6 +1836,9 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
                 "unknown colormap `{colormap_name}` (bathymetry|viridis|turbo|inferno|grayscale|flat)"
             )));
         }
+        // No valid scalar (e.g. all-fill z or `--colormap flat`): a colorbar would have
+        // no meaning, so suppress it for the flat-fill fallback.
+        overlays.colorbar = false;
         let (rgba, stats) = renderer
             .render_to_image(
                 &ctx.device,

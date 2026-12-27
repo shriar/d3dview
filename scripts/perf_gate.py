@@ -395,61 +395,65 @@ def main() -> int:
         table(["Measurement", "Result"], lt_rows)
 
         # ------------------------------------------------------------------ idle smoke + CPU
-        section("GUI idle audit (v4 5.7 MB, fresh profile, D3D_SMOKE_SECS=8)")
+        section("GUI idle audit (v4 5.7 MB, fresh profile, real run without smoke timer)")
         v4 = GRIDS["v4"]
         idle_cpu = None
-        idle_renders = None
         if v4.exists():
             cfg = tmp / "idle-cfg"
             data = tmp / "idle-data"
             env = base_env({
                 "XDG_CONFIG_HOME": str(cfg),
                 "XDG_DATA_HOME": str(data),
-                "D3D_SMOKE_SECS": "8",
             })
-            out_f = tempfile.TemporaryFile()
-            err_f = tempfile.TemporaryFile()
             p = subprocess.Popen(
-                [str(gui), str(v4)], cwd=ROOT, env=env, stdout=out_f, stderr=err_f
+                [str(gui), str(v4)], cwd=ROOT, env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
             cpu_ticks = None
             t_ticks = None
             rss_mb = 0.0
             start = time.time()
-            while p.poll() is None:
-                try:
-                    stat = Path(f"/proc/{p.pid}/stat").read_text().split()
-                    status = Path(f"/proc/{p.pid}/status").read_text()
-                    vm = re.search(r"VmHWM:\s+(\d+)", status)
-                    if vm:
-                        rss_mb = max(rss_mb, int(vm.group(1)) / 1024.0)
-                    el = time.time() - start
-                    if el >= 2.0:
-                        cur = int(stat[13]) + int(stat[14])
-                        if cpu_ticks is None:
-                            cpu_ticks, t_ticks = cur, time.time()
-                        else:
-                            dt = time.time() - t_ticks
-                            if dt >= 4.0:
-                                hz = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
-                                idle_cpu = (cur - cpu_ticks) / hz / dt * 100.0
+            measured_at = None
+            try:
+                while time.time() - start < 12.0 and p.poll() is None:
+                    try:
+                        stat = Path(f"/proc/{p.pid}/stat").read_text().split()
+                        status = Path(f"/proc/{p.pid}/status").read_text()
+                        vm = re.search(r"VmHWM:\s+(\d+)", status)
+                        if vm:
+                            rss_mb = max(rss_mb, int(vm.group(1)) / 1024.0)
+                        el = time.time() - start
+                        if el >= 2.5:
+                            cur = int(stat[13]) + int(stat[14])
+                            if cpu_ticks is None:
                                 cpu_ticks, t_ticks = cur, time.time()
-                except (OSError, IndexError, KeyError):
-                    pass
-                time.sleep(0.2)
-            out_f.seek(0)
-            err_f.seek(0)
-            err = err_f.read().decode("utf-8", "replace")
-            m = re.search(r"smoke: elapsed=([\d.]+)s offscreen_renders=(\d+) target_resizes=(\d+)", err)
-            if m:
-                idle_renders = int(m.group(2))
+                            else:
+                                dt = time.time() - t_ticks
+                                if dt >= 4.0:
+                                    hz = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
+                                    idle_cpu = (cur - cpu_ticks) / hz / dt * 100.0
+                                    measured_at = el
+                                    break
+                    except (OSError, IndexError, KeyError):
+                        pass
+                    time.sleep(0.1)
+            finally:
+                if p.poll() is None:
+                    p.terminate()
+                    try:
+                        p.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
             idle_rows = [["RSS peak (VmHWM)", f"{rss_mb:.0f} MB"]]
             if idle_cpu is not None:
-                idle_rows.append(["idle CPU (t=2–8 s avg over ~4 s window)", f"{idle_cpu:.2f} % of one core"])
-                if idle_cpu > 2.0:
-                    notes.append(f"Idle CPU {idle_cpu:.2f}% (smoke timer repaints at 10 Hz)")
-            if idle_renders is not None:
-                idle_rows.append(["offscreen renders total during 8 s smoke", str(idle_renders)])
+                idle_rows.append([
+                    f"idle CPU (settled, {measured_at:.1f}s after launch, 4 s window)",
+                    f"{idle_cpu:.2f} % of one core",
+                ])
+                if idle_cpu > 1.0:
+                    failures.append(f"idle CPU {idle_cpu:.2f}% > 1.0% (expected ~0%)")
+            else:
+                notes.append("Idle CPU window could not be measured")
             table(["Measurement", "Result"], idle_rows)
         else:
             notes.append("v4 grid missing — idle audit skipped")
