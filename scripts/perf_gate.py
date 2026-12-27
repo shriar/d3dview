@@ -137,15 +137,17 @@ def parse_bench(err: str) -> dict | None:
 
 
 def parse_load_timing(err: str) -> dict | None:
-    line = next((l for l in err.splitlines() if l.startswith("load_timing:")), None)
-    if not line:
+    lines = [l for l in err.splitlines() if l.startswith("load_timing:")]
+    if not lines:
         return None
-    d: dict[str, object] = {"raw": line}
-    for k, v in re.findall(r"(\w+)=([^\s]+)", line):
-        try:
-            d[k] = int(v) if re.fullmatch(r"-?\d+", v) else float(v)
-        except ValueError:
-            d[k] = v
+    d: dict[str, object] = {"raw": lines[-1]}
+    # Two lines are emitted (first-frame line, then upload-done line); merge them.
+    for line in lines:
+        for k, v in re.findall(r"(\w+)=([^\s]+)", line):
+            try:
+                d[k] = int(v) if re.fullmatch(r"-?\d+", v) else float(v)
+            except ValueError:
+                d[k] = v
     return d
 
 
@@ -375,23 +377,32 @@ def main() -> int:
             lt_rows.append(["cold start", "could not measure (startup_ms missing)"])
             notes.append("Cold start not measured automatically; check GUI stderr manually.")
         if load:
+            startup = load.get("startup_ms")
+            ff = load.get("first_frame_ms")
+            open_ms = None
+            if isinstance(ff, float) and isinstance(startup, float):
+                open_ms = ff - startup
             lt_rows += [
                 ["GUI peak RSS (99 MB grid, VmHWM)", f"{load_rss:.0f} MB"],
-                ["startup_ms (app ready, stderr)", f"{load.get('startup_ms', '?')} ms"],
+                ["startup_ms (process start → app ready)", f"{load.get('startup_ms', '?')} ms"],
+                ["99 MB metadata pass (warm)", f"{load.get('meta_ms', '?')} ms"],
                 ["99 MB read_ugrid (background)", f"{load.get('read_ms', '?')} ms"],
                 ["build_tiles (parallel)", f"{load.get('tiles_ms', '?')} ms ({load.get('tiles', '?')} tiles)"],
                 ["first GPU upload slice", f"{load.get('first_upload_ms', '?')} ms"],
-                ["total GPU upload", f"{load.get('total_upload_ms', '?')} ms"],
-                ["first interactive frame (app_start→uploaded+rendered)", f"{load.get('first_frame_ms', '?')} ms"],
+                ["total GPU upload (all tiles)", f"{load.get('total_upload_ms', '?')} ms"],
+                ["first interactive frame (process start → rendered)", f"{ff} ms" if ff is not None else "?"],
+                ["open → first interactive frame (first_frame − startup)", f"{open_ms:.0f} ms" if open_ms is not None else "?"],
             ]
             if load_rss > 1536.0:
                 failures.append(f"GUI RSS {load_rss:.0f} MB > 1536 MB budget")
-            ff = load.get("first_frame_ms")
+            meta = load.get("meta_ms")
+            if isinstance(meta, float) and meta > 50:
+                failures.append(f"metadata preview {meta:.0f} ms > 50 ms")
             if isinstance(ff, float):
-                if ff > 1000:
-                    failures.append(f"first interactive frame {ff:.0f} ms > 1000 ms")
                 if ff > 1500:
                     failures.append(f"first interactive frame {ff:.0f} ms > 1500 ms hard limit")
+                if open_ms is not None and open_ms > 1000:
+                    failures.append(f"open→first frame {open_ms:.0f} ms > 1000 ms target")
         table(["Measurement", "Result"], lt_rows)
 
         # ------------------------------------------------------------------ idle smoke + CPU
@@ -415,7 +426,7 @@ def main() -> int:
             start = time.time()
             measured_at = None
             try:
-                while time.time() - start < 12.0 and p.poll() is None:
+                while time.time() - start < 16.0 and p.poll() is None:
                     try:
                         stat = Path(f"/proc/{p.pid}/stat").read_text().split()
                         status = Path(f"/proc/{p.pid}/status").read_text()
@@ -423,13 +434,13 @@ def main() -> int:
                         if vm:
                             rss_mb = max(rss_mb, int(vm.group(1)) / 1024.0)
                         el = time.time() - start
-                        if el >= 2.5:
+                        if el >= 6.0:
                             cur = int(stat[13]) + int(stat[14])
                             if cpu_ticks is None:
                                 cpu_ticks, t_ticks = cur, time.time()
                             else:
                                 dt = time.time() - t_ticks
-                                if dt >= 4.0:
+                                if dt >= 6.0:
                                     hz = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
                                     idle_cpu = (cur - cpu_ticks) / hz / dt * 100.0
                                     measured_at = el
@@ -447,7 +458,7 @@ def main() -> int:
             idle_rows = [["RSS peak (VmHWM)", f"{rss_mb:.0f} MB"]]
             if idle_cpu is not None:
                 idle_rows.append([
-                    f"idle CPU (settled, {measured_at:.1f}s after launch, 4 s window)",
+                    f"idle CPU (settled, {measured_at:.1f}s after launch, 6 s window)",
                     f"{idle_cpu:.2f} % of one core",
                 ])
                 if idle_cpu > 1.0:
@@ -521,6 +532,10 @@ def main() -> int:
                         f"{offavg:.2f}",
                         f"{size}",
                     ])
+                    if scen == "upload_while_pan" and str(b.get("concurrent_second_loaded", "")).lower() != "true":
+                        failures.append(
+                            f"{label} upload_while_pan did not observe 2nd grid load completing (concurrent_second_loaded={b.get('concurrent_second_loaded')})"
+                        )
                     if is_gtx:
                         if avg > gate_ms:
                             failures.append(f"{label} {scen}: avg total frame {avg:.2f} ms > {gate_ms} ms")

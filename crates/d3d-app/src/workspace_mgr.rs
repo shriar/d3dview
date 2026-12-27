@@ -269,15 +269,21 @@ impl WorkspaceState {
     }
 
     /// Creates a default `MeshFill` (bathymetry `z` p2–p98 if present) layer for a loaded source.
-    pub fn add_default_mesh_layer(&mut self, source_key: &str) -> Option<String> {
+    /// Reuses a range precomputed on the loader thread when available so the UI thread never
+    /// sorts the full 1M-node z array (keeps UI blocks < 16 ms on load).
+    pub fn add_default_mesh_layer_with_range(
+        &mut self,
+        source_key: &str,
+        precomputed_range: Option<(f64, f64)>,
+    ) -> Option<String> {
         let (display, has_z, smart_range) = {
             let entry = self.sources.get(source_key)?;
             let SourceData::Mesh { node_z_f32, .. } = &entry.data else {
                 return None;
             };
-            let range = node_z_f32
-                .as_deref()
-                .map(|vals| smart_default_range(vals, Colormap::Bathymetry));
+            let range = node_z_f32.as_deref().map(|vals| {
+                precomputed_range.unwrap_or_else(|| smart_default_range(vals, Colormap::Bathymetry))
+            });
             (entry.display_name.clone(), node_z_f32.is_some(), range)
         };
         self.snapshot();

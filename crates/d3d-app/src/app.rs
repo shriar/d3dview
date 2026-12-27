@@ -59,6 +59,7 @@ enum LoadEvent {
         read_ms: f64,
         tiles_ms: f64,
         elapsed_ms: f64,
+        z_range: Option<(f64, f64)>,
         add_default_layer: bool,
     },
     Failed {
@@ -469,8 +470,10 @@ impl D3dApp {
                     // Skip building the flat preview mip chain when pre-coloring immediately after.
                     let mut cpu =
                         d3d_render::build_tiles_with_options(&mesh, DEFAULT_TARGET_FACES, !has_z);
+                    let mut z_range: Option<(f64, f64)> = None;
                     if let Some(vals) = &node_z_f32 {
                         let (lo, hi) = smart_default_range(vals, Colormap::Bathymetry);
+                        z_range = Some((lo, hi));
                         let style = ScalarStyle {
                             active: true,
                             domain: ScalarLocation::Node,
@@ -506,6 +509,7 @@ impl D3dApp {
                         read_ms,
                         tiles_ms,
                         elapsed_ms,
+                        z_range,
                         add_default_layer,
                     });
                 }
@@ -759,6 +763,7 @@ impl D3dApp {
                         read_ms,
                         tiles_ms,
                         elapsed_ms,
+                        z_range,
                         add_default_layer,
                     } => {
                         mesh_done = Some((
@@ -772,6 +777,7 @@ impl D3dApp {
                             read_ms,
                             tiles_ms,
                             elapsed_ms,
+                            z_range,
                             add_default_layer,
                         ));
                         finished = true;
@@ -811,6 +817,7 @@ impl D3dApp {
             read_ms,
             tiles_ms,
             elapsed_ms,
+            z_range,
             add_default,
         )) = mesh_done
         {
@@ -868,7 +875,7 @@ impl D3dApp {
                 },
             );
             if add_default {
-                self.ws.add_default_mesh_layer(&key);
+                self.ws.add_default_mesh_layer_with_range(&key, z_range);
             } else {
                 // Workspace restore may reference face/edge derived layers.
                 self.sync_non_node_layer_scalars(&key);
