@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use d3d_core::geo::{ScalarLocation, derive_scalars, quantile_stats_slice};
 use d3d_core::logging;
+use d3d_core::mapfile::{
+    compute_global_range, inspect_map_file, list_time_variables_raw, read_file_time_axis,
+    read_map_time_slice,
+};
 use d3d_core::mesh::{Mesh, VariableClass};
 use d3d_core::netcdf_probe::probe_netcdf;
 use d3d_core::query::{MeshQueryIndex, NodeQuery};
@@ -108,6 +112,8 @@ enum Commands {
         #[arg(long)]
         points: Option<String>,
     },
+    /// Time axis (CF timestamps) and time-varying variables of a map/his NetCDF file
+    Times { file: PathBuf },
     /// Render a grid or workspace to PNG (deterministic, headless)
     Render {
         /// Grid NetCDF file or .d3dv.json workspace
@@ -149,8 +155,12 @@ enum Commands {
         theme: Option<String>,
         #[arg(long)]
         quality: Option<String>,
+        /// Time selector for *_map.nc: 0-based index or ISO-8601 UTC timestamp
         #[arg(long)]
         time: Option<String>,
+        /// Map-file variable name for time slices (default: mesh2d_s1 or first time-varying var)
+        #[arg(long)]
+        var: Option<String>,
         #[arg(long)]
         save_workspace: Option<PathBuf>,
     },
@@ -1430,6 +1440,7 @@ struct RenderSpec {
     theme: Option<String>,
     quality: Option<String>,
     time: Option<String>,
+    var: Option<String>,
     save_workspace: Option<PathBuf>,
 }
 
@@ -1455,6 +1466,7 @@ fn render_spec_from_cmd(cli: &Cli) -> Option<RenderSpec> {
         theme,
         quality,
         time,
+        var,
         save_workspace,
     }) = cli.command.as_ref()
     {
@@ -1478,6 +1490,7 @@ fn render_spec_from_cmd(cli: &Cli) -> Option<RenderSpec> {
             theme: theme.clone(),
             quality: quality.clone(),
             time: time.clone(),
+            var: var.clone(),
             save_workspace: save_workspace.clone(),
         })
     } else {
@@ -1526,6 +1539,7 @@ fn render_spec_from_json(v: &Value) -> Result<RenderSpec, D3dError> {
         theme: v.get("theme").and_then(|x| x.as_str()).map(String::from),
         quality: v.get("quality").and_then(|x| x.as_str()).map(String::from),
         time: v.get("time").and_then(|x| x.as_str()).map(String::from),
+        var: v.get("var").and_then(|x| x.as_str()).map(String::from),
         save_workspace: v
             .get("save_workspace")
             .and_then(|x| x.as_str())
@@ -1545,11 +1559,6 @@ fn resolve_workspace_source(ws_path: &Path, source: &str) -> PathBuf {
 }
 
 fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> {
-    if spec.time.is_some() {
-        return Err(D3dError::UnsupportedFormat(
-            "time slicing (`--time`) is a Phase 2 feature (task117)".into(),
-        ));
-    }
     if let Some(edges) = &spec.edges {
         parse_on_off(edges, "edges")?;
     }
@@ -1563,7 +1572,7 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
         .input
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-    let (mesh, layer): (Mesh, Option<LayerSpec>) = if is_workspace {
+    let (mesh, layer, base_src): (Mesh, Option<LayerSpec>, PathBuf) = if is_workspace {
         let ws = workspace_read(&spec.input)?;
         let wanted: Option<Vec<String>> = spec
             .layers
@@ -1591,9 +1600,13 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
             })?;
         let src = resolve_workspace_source(&spec.input, &layer.source);
         let mesh = read_ugrid(&src, &read_opts(cli))?;
-        (mesh, Some(layer))
+        (mesh, Some(layer), src)
     } else {
-        (read_ugrid(&spec.input, &read_opts(cli))?, None)
+        (
+            read_ugrid(&spec.input, &read_opts(cli))?,
+            None,
+            spec.input.clone(),
+        )
     };
     let _ = &layer;
 
@@ -1709,8 +1722,116 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
             Some(LayerKind::MeshEdges) => "edge_length".into(),
             _ => "z".into(),
         });
-    let mut scalar_data: Option<(ScalarLocation, String, String, Vec<f32>)> = None;
-    if !flat {
+    // ---- Phase 2: CF time-axis / map-file slice selection ----
+    let map_summary = if base_src
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("nc"))
+    {
+        inspect_map_file(&base_src).ok()
+    } else {
+        None
+    };
+    let mut time_meta: Option<Value> = None;
+    let mut time_locked_range: Option<(f64, f64)> = None;
+    let mut time_scalar: Option<(ScalarLocation, String, String, Vec<f32>)> = None;
+    let ws_scalar_time = layer
+        .as_ref()
+        .and_then(|l| l.scalar.as_deref())
+        .filter(|v| {
+            map_summary
+                .as_ref()
+                .and_then(|m| m.variable(v))
+                .is_some_and(|vi| vi.is_time_varying)
+        })
+        .map(String::from);
+    if let Some(axis) = map_summary.as_ref().and_then(|m| m.time.as_ref()) {
+        let explicit = spec.time.is_some() || spec.var.is_some() || ws_scalar_time.is_some();
+        let auto_map = !is_workspace && !explicit;
+        let default_var = map_summary.as_ref().and_then(|m| {
+            let tv: Vec<&str> = m.time_variable_names();
+            if tv.is_empty() {
+                return None;
+            }
+            tv.iter()
+                .copied()
+                .find(|n| *n == "mesh2d_s1")
+                .or_else(|| {
+                    m.variables
+                        .iter()
+                        .find(|v| v.is_time_varying && v.location == "face")
+                        .map(|v| v.name.as_str())
+                })
+                .or_else(|| tv.first().copied())
+        });
+        if explicit || auto_map {
+            let ti = axis.resolve_selector(spec.time.as_deref().unwrap_or("0"))?;
+            let var_opt = spec
+                .var
+                .clone()
+                .or(ws_scalar_time)
+                .or_else(|| default_var.map(String::from));
+            if let Some(var_name) = var_opt {
+                let info = map_summary
+                    .as_ref()
+                    .and_then(|m| m.variable(&var_name))
+                    .ok_or_else(|| {
+                        D3dError::BadArgs(format!(
+                            "variable `{var_name}` not found in map file (use `d3d-cli times` to list)"
+                        ))
+                    })?;
+                if !info.is_time_varying {
+                    if spec.time.is_some() || spec.var.is_some() {
+                        return Err(D3dError::BadArgs(format!(
+                            "variable `{var_name}` is static (no time dimension)"
+                        )));
+                    }
+                } else if !flat {
+                    let values = read_map_time_slice(&base_src, &var_name, ti)?;
+                    let loc = info.scalar_location().ok_or_else(|| {
+                        D3dError::UnsupportedFormat(format!(
+                            "variable `{var_name}` has unsupported location `{}`",
+                            info.location
+                        ))
+                    })?;
+                    let mut locked_json = Value::Null;
+                    if spec.range.is_none()
+                        && ws_style.and_then(|s| s.range_min).is_none()
+                        && let Ok((lo, hi, samples)) =
+                            compute_global_range(&base_src, &var_name, None, 2.0, 98.0)
+                    {
+                        time_locked_range = Some((lo, hi));
+                        locked_json = json!({
+                            "range_min": lo,
+                            "range_max": hi,
+                            "sample_steps": samples,
+                            "percentiles": [2.0, 98.0]
+                        });
+                    }
+                    time_meta = Some(json!({
+                        "index": ti,
+                        "iso": axis.iso_utc(ti),
+                        "variable": var_name,
+                        "location": info.location,
+                        "units": info.units,
+                        "count": axis.len(),
+                        "locked_range": locked_json,
+                    }));
+                    time_scalar = Some((loc, var_name.clone(), info.units.clone(), values));
+                }
+            } else if explicit {
+                return Err(D3dError::Validation(
+                    "map file has no time-varying variables (mesh2d_s1/node/edge)".into(),
+                ));
+            }
+        }
+    } else if spec.time.is_some() || spec.var.is_some() {
+        return Err(D3dError::UnsupportedFormat(
+            "time slicing (`--time`) requires a *_map.nc file with a CF time axis".into(),
+        ));
+    }
+
+    let mut scalar_data: Option<(ScalarLocation, String, String, Vec<f32>)> = time_scalar;
+    if scalar_data.is_none() && !flat {
         match scalar_choice.as_str() {
             "z" | "node_z" | "bathymetry" | "" => {
                 if let Some(zs) = &mesh.node_z {
@@ -1743,7 +1864,7 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
         }
     }
 
-    let (range_min, range_max) = if let Some(r) = &spec.range {
+    let (mut range_min, mut range_max) = if let Some(r) = &spec.range {
         let parts: Vec<f64> = r
             .split(',')
             .map(|t| t.trim().parse::<f64>())
@@ -1761,6 +1882,10 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
             ws_style.and_then(|s| s.range_max),
         )
     };
+    if let (None, None, Some((lo, hi))) = (range_min, range_max, time_locked_range) {
+        range_min = Some(lo);
+        range_max = Some(hi);
+    }
     let auto_percentile = if let Some(ap) = &spec.auto_percentile {
         let parts: Vec<f64> = ap
             .split(',')
@@ -1795,11 +1920,12 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
             Colormap::parse(&colormap_name)
         },
     ) {
+        let node_time_slice = time_meta.is_some() && domain == ScalarLocation::Node;
         let scalar_opts = ScalarRenderOptions {
             domain,
             name: name.clone(),
             units: units.clone(),
-            values,
+            values: values.clone(),
             colormap: cmap,
             reverse,
             stretch,
@@ -1814,19 +1940,47 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
             force_edges: lo.force_edges,
         };
         overlays.nan_swatch = ws_style.is_none_or(|s| s.show_nan_swatch);
-        let (rgba, stats, style) = renderer
-            .render_to_image_with_style(
-                &ctx.device,
-                &ctx.queue,
-                &mut gpu,
-                &camera,
-                &scalar_opts,
-                decision,
-                &overlays,
-                (w, h),
-                clear,
-            )
-            .map_err(map_render_err)?;
+        let (rgba, stats, style) = if node_time_slice {
+            // Time-varying node slices must not use the static preview raster.
+            let style = scalar_opts.resolve_style();
+            gpu.write_scalar_slice(&ctx.queue, ScalarLocation::Node, &values);
+            let draw_opts = LayerDrawOptions {
+                draw_fill: true,
+                draw_edges: lo.draw_edges,
+                force_edges: lo.force_edges,
+                use_preview: false,
+                scalar: style.clone(),
+                ..Default::default()
+            };
+            let (rgba, stats) = renderer
+                .render_to_image(
+                    &ctx.device,
+                    &ctx.queue,
+                    &gpu,
+                    &camera,
+                    &draw_opts,
+                    decision,
+                    &overlays,
+                    (w, h),
+                    clear,
+                )
+                .map_err(map_render_err)?;
+            (rgba, stats, style)
+        } else {
+            renderer
+                .render_to_image_with_style(
+                    &ctx.device,
+                    &ctx.queue,
+                    &mut gpu,
+                    &camera,
+                    &scalar_opts,
+                    decision,
+                    &overlays,
+                    (w, h),
+                    clear,
+                )
+                .map_err(map_render_err)?
+        };
         resolved_scalar = Some(json!({
             "active": style.active,
             "domain": style.domain,
@@ -1936,11 +2090,109 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
             "layers": spec.layers,
         },
         "scalar": resolved_scalar,
+        "time": time_meta,
     });
     if !cli.no_timing {
         out["timing"] = json!({ "load_ms": load_ms });
     }
     Ok(out)
+}
+
+fn time_axis_json(axis: &d3d_core::time::TimeAxis) -> Value {
+    let iso = axis.iso_all();
+    let bnds_iso: Option<Vec<[String; 2]>> = axis.bnds_secs.as_ref().map(|b| {
+        let cal = axis.calendar_kind();
+        b.iter()
+            .map(|p| {
+                [
+                    d3d_core::time::format_calendar_secs(p[0], cal),
+                    d3d_core::time::format_calendar_secs(p[1], cal),
+                ]
+            })
+            .collect()
+    });
+    let range = axis.range_secs();
+    json!({
+        "units": axis.units,
+        "calendar": axis.calendar,
+        "count": axis.len(),
+        "seconds": axis.values_secs,
+        "iso": iso,
+        "start_iso": iso.first(),
+        "end_iso": iso.last(),
+        "range_seconds": range.map(|(a, b)| vec![a, b]),
+        "range_iso": match (iso.first(), iso.last()) {
+            (Some(a), Some(b)) => json!([a, b]),
+            _ => Value::Null,
+        },
+        "bnds_seconds": axis.bnds_secs,
+        "bnds_iso": bnds_iso,
+    })
+}
+
+fn cmd_times(file: &Path) -> Result<Value, D3dError> {
+    if !file.exists() {
+        return Err(D3dError::Corrupt(format!(
+            "file not found: {}",
+            file.display()
+        )));
+    }
+    match inspect_map_file(file) {
+        Ok(m) => {
+            let time = m.time.as_ref().map(time_axis_json);
+            let vars: Vec<Value> = m
+                .variables
+                .iter()
+                .map(|v| {
+                    json!({
+                        "name": v.name,
+                        "location": v.location,
+                        "units": v.units,
+                        "long_name": v.long_name,
+                        "standard_name": v.standard_name,
+                        "dims": v.dims,
+                        "is_time_varying": v.is_time_varying,
+                        "length": v.length,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "schema_version": SCHEMA_VERSION,
+                "ok": true,
+                "command": "times",
+                "file": file.display().to_string(),
+                "container": m.container,
+                "mesh_variable": m.mesh_variable,
+                "crs": m.crs,
+                "bbox": m.bbox,
+                "counts": { "nodes": m.node_count, "faces": m.face_count, "edges": m.edge_count },
+                "time": time,
+                "time_variables": m.time_variable_names(),
+                "variables": vars,
+            }))
+        }
+        Err(D3dError::MissingMeshTopology(_)) => {
+            // Non-grid CF file (e.g. *_his.nc station output): expose the time axis + raw vars.
+            let axis = read_file_time_axis(file)?;
+            let names = list_time_variables_raw(file)?;
+            let vars: Vec<Value> = names
+                .iter()
+                .map(|n| json!({ "name": n, "location": "station", "is_time_varying": true }))
+                .collect();
+            Ok(json!({
+                "schema_version": SCHEMA_VERSION,
+                "ok": true,
+                "command": "times",
+                "file": file.display().to_string(),
+                "mesh_variable": null,
+                "time": time_axis_json(&axis),
+                "time_variables": names,
+                "variables": vars,
+                "note": "no UGRID mesh topology (station/history file); time axis parsed only",
+            }))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 fn cmd_render(cli: &Cli) -> Result<Value, D3dError> {
@@ -1973,10 +2225,11 @@ fn describe_value() -> Value {
         },
         "commands": {
             "inspect": {"args": ["file", "--all-vars"], "output": "classification, counts, crs, bbox, fill_values, time_axis, data_variables, timing.load_ms"},
+            "times": {"args": ["file"], "output": "time{units,calendar,count,seconds,iso,bnds_iso,range_iso,range_seconds} + variables[{name,location,units,long_name,is_time_varying,length}]"},
             "stats": {"args": ["file", "--var z|area|edge_length|<column>", "--percentiles"], "output": "count, missing, min, p5, mean, median, p90, p95, max"},
             "validate": {"args": ["file", "--strict"], "output": "report.valid, report.issues; --strict exits 7 when invalid"},
             "query": {"args": ["file", "--lon X --lat Y | --face ID | --node ID | --points ..."], "output": "hit, face{face_id,nodes,centroid,z,area_m2}, nearest_node; CPU only (no GPU)"},
-            "render": {"args": ["input", "-o out.png", "--width/--height", "--bbox|--fit", "--colormap", "--range|--auto-percentile", "--stretch", "--colorbar", "--scale-bar", "--graticule", "--edges", "--nodes", "--theme", "--quality", "--time", "--save-workspace"], "output": "png + pixel hash (after M2 wiring)"},
+            "render": {"args": ["input", "-o out.png", "--width/--height", "--bbox|--fit", "--colormap", "--range|--auto-percentile", "--stretch", "--colorbar", "--scale-bar", "--graticule", "--edges", "--nodes", "--theme", "--quality", "--time idx|iso", "--var name", "--save-workspace"], "output": "png + pixel hash + scalar/time metadata"},
             "workspace": {"subcommands": ["create", "add-layer", "set-style", "remove-layer", "list", "validate", "inspect"], "kinds": ["mesh_fill", "mesh_edges", "mesh_nodes", "polyline"], "stretches": ["linear", "symlog", "power"]},
             "batch": {"args": ["script.json|-"], "output": "JSON array of per-op results; each file loaded once"},
             "adapters": {"output": "list of wgpu adapters (device_type Cpu = software fallback)"},
@@ -2005,6 +2258,7 @@ fn dispatch(cli: &Cli) -> Result<Outcome, D3dError> {
             node,
             points,
         } => cmd_query(cli, file, *lon, *lat, *face, *node, points.as_deref()).map(Outcome::Ok),
+        Commands::Times { file } => cmd_times(file).map(Outcome::Ok),
         Commands::Render { .. } => cmd_render(cli).map(Outcome::Ok),
         Commands::Workspace { cmd } => cmd_workspace(cli, cmd).map(Outcome::Ok),
         Commands::Batch { script } => cmd_batch(cli, script).map(Outcome::Ok),

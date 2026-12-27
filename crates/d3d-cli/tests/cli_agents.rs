@@ -866,3 +866,241 @@ fn robustness_bad_dims_non_utf8_and_closed_pipe() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase2_map_times_and_render_time_fixtures() {
+    let p2 = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../d3d-core/tests/fixtures/phase2");
+    let map4 = p2.join("tiny_map.nc");
+    let map3 = p2.join("tiny_map_nc3.nc");
+    let his = p2.join("tiny_his.nc");
+    if !map4.exists() {
+        eprintln!("skipping: phase2 fixtures not generated");
+        return;
+    }
+    // times: metadata, ISO timestamps, bounds, variables (netCDF4 + NETCDF3)
+    for (path, container_expect) in [(&map4, "NETCDF4"), (&map3, "NETCDF3")] {
+        let o = run(&["--json", "times", path.to_str().unwrap()]);
+        assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stdout));
+        let v = json_out(&o);
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["time"]["count"], 10);
+        assert_eq!(v["time"]["start_iso"], "2025-07-15T00:00:00Z");
+        assert_eq!(v["time"]["end_iso"], "2025-07-15T09:00:00Z");
+        assert_eq!(v["time"]["iso"][3], "2025-07-15T03:00:00Z");
+        assert!(
+            v["time"]["bnds_iso"][0][0]
+                .as_str()
+                .unwrap()
+                .starts_with("2025-07-14T23:30")
+        );
+        let tv: Vec<&str> = v["time_variables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_str().unwrap())
+            .collect();
+        assert!(
+            tv.contains(&"mesh2d_s1")
+                && tv.contains(&"mesh2d_node_s1")
+                && tv.contains(&"mesh2d_ucx"),
+            "{tv:?}"
+        );
+        // variables list excludes mesh infrastructure coords
+        let names: Vec<&str> = v["variables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["name"].as_str().unwrap())
+            .collect();
+        assert!(
+            !names.contains(&"mesh2d_node_x") && !names.contains(&"mesh2d_face_nodes"),
+            "{names:?}"
+        );
+        assert!(
+            container_expect == "NETCDF4" || v["container"].as_str().unwrap().contains("NETCDF3"),
+            "{}",
+            v["container"]
+        );
+    }
+    // his.nc: time axis without mesh topology
+    let o = run(&["--json", "times", his.to_str().unwrap()]);
+    assert_eq!(code(&o), 0, "{}", String::from_utf8_lossy(&o.stdout));
+    let v = json_out(&o);
+    assert_eq!(v["time"]["count"], 10);
+    assert_eq!(v["time"]["units"], "minutes since 2025-07-15 00:00:00");
+    assert!(
+        v["time_variables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "waterlevel")
+    );
+
+    // render --time: deterministic bytes for same slice, different slices differ, locked range constant
+    let dir = temp_dir("phase2");
+    let png_a = dir.join("t0a.png");
+    let png_b = dir.join("t0b.png");
+    let png_9 = dir.join("t9.png");
+    let o1 = run(&[
+        "--json",
+        "--no-timing",
+        "--backend",
+        "cpu",
+        "render",
+        map4.to_str().unwrap(),
+        "-o",
+        png_a.to_str().unwrap(),
+        "--width",
+        "160",
+        "--height",
+        "120",
+        "--time",
+        "0",
+        "--colorbar",
+    ]);
+    let o2 = run(&[
+        "--json",
+        "--no-timing",
+        "--backend",
+        "cpu",
+        "render",
+        map4.to_str().unwrap(),
+        "-o",
+        png_b.to_str().unwrap(),
+        "--width",
+        "160",
+        "--height",
+        "120",
+        "--time",
+        "0",
+        "--colorbar",
+    ]);
+    let o9 = run(&[
+        "--json",
+        "--no-timing",
+        "--backend",
+        "cpu",
+        "render",
+        map4.to_str().unwrap(),
+        "-o",
+        png_9.to_str().unwrap(),
+        "--width",
+        "160",
+        "--height",
+        "120",
+        "--time",
+        "2025-07-15T09:00:00Z",
+        "--colorbar",
+    ]);
+    for o in [&o1, &o2, &o9] {
+        assert_eq!(code(o), 0, "{}", String::from_utf8_lossy(&o.stdout));
+    }
+    let v1 = json_out(&o1);
+    let v2 = json_out(&o2);
+    let v9 = json_out(&o9);
+    assert_eq!(v1["time"]["index"], 0);
+    assert_eq!(v1["time"]["iso"], "2025-07-15T00:00:00Z");
+    assert_eq!(v1["time"]["variable"], "mesh2d_s1");
+    assert_eq!(v1["scalar"]["domain"], "face");
+    assert_eq!(v1["pixel_hash"], v2["pixel_hash"]);
+    assert_eq!(
+        std::fs::read(&png_a).unwrap(),
+        std::fs::read(&png_b).unwrap()
+    );
+    assert_ne!(v1["pixel_hash"], v9["pixel_hash"]);
+    assert_eq!(v9["time"]["index"], 9);
+    assert_eq!(v9["time"]["iso"], "2025-07-15T09:00:00Z");
+    // locked range identical across timesteps
+    assert_eq!(
+        v1["time"]["locked_range"]["range_min"],
+        v9["time"]["locked_range"]["range_min"]
+    );
+    assert_eq!(
+        v1["time"]["locked_range"]["range_max"],
+        v9["time"]["locked_range"]["range_max"]
+    );
+    assert_eq!(v1["scalar"]["range_min"], v9["scalar"]["range_min"]);
+
+    // node variable time slice + NETCDF3 variant
+    let png_n = dir.join("node5.png");
+    let on = run(&[
+        "--json",
+        "--no-timing",
+        "--backend",
+        "cpu",
+        "render",
+        map4.to_str().unwrap(),
+        "-o",
+        png_n.to_str().unwrap(),
+        "--width",
+        "160",
+        "--height",
+        "120",
+        "--var",
+        "mesh2d_node_s1",
+        "--time",
+        "5",
+    ]);
+    assert_eq!(code(&on), 0, "{}", String::from_utf8_lossy(&on.stdout));
+    assert_eq!(json_out(&on)["scalar"]["domain"], "node");
+    assert_eq!(json_out(&on)["time"]["index"], 5);
+    let png_3 = dir.join("nc3.png");
+    let o3 = run(&[
+        "--json",
+        "--no-timing",
+        "--backend",
+        "cpu",
+        "render",
+        map3.to_str().unwrap(),
+        "-o",
+        png_3.to_str().unwrap(),
+        "--width",
+        "160",
+        "--height",
+        "120",
+        "--time",
+        "4",
+    ]);
+    assert_eq!(code(&o3), 0, "{}", String::from_utf8_lossy(&o3.stdout));
+    assert_eq!(json_out(&o3)["time"]["index"], 4);
+
+    // errors: out-of-range time, missing var, --time on static grid -> bad args exit 2
+    let bad1 = run(&[
+        "--json",
+        "--backend",
+        "cpu",
+        "render",
+        map4.to_str().unwrap(),
+        "-o",
+        png_a.to_str().unwrap(),
+        "--time",
+        "99",
+    ]);
+    assert_eq!(code(&bad1), 2);
+    let bad2 = run(&[
+        "--json",
+        "--backend",
+        "cpu",
+        "render",
+        map4.to_str().unwrap(),
+        "-o",
+        png_a.to_str().unwrap(),
+        "--var",
+        "nope",
+    ]);
+    assert_eq!(code(&bad2), 2);
+    let static_grid = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny_grid.nc");
+    let bad3 = run(&[
+        "--json",
+        "--backend",
+        "cpu",
+        "render",
+        static_grid.to_str().unwrap(),
+        "-o",
+        png_a.to_str().unwrap(),
+        "--time",
+        "1",
+    ]);
+    assert_eq!(code(&bad3), 3, "static grid --time is unsupported (exit 3)");
+    let _ = std::fs::remove_dir_all(&dir);
+}

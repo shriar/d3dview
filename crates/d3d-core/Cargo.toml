@@ -10,6 +10,7 @@ geographiclib-rs.workspace = true
 memmap2.workspace = true
 rayon.workspace = true
 netcdf.workspace = true
+png.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

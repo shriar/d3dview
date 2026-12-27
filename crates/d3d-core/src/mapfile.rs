@@ -252,8 +252,19 @@ pub fn inspect_map_file(path: &Path) -> Result<MapFileSummary, D3dError> {
     };
     let time_axis_len = time.as_ref().map(|t| t.len());
     let mut variables = Vec::new();
+    // Skip mesh infrastructure variables that inspect_dataset leaves as Data.
+    let infra: std::collections::HashSet<&str> = [
+        Some(info.mesh_variable.as_str()),
+        Some(info.node_x_variable.as_str()),
+        Some(info.node_y_variable.as_str()),
+        Some(info.face_nodes_variable.as_str()),
+        info.edge_nodes_variable.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     for v in &info.variables {
-        if v.classification != crate::VariableClass::Data {
+        if v.classification != crate::VariableClass::Data || infra.contains(v.name.as_str()) {
             continue;
         }
         let dims = &v.dimensions;
@@ -637,6 +648,28 @@ mod tests {
         assert_eq!(node_s.len(), 9);
         let ucx = read_map_time_slice(&p, "mesh2d_ucx", 2).unwrap();
         assert_eq!(ucx.len(), 12);
+    }
+
+    #[test]
+    fn his_fixture_time_axis_without_mesh() {
+        let p = fixture("tiny_his.nc");
+        if !p.exists() {
+            eprintln!(
+                "skipping: run scripts/make_phase2_fixtures.py to create {}",
+                p.display()
+            );
+            return;
+        }
+        let ax = read_file_time_axis(&p).unwrap();
+        assert_eq!(ax.len(), 10);
+        assert_eq!(ax.iso_utc(0).unwrap(), "2025-07-15T00:00:00Z");
+        assert_eq!(ax.iso_utc(2).unwrap(), "2025-07-15T01:00:00Z");
+        let vars = list_time_variables_raw(&p).unwrap();
+        assert!(vars.contains(&"waterlevel".to_string()), "{vars:?}");
+        assert!(matches!(
+            inspect_map_file(&p),
+            Err(D3dError::MissingMeshTopology(_))
+        ));
     }
 
     #[test]

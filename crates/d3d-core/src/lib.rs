@@ -1,4 +1,5 @@
 pub mod crs;
+pub mod encoder;
 pub mod geo;
 pub mod logging;
 pub mod mapfile;
