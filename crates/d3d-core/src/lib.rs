@@ -7,8 +7,10 @@ pub mod pli;
 pub mod progress;
 pub mod query;
 pub mod spike_grid;
+pub mod stats;
 pub mod types;
 pub mod ugrid;
+pub mod workspace;
 
 pub use crs::Crs;
 pub use mesh::{Bbox, DatasetInfo, Mesh, MeshMetadata, VariableClass, VariableInfo};

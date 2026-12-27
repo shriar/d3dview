@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=d3dview
+Comment=Fast Delft3D grid viewer
+Exec=d3dview %f
+Icon=d3dview
+Terminal=false
+Categories=Science;Geography;
+MimeType=application/x-netcdf;
