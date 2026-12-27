@@ -370,6 +370,7 @@ def main() -> int:
                 cold_ms = (ready_at - t_start).total_seconds() * 1000.0
                 break
         load = None
+        load_rss = 0.0
         for attempt in range(2):
             cfg = tmp / f"load-cfg-{attempt}"
             data = tmp / f"load-data-{attempt}"
@@ -381,11 +382,9 @@ def main() -> int:
             })
             r = run_measured([str(gui), str(grid)], env=env, timeout=40)
             load = parse_load_timing(r["err"])
+            load_rss = max(load_rss, r["rss_mb"])
             if r["rc"] != 0:
                 failures.append(f"GUI load smoke failed rc={r['rc']}: {r['err'][-300:]}")
-            if load:
-                # second run is warm; keep both? record latest warm run
-                pass
         lt_rows = []
         if cold_ms is not None:
             lt_rows.append(["cold start (spawn → app ready)", f"{cold_ms:.0f} ms"])
@@ -396,12 +395,15 @@ def main() -> int:
             notes.append("Cold start not measured automatically; check GUI logs manually.")
         if load:
             lt_rows += [
+                ["GUI peak RSS (99 MB grid, VmHWM)", f"{load_rss:.0f} MB"],
                 ["99 MB read_ugrid (background)", f"{load.get('read_ms', '?')} ms"],
                 ["build_tiles (parallel)", f"{load.get('tiles_ms', '?')} ms ({load.get('tiles', '?')} tiles)"],
                 ["first GPU upload slice", f"{load.get('first_upload_ms', '?')} ms"],
                 ["total GPU upload", f"{load.get('total_upload_ms', '?')} ms"],
                 ["first interactive frame (app_start→uploaded+rendered)", f"{load.get('first_frame_ms', '?')} ms"],
             ]
+            if load_rss > 1536.0:
+                failures.append(f"GUI RSS {load_rss:.0f} MB > 1536 MB budget")
             ff = load.get("first_frame_ms")
             if isinstance(ff, float):
                 if ff > 1000:
