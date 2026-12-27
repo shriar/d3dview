@@ -8,6 +8,7 @@ pub enum Icon {
     Open,
     Fit,
     ZoomBox,
+    ZoomTo,
     Layers,
     Inspector,
     Back,
@@ -58,6 +59,18 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             let p1 = pos2(b.right() - s * 0.2, b.bottom() - s * 0.2);
             let p2 = pos2(b.right() + s * 0.15, b.bottom() + s * 0.15);
             painter.line_segment([p1, p2], stroke);
+        }
+        Icon::ZoomTo => {
+            // Magnifier over a small corner-bracket extent
+            let cc = pos2(c.x - s * 0.12, c.y - s * 0.12);
+            painter.circle_stroke(cc, s * 0.48, stroke);
+            painter.line_segment(
+                [
+                    pos2(cc.x + s * 0.34, cc.y + s * 0.34),
+                    pos2(c.x + s * 0.78, c.y + s * 0.78),
+                ],
+                stroke,
+            );
         }
         Icon::Layers => {
             // Stacked diamonds
@@ -208,6 +221,27 @@ pub fn icon_button(ui: &mut egui::Ui, icon: Icon, active: bool, tooltip: &str) -
     };
     let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(16.0));
     paint_icon(ui.painter(), icon_rect, icon, color);
+    resp.on_hover_text(tooltip)
+}
+
+/// Small 20×20 icon button for dense rows (e.g. per-layer "Zoom to layer").
+pub fn small_icon_button(ui: &mut egui::Ui, icon: Icon, tooltip: &str) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+    if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, 4.0, ui.visuals().widgets.hovered.bg_fill);
+    }
+    let color = if resp.hovered() {
+        ui.visuals().text_color()
+    } else {
+        ui.visuals().widgets.noninteractive.fg_stroke.color
+    };
+    paint_icon(
+        ui.painter(),
+        Rect::from_center_size(rect.center(), Vec2::splat(13.0)),
+        icon,
+        color,
+    );
     resp.on_hover_text(tooltip)
 }
 

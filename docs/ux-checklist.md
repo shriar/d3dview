@@ -1,11 +1,14 @@
 # M6 UX-spec checklist (`docs/ux-spec.md` vs code)
 
-**Date:** 2026-12-28 (snapshot 03:28 UTC while t20 was editing) · **Method:** read-only review of
-`crates/d3d-app/src/{app,panels,layout,ui_state,theme,main,workspace_mgr}.rs` plus the requested
-headless smoke run. **No manual GUI interaction/screenshot review was done**; "implemented per
-code" means the behavior is present in source, not that it was visually verified.
-Paths below: `app.rs`/`panels.rs`/`layout.rs`/`ui_state.rs`/`theme.rs`/`main.rs` are in
-`crates/d3d-app/src/`; `camera.rs` is in `crates/d3d-render/src/`.
+**Date:** 2026-12-28 (updated snapshot 03:45 UTC; t23 added `about.rs`, CLI arg/title/icon support
+in `main.rs`, and the rows below while t20/t1z were still landing nearby edits) · **Method:**
+read-only review of
+`crates/d3d-app/src/{about,app,panels,layout,ui_state,theme,main,workspace_mgr}.rs` plus the
+requested headless smoke run. **No manual GUI interaction/screenshot review was done**;
+"implemented per code" means the behavior is present in source, not that it was visually
+verified.
+Paths below: `about.rs`/`app.rs`/`panels.rs`/`layout.rs`/`ui_state.rs`/`theme.rs`/`main.rs`
+are in `crates/d3d-app/src/`; `camera.rs` is in `crates/d3d-render/src/`.
 
 **Status legend:** `implemented per code` · `missing` · `needs manual GUI check`
 
@@ -16,6 +19,8 @@ Paths below: `app.rs`/`panels.rs`/`layout.rs`/`ui_state.rs`/`theme.rs`/`main.rs`
 `/tmp/opencode/t23-cfg/d3dview/ui_layout.json` (schema_version 1, show_left/right true, show_log
 false, theme_mode `system`, quality `auto`, recent file recorded). Note: this ran the debug
 binary built 03:17 UTC, before t20's latest source edits; it only proves launch/load/render/exit.
+`cargo check -p d3d-app --all-targets` passed after t23's `main.rs`/`about.rs` changes (compile
+check only; the new `--help`/`--version`/arg paths and icon decode were not runtime-exercised).
 
 ## Shortcuts (ux-spec §10.1 + audit prompt)
 
@@ -35,7 +40,7 @@ binary built 03:17 UTC, before t20's latest source edits; it only proves launch/
 | `Ctrl+O` open files | implemented per code | `app.rs:1872-1874`, `1048-1068` | Multi-select `rfd` dialog; native dialog untested. |
 | `Shift+drag` zoom box, wheel/pinch zoom, drag pan | implemented per code | `app.rs:1537-1617` | Cursor-anchored zoom via `zoomed_at_cursor`; animated 140 ms wheel. |
 | Double-click layer zoom / `Shift+click` range visibility | implemented per code | `panels.rs:423`, `494`, `512-514`; `app.rs:1111-1132` | Present in Layers tab. |
-| `?` key opens help (spec §4 toolbar Help `?` / `F1`) | missing | `app.rs:1862-1922` (only F1) | Toolbar tooltip says "(F1)" only. |
+| `?` key opens help (spec §4 toolbar Help `?` / `F1`) | implemented per code | `app.rs` key handling (`Key::Questionmark` → `ToggleHelp`); toolbar tooltip "(?) / F1" | — |
 
 ## Panels, layout & persistence (ux-spec §3, §4)
 
@@ -44,14 +49,15 @@ binary built 03:17 UTC, before t20's latest source edits; it only proves launch/
 | Top toolbar (Open/Fit/Zoom box/Back/Fwd/View/Layers/Inspector/Quality/Theme/Help) | implemented per code | `panels.rs:91-306` | Adds a File menu; top toolbar height 40 (`theme.rs:174`). All icon buttons tooltips via `icons.rs:191-232`. |
 | Left panel Layers/Variables tabs, resizable 180–480 (default 260), close × | implemented per code | `panels.rs:331-661`; `layout.rs:177-180` | `TAB_HEADER_HEIGHT=30` defined (`theme.rs:176`) but header is a normal horizontal row. |
 | Layers: file groups, group checkbox, expand/collapse, per-layer checkbox, active highlight, right-click menu | implemented per code | `panels.rs:406-560`; `workspace_mgr.rs` `file_groups` | Right-click menu has Zoom/Move up/Move down/Duplicate/Remove. |
-| Drag-reorder layers | missing | `panels.rs:528-556` | Only context-menu Move up/down. |
+| Zoom to any layer (per-row button, double-click, right-click, Inspector) | implemented per code | `panels.rs` layer row `small_icon_button(Icon::ZoomTo)` + context menu + Inspector "Zoom to layer"; `app.rs` `ZoomToLayer` with CPU `SourceEntry::world_bounds()` fallback (`workspace_mgr.rs`) | Works for hidden, polyline, derived and LRU-evicted layers; warns if source not loaded / no bounds. |
+| Drag-reorder layers | missing (accepted for v0.1.0) | `panels.rs` context menu Move up/down | Deferred polish. |
 | Variables tab: derived z/area/edge_length `+ Add`, data vars only, show-all toggle | implemented per code | `panels.rs:562-652`; `workspace_mgr.rs:150` | Partial: only z/area/edge_length are addable; other data vars are listed without `+ Add`; toggle label is "Show all NetCDF variables". |
 | Right panel Inspector/Statistics tabs, resizable 220–480 (default 280), close × | implemented per code | `panels.rs:664-993`; `layout.rs:180-183` | — |
 | Inspector: scalar, colormap, reverse, stretch, min/max, Reset, Sym 0, opacity | implemented per code | `panels.rs:739-913`; `app.rs:925-1000` | Manual DragValues only (no dual slider); Reset is "Reset (p2–p98)". |
-| Inspector: clip toggle, NaN swatch toggle, edge color/width, node size controls | missing | `app.rs:971-972` (`clip: true`, `show_nan_swatch: true` fixed) | No UI controls found in `panels.rs` for these. |
-| Statistics panel: async counts/histogram/CRS/load ms, z stats, edge stats, total area | implemented per code | `panels.rs:915-984`; `app.rs:879-923` | Partial: z shows Min/Max, Median, Mean, Missing/NaN (no p5/p95); fill count labeled Missing/NaN. |
+| Inspector: clip toggle, NaN swatch toggle, edge width, node size controls | implemented per code (edge color deferred) | `panels.rs` Inspector: Clip + Show NaN swatch checkboxes, Edge width / Node size sliders bound to `StyleSpec.{clip,show_nan_swatch,edge_width,point_size}`; wired into `ScalarStyle` + preview recolor/export | Edge width / node size persist in `.d3dv.json` (renderer line/point thickness fixed in Phase 1); edge color UI deferred. |
+| Statistics panel: async counts/histogram/CRS/load ms, z stats, edge stats, total area | implemented per code | `panels.rs`; `app.rs` `ensure_stats_for_active` | z shows Min/Max, Median, p5/p95, Mean, Missing/NaN. |
 | Bottom Log panel: closed default, timestamped, level filters, Copy, Clear, never auto-pops | implemented per code | `layout.rs:75`; `panels.rs:1013-1099`; `ui_state.rs:34-98`; `app.rs:651-659` | `show_error` sets modal only; log opens only via View menu/toast action (`app.rs:1390-1394`). |
-| Log "Open log file" action | missing | `panels.rs:1043-1045`; `app.rs:1400-1405` | Button is "Open log path" and copies the path to clipboard instead of opening the file. |
+| Log "Open log file" action | implemented per code | `panels.rs` "Open log file"; `app.rs` `OpenLogPath` spawns `xdg-open` and falls back to copying the path | — |
 | Time bar slot hidden in Phase 1 | implemented per code | `panels.rs:1103-1121`; `app.rs:2004` | Always called with `has_time_data=false`. |
 | Status bar: cursor + dynamic UTM, CRS badge, GPU/quality dot, memory, progress+Cancel | implemented per code | `panels.rs:1136-1228`; `app.rs:1484-1495`; `camera.rs:177-182` | Partial: memory is `MB/cached_meshes` (no `/ 1.5 GB` budget); CRS badge omitted when EPSG unknown; quality dot tooltip is generic. |
 | Panel hide/show via × / View menu / shortcuts; Reset layout | implemented per code | `panels.rs:169-248`, `364`, `708`, `1040`; `app.rs:1350-1362` | Reset keeps recents, restores defaults, reapplies theme/scale, toast. Does not close open files. |
@@ -91,15 +97,18 @@ binary built 03:17 UTC, before t20's latest source edits; it only proves launch/
 | Canvas north arrow | missing | `renderer.rs:2465-2760` (`draw_overlays` has graticule/scale bar/colorbar/title/timestamp, no north arrow) | Spec §4 overlays list a subtle north arrow. |
 | CLI launch `d3dview file_net.nc` opens fitted map, skips Welcome | implemented per code | `app.rs:342-344`, `786-812` | Smoke launched with `tiny_grid.nc` exit 0; Welcome skip not visually verified. |
 | Idle = 0 GPU frames / ~0% CPU | needs manual GUI check | `app.rs:1797-1822`, `2133`; `BenchScenario::Idle` | Render-on-demand gated by `needs_render`; not timed here (M5 bench driver exists). |
-| Window title includes app version + open file name | missing | `main.rs:89` | Fixed `with_title("d3dview")`; no `ViewportCommand::Title` update on load. |
-| About dialog | missing | grep of `crates/d3d-app` found none | No About entry/menu item. |
+| Window title includes app version + open file name | implemented per code | `about.rs:10-16` (`window_title`), `main.rs:115-125` (initial title from first file name), `app.rs:1506-1521`, `1987-1993` (`ViewportCommand::Title` on file/workspace change) | Format `"d3dview 0.1.0 — <name>"` when a file is open, else `"d3dview 0.1.0"`; not visually verified. |
+| About dialog | implemented per code | `about.rs:19-104` (`show_about_dialog`), `main.rs:3` (`mod about`), `app.rs:1466`, `2000`, `2034-2035`, `2460-2462`; toolbar Info button `panels.rs:277-279` | Window "About d3dview" (centered, non-collapsible/resizable): name+version, description, adapter name/backend/device type, "netCDF-C (linked dynamically)", MIT license, log dir, Close button; Esc closes (`app.rs:2034-2035`); not visually verified. |
+| CLI args: `--quality`/`--backend` validation (`[=]` forms), unknown flags | implemented per code | `main.rs:26-66`, `180-205` | `args_os` parsing; invalid/missing values and unknown `--flags` print a clear message to stderr and exit `2` before eframe starts; compile-checked only. |
+| `--help`/`-h`, `--version`/`-V` | implemented per code | `main.rs:32-39`, `147-178` | Prints usage/options/examples/exit-code note or `d3dview 0.1.0` and exits `0` without starting eframe or initializing logging. |
+| `--backend cpu` enforces Cpu adapter in GUI; `D3D_ADAPTER` preserved | implemented per code | `main.rs:85-103` | Passes `prefer_cpu` from `parse_backend` into `pick_adapter_from` (with `D3D_ADAPTER` hint when set); selector also set for `D3D_ADAPTER` alone (prefer_cpu=false); non-cpu backends keep previous default selector behaviour. |
+| Non-UTF-8 positional paths accepted; window icon from embedded PNG | implemented per code | `main.rs:25-31`, `19`, `123-125`, `207-242`; `crates/d3d-app/Cargo.toml` adds `png.workspace = true` | Non-UTF-8 argv treated as positional `PathBuf`; icon decodes `assets/d3dview-128.png` to RGBA8 and skips gracefully on decode failure; icon decode not runtime-exercised. |
 
 ## Bottom line
 
-Every Phase 1 shortcut explicitly listed in the audit prompt except `?` is present in code
-(`F1`, `F3`, `Tab`, `L`, `P`, `Esc`, `Ctrl+S`, `Ctrl+Shift+S`, `Ctrl+Z`, `Ctrl+Shift+Z`,
-`Alt+←/→`). Visible gaps against `docs/ux-spec.md`: no drag-reorder in Layers, missing Inspector
-controls (clip, NaN toggle, edge color/width, node size), no z p5/p95, "Open log file" only
-copies the path, no collapse animation, no north arrow, no metadata shimmer, no tabular
-numerals, no reduced-motion handling, fixed window title, and no About dialog. Several visual/
-interaction items still require a human GUI pass.
+All Phase 1 shortcuts listed in the audit prompt are present in code (`F1`, `?`, `F3`, `Tab`,
+`L`, `P`, `Esc`, `Ctrl+S`, `Ctrl+Shift+S`, `Ctrl+Z`, `Ctrl+Shift+Z`, `Alt+←/→`). Zoom to any
+layer is exposed via per-row button, double-click, right-click menu, and Inspector button with
+CPU-bounds fallback. Accepted/deferred polish for v0.1.0: pointer drag-reorder, collapse
+animation, north arrow, metadata shimmer, tabular numerals, reduced-motion handling, edge-color
+picker. Several visual/interaction items still require a human GUI pass.

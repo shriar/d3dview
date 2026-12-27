@@ -212,6 +212,10 @@ enum WorkspaceCmd {
         #[arg(long)]
         point_size: Option<f32>,
         #[arg(long)]
+        clip: Option<bool>,
+        #[arg(long)]
+        show_nan_swatch: Option<bool>,
+        #[arg(long)]
         scalar: Option<String>,
     },
     /// Remove a layer by id
@@ -1022,6 +1026,8 @@ fn cmd_workspace(_cli: &Cli, cmd: &WorkspaceCmd) -> Result<Value, D3dError> {
             opacity,
             edge_width,
             point_size,
+            clip,
+            show_nan_swatch,
             scalar,
         } => {
             let mut ws = workspace_read(workspace)?;
@@ -1053,6 +1059,12 @@ fn cmd_workspace(_cli: &Cli, cmd: &WorkspaceCmd) -> Result<Value, D3dError> {
             }
             if let Some(v) = point_size {
                 layer.style.point_size = *v;
+            }
+            if let Some(v) = clip {
+                layer.style.clip = *v;
+            }
+            if let Some(v) = show_nan_swatch {
+                layer.style.show_nan_swatch = *v;
             }
             if let Some(v) = scalar {
                 layer.scalar = Some(v.clone());
@@ -1794,14 +1806,14 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
             range_min,
             range_max,
             auto_percentile,
-            clip: true,
-            show_nan_swatch: true,
+            clip: ws_style.is_none_or(|s| s.clip),
+            show_nan_swatch: ws_style.is_none_or(|s| s.show_nan_swatch),
             nan_color: [0.33, 0.37, 0.41],
             opacity,
             draw_edges: lo.draw_edges || matches!(layer_kind, Some(LayerKind::MeshEdges)),
             force_edges: lo.force_edges,
         };
-        overlays.nan_swatch = true;
+        overlays.nan_swatch = ws_style.is_none_or(|s| s.show_nan_swatch);
         let (rgba, stats, style) = renderer
             .render_to_image_with_style(
                 &ctx.device,

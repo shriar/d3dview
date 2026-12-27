@@ -144,6 +144,19 @@ impl CanvasHost {
         }
     }
 
+    pub fn seed_initial_node_scalar(&mut self, key: &str, values: Vec<f32>) {
+        if let Some(c) = self.meshes.get_mut(key) {
+            c.gpu.seed_initial_node_scalar(values);
+        }
+    }
+
+    pub fn tile_origins(&self, key: &str, max_count: usize) -> Vec<[f64; 2]> {
+        self.meshes
+            .get(key)
+            .map(|c| c.gpu.tile_origins(max_count))
+            .unwrap_or_default()
+    }
+
     pub fn recolor_preview(&mut self, key: &str, style: &ScalarStyle) {
         if let Some(c) = self.meshes.get_mut(key) {
             c.gpu.recolor_preview(&self.queue, style);

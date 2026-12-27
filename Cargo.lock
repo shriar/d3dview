@@ -981,6 +981,7 @@ dependencies = [
  "d3d-render",
  "eframe",
  "egui",
+ "png 0.17.16",
  "rfd",
  "serde",
  "serde_json",

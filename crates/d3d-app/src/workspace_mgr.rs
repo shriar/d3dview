@@ -7,14 +7,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use d3d_core::geo::{ScalarLocation, edge_lengths, face_areas};
+use d3d_core::geo::{ScalarLocation, edge_lengths, face_areas, web_mercator_xy};
 use d3d_core::pli::PliFile;
 use d3d_core::query::MeshQueryIndex;
 use d3d_core::stats::MeshStats;
 use d3d_core::{
     Crs, DatasetInfo, LayerKind, LayerSpec, Mesh, SCHEMA_VERSION, StyleSpec, Workspace,
 };
-use d3d_render::{Colormap, smart_default_range};
+use d3d_render::{Colormap, TileAabb, smart_default_range};
 
 pub const MAX_UNDO_DEPTH: usize = 64;
 
@@ -51,6 +51,63 @@ pub struct SourceEntry {
 }
 
 impl SourceEntry {
+    /// CPU-side world bounds (camera space: Web Mercator for geographic sources, native
+    /// coordinates for projected grids). Works even when the GPU mesh was LRU-evicted, so
+    /// "Zoom to layer" is reliable for hidden / polyline / derived / evicted layers.
+    pub fn world_bounds(&self) -> Option<TileAabb> {
+        match &self.data {
+            SourceData::Mesh { mesh, .. } => {
+                let b = &mesh.bbox;
+                if !b.min_x.is_finite()
+                    || !b.max_x.is_finite()
+                    || !b.min_y.is_finite()
+                    || !b.max_y.is_finite()
+                {
+                    return None;
+                }
+                let (a, c) = if mesh.crs.is_geographic() {
+                    (
+                        web_mercator_xy(b.min_x.clamp(-180.0, 180.0), b.min_y.clamp(-85.0, 85.0)),
+                        web_mercator_xy(b.max_x.clamp(-180.0, 180.0), b.max_y.clamp(-85.0, 85.0)),
+                    )
+                } else {
+                    ([b.min_x, b.min_y], [b.max_x, b.max_y])
+                };
+                let out = TileAabb {
+                    min_x: a[0].min(c[0]),
+                    max_x: a[0].max(c[0]),
+                    min_y: a[1].min(c[1]),
+                    max_y: a[1].max(c[1]),
+                };
+                out.is_valid().then_some(out)
+            }
+            SourceData::Polyline {
+                pli, is_geographic, ..
+            } => {
+                let mut out = TileAabb::empty();
+                for block in &pli.polylines {
+                    for p in &block.points {
+                        if !p[0].is_finite() || !p[1].is_finite() {
+                            continue;
+                        }
+                        let [x, y] = if *is_geographic {
+                            web_mercator_xy(p[0].clamp(-180.0, 180.0), p[1].clamp(-85.0, 85.0))
+                        } else {
+                            [p[0], p[1]]
+                        };
+                        out = out.union(TileAabb {
+                            min_x: x,
+                            max_x: x,
+                            min_y: y,
+                            max_y: y,
+                        });
+                    }
+                }
+                out.is_valid().then_some(out)
+            }
+        }
+    }
+
     pub fn scalar_f32(&mut self, name: &str) -> Option<(ScalarLocation, Vec<f32>, &'static str)> {
         let SourceData::Mesh {
             mesh,
@@ -500,5 +557,93 @@ mod tests {
         assert_eq!(loaded.layers[0].scalar.as_deref(), Some("z"));
         assert_eq!(missing.len(), 1);
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn source_world_bounds_work_for_mesh_and_evicted_polyline() {
+        use d3d_core::crs::Crs;
+        use d3d_core::mesh::{Bbox, MeshMetadata};
+        use d3d_core::pli::{PliFile, Polyline};
+        use std::collections::BTreeMap;
+
+        let mesh = Mesh {
+            node_xy: vec![[89.0, 20.0], [91.0, 20.0], [91.0, 22.0], [89.0, 22.0]],
+            node_z: None,
+            node_z_missing: 0,
+            face_offsets: vec![0, 4],
+            face_nodes: vec![0, 1, 2, 3],
+            edges: vec![[0, 1], [1, 2], [2, 3], [3, 0]],
+            bbox: Bbox {
+                min_x: 89.0,
+                max_x: 91.0,
+                min_y: 20.0,
+                max_y: 22.0,
+            },
+            crs: Crs::Geographic {
+                epsg: Some(4326),
+                wkt: None,
+            },
+            metadata: MeshMetadata {
+                source: None,
+                title: None,
+                conventions: None,
+                history: None,
+                container: "test".into(),
+                mesh_variable: "mesh2d".into(),
+                global_attributes: BTreeMap::new(),
+            },
+            time_axis: None,
+        };
+        let entry = SourceEntry {
+            canonical_key: "k".into(),
+            path: PathBuf::from("grid.nc"),
+            display_name: "grid.nc".into(),
+            crs: mesh.crs.clone(),
+            load_ms: 1.0,
+            data: SourceData::Mesh {
+                mesh: Box::new(mesh),
+                info: Box::new(None),
+                node_z_f32: None,
+                face_area_f32: None,
+                edge_len_f32: None,
+                stats: Box::new(None),
+                query: None,
+            },
+        };
+        let b = entry.world_bounds().expect("mesh bounds");
+        let e = web_mercator_xy(89.0, 20.0);
+        let f = web_mercator_xy(91.0, 22.0);
+        assert!((b.min_x - e[0].min(f[0])).abs() < 1e-6);
+        assert!((b.max_y - e[1].max(f[1])).abs() < 1e-6);
+        assert!(b.is_valid());
+
+        let pli = PliFile {
+            polylines: vec![Polyline {
+                name: "bnd".into(),
+                columns: 2,
+                points: vec![[90.0, 21.0, 0.0], [90.5, 21.5, 0.0]],
+            }],
+        };
+        let entry_p = SourceEntry {
+            canonical_key: "p".into(),
+            path: PathBuf::from("bnd.pli"),
+            display_name: "bnd.pli".into(),
+            crs: mesh_crs_unused(),
+            load_ms: 1.0,
+            data: SourceData::Polyline {
+                pli,
+                is_geographic: true,
+            },
+        };
+        let pb = entry_p.world_bounds().expect("polyline bounds");
+        assert!(pb.is_valid());
+        assert!(pb.max_x > pb.min_x);
+    }
+
+    fn mesh_crs_unused() -> Crs {
+        Crs::Geographic {
+            epsg: Some(4326),
+            wkt: None,
+        }
     }
 }

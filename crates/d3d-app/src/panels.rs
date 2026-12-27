@@ -8,7 +8,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2,
 };
 
-use crate::icons::{Icon, close_button, icon_button};
+use crate::icons::{Icon, close_button, icon_button, small_icon_button};
 use crate::layout::{LeftTab, RightTab, SecondaryCrsReadout, UiLayoutState};
 use crate::theme::{Palette, ThemeMode, UiScale, spacing};
 use crate::ui_state::{AppLog, ErrorDialog, LogLevel, MAX_VISIBLE_TOASTS, ToastAction, ToastQueue};
@@ -39,6 +39,7 @@ pub enum ShellAction {
     SetQuality(Quality),
     SetSecondaryCrs(SecondaryCrsReadout),
     ToggleHelp,
+    ShowAbout,
     TogglePerfHud,
     DismissToast(u64),
     ToastViewLog,
@@ -270,8 +271,11 @@ pub fn show_toolbar(
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icon_button(ui, Icon::Help, false, "Keyboard shortcuts (F1)").clicked() {
+                    if icon_button(ui, Icon::Help, false, "Keyboard shortcuts (?) / F1").clicked() {
                         actions.push(ShellAction::ToggleHelp);
+                    }
+                    if icon_button(ui, Icon::Info, false, "About d3dview").clicked() {
+                        actions.push(ShellAction::ShowAbout);
                     }
                     if icon_button(
                         ui,
@@ -515,6 +519,17 @@ pub fn show_left_panel(
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
+                                                    if small_icon_button(
+                                                        ui,
+                                                        Icon::ZoomTo,
+                                                        "Zoom to layer (double-click)",
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        actions.push(ShellAction::ZoomToLayer(
+                                                            lid.clone(),
+                                                        ));
+                                                    }
                                                     ui.label(
                                                         RichText::new(kind_tag)
                                                             .size(10.0)
@@ -743,6 +758,17 @@ pub fn show_right_panel(
                                 .size(12.5)
                                 .color(palette.text_primary),
                         );
+                        ui.horizontal(|ui| {
+                            if ui
+                                .small_button("Zoom to layer")
+                                .on_hover_text(
+                                    "Fit the map to this layer's extent (also: per-row zoom icon / double-click)",
+                                )
+                                .clicked()
+                            {
+                                actions.push(ShellAction::ZoomToLayer(layer.id.clone()));
+                            }
+                        });
                         ui.add_space(6.0);
                         if matches!(layer.kind, LayerKind::MeshFill | LayerKind::MeshEdges) {
                             ui.label(
@@ -889,14 +915,56 @@ pub fn show_right_panel(
                                         actions.push(ShellAction::SymmetricRange);
                                     }
                                 });
+                                ui.add_space(6.0);
+                                let mut clip = layer.style.clip;
+                                if ui
+                                    .checkbox(&mut clip, "Clip out-of-range values")
+                                    .on_hover_text("Clamp values outside the range to the colormap ends")
+                                    .changed()
+                                {
+                                    actions.push(ShellAction::InspectorSnapshot);
+                                    layer.style.clip = clip;
+                                    actions.push(ShellAction::StyleChanged);
+                                }
+                                let mut nan = layer.style.show_nan_swatch;
+                                if ui
+                                    .checkbox(&mut nan, "Show NaN swatch")
+                                    .on_hover_text("Show the missing/NaN color swatch on the colorbar")
+                                    .changed()
+                                {
+                                    actions.push(ShellAction::InspectorSnapshot);
+                                    layer.style.show_nan_swatch = nan;
+                                    actions.push(ShellAction::StyleChanged);
+                                }
                             }
                         }
 
                         ui.add_space(8.0);
-                        let op_resp = ui.add(
-                            egui::Slider::new(&mut layer.style.opacity, 0.05..=1.0).text("Opacity"),
-                        );
-                        if op_resp.changed() {
+                        let mut op = layer.style.opacity;
+                        if ui
+                            .add(egui::Slider::new(&mut op, 0.05..=1.0).text("Opacity"))
+                            .changed()
+                        {
+                            actions.push(ShellAction::InspectorSnapshot);
+                            layer.style.opacity = op;
+                            actions.push(ShellAction::StyleChanged);
+                        }
+                        let mut ew = layer.style.edge_width;
+                        if ui
+                            .add(egui::Slider::new(&mut ew, 0.25..=4.0).text("Edge width"))
+                            .changed()
+                        {
+                            actions.push(ShellAction::InspectorSnapshot);
+                            layer.style.edge_width = ew;
+                            actions.push(ShellAction::StyleChanged);
+                        }
+                        let mut ps = layer.style.point_size;
+                        if ui
+                            .add(egui::Slider::new(&mut ps, 1.0..=8.0).text("Node size"))
+                            .changed()
+                        {
+                            actions.push(ShellAction::InspectorSnapshot);
+                            layer.style.point_size = ps;
                             actions.push(ShellAction::StyleChanged);
                         }
                         ui.add_space(6.0);
@@ -954,6 +1022,12 @@ pub fn show_right_panel(
                                 &format!("{:.2} / {:.2}", z.min, z.max),
                             );
                             stat_row(ui, palette, "Median", &format!("{:.2}", z.median));
+                            stat_row(
+                                ui,
+                                palette,
+                                "p5 / p95",
+                                &format!("{:.2} / {:.2}", z.p5, z.p95),
+                            );
                             stat_row(ui, palette, "Mean", &format!("{:.2}", z.mean));
                             stat_row(ui, palette, "Missing / NaN", &st.z_missing.to_string());
                         }
@@ -1040,7 +1114,13 @@ pub fn show_log_panel(
                     if close_button(ui, "Hide Log panel").clicked() {
                         actions.push(ShellAction::ToggleLog);
                     }
-                    if ui.small_button("Open log path").clicked() {
+                    if ui
+                        .small_button("Open log file")
+                        .on_hover_text(
+                            "Open the log file in the system viewer (copies path if no viewer)",
+                        )
+                        .clicked()
+                    {
                         actions.push(ShellAction::OpenLogPath);
                     }
                     if ui.small_button("Clear").clicked() {
@@ -1181,43 +1261,69 @@ pub fn show_status_bar(
                     );
                 }
 
-                // Right side (compact, non-overlapping)
+                // Right side: adapt to the available width so labels never overlap the
+                // left side when the window is narrow/tiled.
+                let width = ui.available_width();
+                let show_ppp = width >= 700.0;
+                let show_gpu = width >= 400.0;
+                let cursor_chars = if width >= 700.0 {
+                    34
+                } else if width >= 520.0 {
+                    22
+                } else if width >= 400.0 {
+                    14
+                } else {
+                    10
+                };
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(format!("ppp {:.2}", info.ppp))
-                            .size(11.0)
-                            .color(palette.text_disabled),
-                    );
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!(
-                            "{} ({}){}",
-                            short_gpu_name(&info.report.name),
-                            quality_label(layout.quality),
-                            if info.gpu_mb > 0.05 {
-                                format!(" · {:.0} MB/{}", info.gpu_mb, info.cached_meshes)
-                            } else {
-                                String::new()
-                            }
-                        ))
-                        .size(11.0)
-                        .color(palette.text_secondary),
-                    );
-                    let dot_color = if info.stepped_down {
-                        palette.status_warn
-                    } else {
-                        palette.status_ok
-                    };
-                    let (dot_rect, dot_resp) =
-                        ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
-                    ui.painter()
-                        .circle_filled(dot_rect.center(), 3.5, dot_color);
-                    if info.stepped_down {
-                        dot_resp.on_hover_text("Auto quality stepped down to hold 60 fps");
+                    if show_ppp {
+                        ui.label(
+                            RichText::new(format!("ppp {:.2}", info.ppp))
+                                .size(11.0)
+                                .color(palette.text_disabled),
+                        );
+                        ui.separator();
                     }
-                    ui.separator();
+                    if show_gpu {
+                        let gpu_text = if width >= 620.0 {
+                            format!(
+                                "{} ({}){}",
+                                short_gpu_name(&info.report.name),
+                                quality_label(layout.quality),
+                                if info.gpu_mb > 0.05 {
+                                    format!(" · {:.0} MB/{}", info.gpu_mb, info.cached_meshes)
+                                } else {
+                                    String::new()
+                                }
+                            )
+                        } else {
+                            format!(
+                                "{} ({})",
+                                short_gpu_name(&info.report.name),
+                                quality_label(layout.quality)
+                            )
+                        };
+                        ui.label(
+                            RichText::new(gpu_text)
+                                .size(11.0)
+                                .color(palette.text_secondary),
+                        );
+                        let dot_color = if info.stepped_down {
+                            palette.status_warn
+                        } else {
+                            palette.status_ok
+                        };
+                        let (dot_rect, dot_resp) =
+                            ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot_rect.center(), 3.5, dot_color);
+                        if info.stepped_down {
+                            dot_resp.on_hover_text("Auto quality stepped down to hold 60 fps");
+                        }
+                        ui.separator();
+                    }
                     ui.label(
-                        RichText::new(truncate_str(info.cursor_text, 34))
+                        RichText::new(truncate_str(info.cursor_text, cursor_chars))
                             .monospace()
                             .size(11.0)
                             .color(palette.text_secondary),
@@ -1506,8 +1612,10 @@ pub fn show_shortcut_sheet(ctx: &egui::Context, palette: Palette, open: &mut boo
                         ("P", "Toggle Inspector / Statistics panel"),
                         ("Tab", "Canvas-only mode"),
                         ("Esc", "Close dialog / clear selection / cancel"),
-                        ("F1", "Show this shortcut sheet"),
+                        ("F1 / ?", "Show this shortcut sheet"),
                         ("F3", "Toggle Perf HUD"),
+                        ("Double-click layer", "Zoom to layer"),
+                        ("Inspector", "Zoom to layer (active layer)"),
                     ] {
                         ui.label(
                             RichText::new(k)

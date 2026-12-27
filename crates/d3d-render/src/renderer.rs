@@ -400,6 +400,26 @@ impl MeshGpuResource {
         }
     }
 
+    /// Seeds initial node scalar values before tiles upload so each tile's `node_scalar_vb`
+    /// is populated during `upload_next_within_budget` with zero main-thread `write_buffer` spike.
+    pub fn seed_initial_node_scalar(&mut self, values: Vec<f32>) {
+        self.last_node_scalar = Some(values);
+    }
+
+    /// Returns world-space tile origins (for scripted pick benchmarks over sparse meshes).
+    pub fn tile_origins(&self, max_count: usize) -> Vec<[f64; 2]> {
+        if let Some(cpu) = &self.pending_cpu {
+            cpu.tiles.iter().take(max_count).map(|t| t.origin).collect()
+        } else {
+            self.tiles
+                .iter()
+                .flatten()
+                .take(max_count)
+                .map(|t| t.origin)
+                .collect()
+        }
+    }
+
     /// Uploads queued tiles onto the GPU within `budget` (2–4 ms/frame).
     pub fn upload_next_within_budget(
         &mut self,
@@ -685,48 +705,13 @@ impl MeshGpuResource {
     /// Recolors the premultiplied-alpha mipmapped overview preview texture using the active
     /// colormap LUT & stretch (zero geometry uploads, empty pixels stay `(0,0,0,0)`).
     pub fn recolor_preview(&mut self, queue: &wgpu::Queue, style: &ScalarStyle) {
-        let n_px = (self.preview_w * self.preview_h) as usize;
-        let mut level0 = vec![0u8; n_px * 4];
-        let nan_rgb = [
-            (style.nan_color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-            (style.nan_color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-            (style.nan_color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-        ];
-        for i in 0..n_px {
-            if self.preview_coverage[i] == 0 {
-                continue;
-            }
-            let val = self.preview_mean_scalar[i];
-            if !style.active {
-                level0[i * 4] = 32;
-                level0[i * 4 + 1] = 114;
-                level0[i * 4 + 2] = 168;
-                level0[i * 4 + 3] = 255;
-            } else if !val.is_finite() {
-                if style.show_nan_swatch {
-                    level0[i * 4] = nan_rgb[0];
-                    level0[i * 4 + 1] = nan_rgb[1];
-                    level0[i * 4 + 2] = nan_rgb[2];
-                    level0[i * 4 + 3] = 255;
-                }
-            } else {
-                let u = normalize_scalar(
-                    val as f64,
-                    style.range_min,
-                    style.range_max,
-                    style.stretch,
-                    style.clip,
-                );
-                if !(0.0..=1.0).contains(&u) {
-                    continue;
-                }
-                let c = sample_lut(style.colormap, u as f32, style.reverse);
-                level0[i * 4] = c[0];
-                level0[i * 4 + 1] = c[1];
-                level0[i * 4 + 2] = c[2];
-                level0[i * 4 + 3] = 255;
-            }
-        }
+        let level0 = colorize_preview_level0(
+            self.preview_w,
+            self.preview_h,
+            &self.preview_coverage,
+            &self.preview_mean_scalar,
+            style,
+        );
         let mips = build_premultiplied_mips(self.preview_w, self.preview_h, level0);
         for (level, (mw, mh, data)) in mips.iter().enumerate() {
             queue.write_texture(
@@ -766,6 +751,71 @@ impl MeshGpuResource {
         let fid = tile.face_id_vb.as_ref()?;
         Some((fpos.clone(), fid.clone(), *vcount, tile.origin))
     }
+}
+
+/// Pre-colors a CPU `PreviewRaster` mip chain using `style` so background loader threads
+/// finish preview LUT coloring off the UI thread (zero main-thread hitch on load).
+pub fn colorize_preview_cpu(preview: &mut crate::tiles::PreviewRaster, style: &ScalarStyle) {
+    let level0 = colorize_preview_level0(
+        preview.width,
+        preview.height,
+        &preview.coverage,
+        &preview.mean_scalar,
+        style,
+    );
+    preview.mips = build_premultiplied_mips(preview.width, preview.height, level0);
+}
+
+fn colorize_preview_level0(
+    width: u32,
+    height: u32,
+    coverage: &[u32],
+    mean_scalar: &[f32],
+    style: &ScalarStyle,
+) -> Vec<u8> {
+    let n_px = (width * height) as usize;
+    let mut level0 = vec![0u8; n_px * 4];
+    let nan_rgb = [
+        (style.nan_color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (style.nan_color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (style.nan_color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+    ];
+    for i in 0..n_px {
+        if coverage[i] == 0 {
+            continue;
+        }
+        let val = mean_scalar[i];
+        if !style.active {
+            level0[i * 4] = 32;
+            level0[i * 4 + 1] = 114;
+            level0[i * 4 + 2] = 168;
+            level0[i * 4 + 3] = 255;
+        } else if !val.is_finite() {
+            if style.show_nan_swatch {
+                level0[i * 4] = nan_rgb[0];
+                level0[i * 4 + 1] = nan_rgb[1];
+                level0[i * 4 + 2] = nan_rgb[2];
+                level0[i * 4 + 3] = 255;
+            }
+        } else {
+            let u = normalize_scalar(
+                val as f64,
+                style.range_min,
+                style.range_max,
+                style.stretch,
+                style.clip,
+            );
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            let c = sample_lut(style.colormap, u as f32, style.reverse);
+            level0[i * 4] = c[0];
+            level0[i * 4 + 1] = c[1];
+            level0[i * 4 + 2] = c[2];
+            level0[i * 4 + 3] = 255;
+        }
+    }
+    level0
 }
 
 /// Statistics returned by a single rendered frame (drives the `F3` Perf HUD).

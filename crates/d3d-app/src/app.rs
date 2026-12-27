@@ -25,6 +25,7 @@ use d3d_render::{
 };
 use eframe::egui;
 
+use crate::about;
 use crate::canvas::{CanvasHost, ResolvedDraw};
 use crate::layout::{
     LoadOutcome, SecondaryCrsReadout, UiLayoutState, default_layout_path, load_layout, save_layout,
@@ -156,6 +157,7 @@ struct BenchState {
     scenario: BenchScenario,
     target_frames: u32,
     second_path: Option<PathBuf>,
+    forced_canvas: Option<(u32, u32)>,
     setup_done: bool,
     warmup_left: u32,
     last_frame_start: Option<Instant>,
@@ -164,6 +166,7 @@ struct BenchState {
     offscreen_render_ms: Vec<f64>,
     pick_times_ms: Vec<f64>,
     pick_pending_since: Option<(u64, Instant)>,
+    pick_targets: Vec<[f64; 2]>,
     next_pick_token: u64,
     base_cam: Option<Camera2D>,
     idle_baseline_renders: Option<u64>,
@@ -182,10 +185,17 @@ impl BenchState {
             .ok()
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty());
+        let forced_canvas = std::env::var("D3D_BENCH_CANVAS").ok().and_then(|s| {
+            let (w, h) = s.split_once('x').or_else(|| s.split_once('X'))?;
+            let w: u32 = w.trim().parse().ok()?;
+            let h: u32 = h.trim().parse().ok()?;
+            (w >= 64 && h >= 64).then_some((w, h))
+        });
         Some(Self {
             scenario,
             target_frames: target_frames.max(1),
             second_path,
+            forced_canvas,
             setup_done: false,
             warmup_left: 10,
             last_frame_start: None,
@@ -194,6 +204,7 @@ impl BenchState {
             offscreen_render_ms: Vec::with_capacity(target_frames as usize),
             pick_times_ms: Vec::new(),
             pick_pending_since: None,
+            pick_targets: Vec::new(),
             next_pick_token: 1_000_000,
             base_cam: None,
             idle_baseline_renders: None,
@@ -224,6 +235,9 @@ pub struct D3dApp {
     last_frame_start: Option<Instant>,
     rolling_frame_ms: f64,
     show_help: bool,
+    show_about: bool,
+    pending_fit: bool,
+    window_title: String,
     show_perf_hud: bool,
     colorbar_edit_open: bool,
     saved_panels: Option<SavedPanels>,
@@ -316,6 +330,9 @@ impl D3dApp {
             last_frame_start: None,
             rolling_frame_ms: 0.0,
             show_help: false,
+            show_about: false,
+            pending_fit: false,
+            window_title: about::window_title(None),
             show_perf_hud: false,
             colorbar_edit_open: false,
             saved_panels: None,
@@ -429,7 +446,21 @@ impl D3dApp {
                         .as_ref()
                         .map(|z| z.iter().map(|&v| v as f32).collect::<Vec<f32>>());
                     let t_tiles = Instant::now();
-                    let cpu = build_tiles(&mesh, DEFAULT_TARGET_FACES);
+                    let mut cpu = build_tiles(&mesh, DEFAULT_TARGET_FACES);
+                    if let Some(vals) = &node_z_f32 {
+                        let (lo, hi) = smart_default_range(vals, Colormap::Bathymetry);
+                        let style = ScalarStyle {
+                            active: true,
+                            domain: ScalarLocation::Node,
+                            name: "z".into(),
+                            units: "m".into(),
+                            colormap: Colormap::Bathymetry,
+                            range_min: lo,
+                            range_max: hi,
+                            ..Default::default()
+                        };
+                        d3d_render::colorize_preview_cpu(&mut cpu.preview, &style);
+                    }
                     let tiles_ms = t_tiles.elapsed().as_secs_f64() * 1000.0;
                     let query = Arc::new(MeshQueryIndex::build(&mesh));
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -534,7 +565,17 @@ impl D3dApp {
                 self.ws.workspace_path = Some(path.to_path_buf());
                 self.ws.missing_sources = missing.clone();
                 self.ws.active_layer_id = ws.layers.last().map(|l| l.id.clone());
-                self.camera = Camera2D::from(ws.view);
+                // CLI-created workspaces leave the view at the default (0,0,1): auto-fit once
+                // sources are loaded instead of showing an empty map at world origin.
+                let view_default = ws.view.center_x.abs() < 1e-9
+                    && ws.view.center_y.abs() < 1e-9
+                    && (ws.view.pixels_per_meter - 1.0).abs() < 1e-9;
+                if view_default && !ws.layers.is_empty() {
+                    self.pending_fit = true;
+                } else {
+                    self.pending_fit = false;
+                    self.camera = Camera2D::from(ws.view);
+                }
                 self.layout.show_colorbar = ws.overlays.colorbar;
                 self.layout.show_scale_bar = ws.overlays.scale_bar;
                 self.layout.show_graticule = ws.overlays.graticule;
@@ -766,9 +807,10 @@ impl D3dApp {
                 total_upload_ms: None,
                 first_frame_logged: false,
             });
-            if let Some(vals) = &node_z_f32 {
-                self.canvas
-                    .write_scalar_slice(&key, ScalarLocation::Node, vals);
+            // Seed node scalars lazily into the tile uploader (zero main-thread write_buffer
+            // or preview recolor spike — preview mips were pre-colored on the loader thread).
+            if let Some(vals) = node_z_f32.clone() {
+                self.canvas.seed_initial_node_scalar(&key, vals);
             }
             self.ws.sources.insert(
                 key.clone(),
@@ -791,8 +833,10 @@ impl D3dApp {
             );
             if add_default {
                 self.ws.add_default_mesh_layer(&key);
+            } else {
+                // Workspace restore may reference face/edge derived layers.
+                self.sync_non_node_layer_scalars(&key);
             }
-            self.sync_layer_scalars(&key);
             self.layout.push_recent(path.display().to_string());
             self.layout_dirty = true;
             if self.ws.sources.len() == 1 && add_default {
@@ -848,6 +892,29 @@ impl D3dApp {
                     let style = self.scalar_style_for_name(&vals, &sname);
                     self.canvas.recolor_preview(source_key, &style);
                 }
+            }
+        }
+        self.canvas.reset_geom_upload_counters();
+    }
+
+    fn sync_non_node_layer_scalars(&mut self, source_key: &str) {
+        let mut needed: Vec<String> = Vec::new();
+        for l in &self.ws.workspace.layers {
+            if l.source == source_key
+                && let Some(s) = &l.scalar
+                && matches!(s.as_str(), "area" | "face_area" | "edge_length" | "length")
+            {
+                needed.push(s.clone());
+            }
+        }
+        for sname in needed {
+            let fetched = self
+                .ws
+                .sources
+                .get_mut(source_key)
+                .and_then(|s| s.scalar_f32(&sname));
+            if let Some((dom, vals, _)) = fetched {
+                self.canvas.write_scalar_slice(source_key, dom, &vals);
             }
         }
         self.canvas.reset_geom_upload_counters();
@@ -968,8 +1035,8 @@ impl D3dApp {
                         stretch: l.style.stretch,
                         range_min: l.style.range_min.unwrap_or(-10.0),
                         range_max: l.style.range_max.unwrap_or(2.0),
-                        clip: true,
-                        show_nan_swatch: true,
+                        clip: l.style.clip,
+                        show_nan_swatch: l.style.show_nan_swatch,
                         nan_color: [0.33, 0.37, 0.41],
                         opacity: l.style.opacity.clamp(0.05, 1.0),
                     };
@@ -1156,17 +1223,40 @@ impl D3dApp {
                     }
                 }
                 ShellAction::ZoomToLayer(id) => {
-                    if let Some(src) = self.ws.workspace.layer(&id).map(|l| l.source.clone())
-                        && let Some(b) = self.canvas.mesh_bounds(&src)
-                    {
-                        let t = Camera2D::fit_bounds(
-                            b,
-                            self.last_canvas_px.0,
-                            self.last_canvas_px.1,
-                            0.05,
-                        );
-                        self.push_history(self.camera);
-                        self.animate_to(t, 200);
+                    let src = self.ws.workspace.layer(&id).map(|l| l.source.clone());
+                    // Prefer cached GPU bounds; fall back to CPU world bounds so hidden,
+                    // polyline, derived-shared-mesh and LRU-evicted layers all zoom reliably.
+                    let bounds = src.as_ref().and_then(|key| {
+                        self.canvas.mesh_bounds(key).or_else(|| {
+                            self.ws
+                                .sources
+                                .get(key)
+                                .and_then(|entry| entry.world_bounds())
+                        })
+                    });
+                    match bounds {
+                        Some(b) => {
+                            self.ws.active_layer_id = Some(id);
+                            let t = Camera2D::fit_bounds(
+                                b,
+                                self.last_canvas_px.0,
+                                self.last_canvas_px.1,
+                                0.05,
+                            );
+                            self.push_history(self.camera);
+                            self.animate_to(t, 200);
+                        }
+                        None => {
+                            let missing_source = src
+                                .as_ref()
+                                .is_some_and(|key| !self.ws.sources.contains_key(key));
+                            let msg = if missing_source {
+                                "Layer source is not loaded — use Locate… to relink it."
+                            } else {
+                                "Layer has no geometry bounds to zoom to."
+                            };
+                            self.toasts.push(LogLevel::Warn, msg, None);
+                        }
                     }
                 }
                 ShellAction::DuplicateLayer(id) => {
@@ -1385,6 +1475,7 @@ impl D3dApp {
                     self.layout_dirty = true;
                 }
                 ShellAction::ToggleHelp => self.show_help = !self.show_help,
+                ShellAction::ShowAbout => self.show_about = true,
                 ShellAction::TogglePerfHud => self.show_perf_hud = !self.show_perf_hud,
                 ShellAction::DismissToast(id) => self.toasts.dismiss(id),
                 ShellAction::ToastViewLog => {
@@ -1397,10 +1488,23 @@ impl D3dApp {
                 }
                 ShellAction::ClearLog => self.log.clear(),
                 ShellAction::OpenLogPath => {
-                    let p = logging::log_dir().join("d3dview.log").display().to_string();
-                    ctx.copy_text(p.clone());
-                    self.toasts
-                        .push(LogLevel::Info, format!("Log path copied: {p}"), None);
+                    let file = logging::log_dir().join("d3dview.log");
+                    let p = file.display().to_string();
+                    let opened = std::process::Command::new("xdg-open")
+                        .arg(&file)
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()
+                        .is_ok();
+                    if opened {
+                        self.toasts
+                            .push(LogLevel::Info, format!("Opened log file: {p}"), None);
+                    } else {
+                        ctx.copy_text(p.clone());
+                        self.toasts
+                            .push(LogLevel::Info, format!("Log path copied: {p}"), None);
+                    }
                 }
                 ShellAction::CloseErrorDialog => self.error_dialog = None,
                 ShellAction::RequestRedraw => {
@@ -1409,6 +1513,23 @@ impl D3dApp {
                 }
             }
         }
+    }
+
+    fn desired_window_title(&self) -> String {
+        let name = self
+            .ws
+            .workspace_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().to_string())
+            .or_else(|| {
+                self.ws
+                    .active_layer()
+                    .map(|l| l.source.clone())
+                    .or_else(|| self.ws.workspace.layers.last().map(|l| l.source.clone()))
+                    .and_then(|src| self.ws.sources.get(&src).map(|s| s.display_name.clone()))
+            });
+        about::window_title(name.as_deref())
     }
 
     fn refresh_active_preview(&mut self) {
@@ -1425,6 +1546,9 @@ impl D3dApp {
                 stretch: l.style.stretch,
                 range_min: l.style.range_min.unwrap_or(-10.0),
                 range_max: l.style.range_max.unwrap_or(2.0),
+                clip: l.style.clip,
+                show_nan_swatch: l.style.show_nan_swatch,
+                opacity: l.style.opacity.clamp(0.05, 1.0),
                 ..Default::default()
             };
             self.canvas.recolor_preview(&l.source, &st);
@@ -1815,9 +1939,29 @@ impl eframe::App for D3dApp {
 
         self.pump_load_queue();
         self.poll_loader(&ctx);
+        if self.pending_fit && self.active_load.is_none() && self.load_queue.is_empty() {
+            if let Some(b) = self.workspace_bounds() {
+                let fit =
+                    Camera2D::fit_bounds(b, self.last_canvas_px.0, self.last_canvas_px.1, 0.05);
+                self.camera = fit;
+                self.cam_anim = None;
+                self.view_history.clear();
+                self.view_history.push(fit);
+                self.view_hist_idx = 0;
+                self.needs_render = true;
+            }
+            self.pending_fit = false;
+        }
         self.ensure_stats_for_active(&ctx);
 
-        let (up, more_uploads) = self.canvas.pump_uploads(Duration::from_millis(3));
+        // Use a larger upload budget during initial load (no visible mesh yet) so first full
+        // upload finishes quickly; stay at 3 ms when panning/interacting with an existing mesh.
+        let upload_budget = if self.ws.sources.len() <= 1 && !self.canvas.all_uploaded() {
+            Duration::from_millis(8)
+        } else {
+            Duration::from_millis(3)
+        };
+        let (up, more_uploads) = self.canvas.pump_uploads(upload_budget);
         if up > 0 {
             self.needs_render = true;
             if let Some(lt) = &mut self.load_timing {
@@ -1825,7 +1969,20 @@ impl eframe::App for D3dApp {
                     lt.first_upload_ms = Some(lt.upload_started.elapsed().as_secs_f64() * 1000.0);
                 }
                 if self.canvas.is_mesh_uploaded(&lt.source_key) && lt.total_upload_ms.is_none() {
-                    lt.total_upload_ms = Some(lt.upload_started.elapsed().as_secs_f64() * 1000.0);
+                    let total_up = lt.upload_started.elapsed().as_secs_f64() * 1000.0;
+                    lt.total_upload_ms = Some(total_up);
+                    let first_up = lt.first_upload_ms.unwrap_or(total_up);
+                    eprintln!(
+                        "load_timing: file={} meta_ms={:.1} read_ms={:.1} tiles_ms={:.1} first_upload_ms={:.1} total_upload_ms={:.1} upload_done_ms={:.1} tiles={}",
+                        lt.file,
+                        lt.meta_ms,
+                        lt.read_ms,
+                        lt.tiles_ms,
+                        first_up,
+                        total_up,
+                        self.app_start.elapsed().as_secs_f64() * 1000.0,
+                        lt.tiles
+                    );
                 }
             }
         }
@@ -1852,6 +2009,11 @@ impl eframe::App for D3dApp {
             self.needs_render = true;
         }
         let palette = Palette::for_dark(self.applied_dark);
+        let want_title = self.desired_window_title();
+        if want_title != self.window_title {
+            self.window_title = want_title.clone();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(want_title));
+        }
 
         let (dropped, drag_hovering) =
             ctx.input(|i| (i.raw.dropped_files.clone(), !i.raw.hovered_files.is_empty()));
@@ -1860,10 +2022,13 @@ impl eframe::App for D3dApp {
         }
 
         let typing = ctx.egui_wants_keyboard_input();
-        let any_modal = self.show_help || self.error_dialog.is_some();
+        let any_modal = self.show_help || self.show_about || self.error_dialog.is_some();
         let mut actions = Vec::new();
         ctx.input(|i| {
             if i.key_pressed(egui::Key::F1) {
+                actions.push(ShellAction::ToggleHelp);
+            }
+            if !typing && i.key_pressed(egui::Key::Questionmark) {
                 actions.push(ShellAction::ToggleHelp);
             }
             if i.key_pressed(egui::Key::F3) {
@@ -1891,6 +2056,8 @@ impl eframe::App for D3dApp {
             if i.key_pressed(egui::Key::Escape) {
                 if self.error_dialog.is_some() {
                     actions.push(ShellAction::CloseErrorDialog);
+                } else if self.show_about {
+                    self.show_about = false;
                 } else if self.show_help {
                     actions.push(ShellAction::ToggleHelp);
                 } else if self.colorbar_edit_open {
@@ -2022,8 +2189,16 @@ impl eframe::App for D3dApp {
             .show(ui, |ui| {
                 let avail = ui.available_size();
                 canvas_rect = ui.max_rect();
-                let w = ((avail.x * ppp).round() as u32).max(1);
-                let h = ((avail.y * ppp).round() as u32).max(1);
+                let (w, h) = self
+                    .bench
+                    .as_ref()
+                    .and_then(|b| b.forced_canvas)
+                    .unwrap_or_else(|| {
+                        (
+                            ((avail.x * ppp).round() as u32).max(1),
+                            ((avail.y * ppp).round() as u32).max(1),
+                        )
+                    });
                 self.last_canvas_px = (w as f64, h as f64);
                 if self.canvas.ensure_target(w, h, use_msaa4) {
                     self.needs_render = true;
@@ -2110,13 +2285,11 @@ impl eframe::App for D3dApp {
             if let Some(lt) = &mut self.load_timing
                 && !lt.first_frame_logged
                 && self.canvas.has_mesh(&lt.source_key)
-                && self.canvas.is_mesh_uploaded(&lt.source_key)
             {
+                // First interactive frame renders immediately using the pre-colored preview raster.
                 let first_frame_ms = self.app_start.elapsed().as_secs_f64() * 1000.0;
-                let total_up = lt
-                    .total_upload_ms
-                    .unwrap_or_else(|| lt.upload_started.elapsed().as_secs_f64() * 1000.0);
-                let first_up = lt.first_upload_ms.unwrap_or(total_up);
+                let total_up = lt.total_upload_ms.unwrap_or(0.0);
+                let first_up = lt.first_upload_ms.unwrap_or(0.0);
                 eprintln!(
                     "load_timing: file={} meta_ms={:.1} read_ms={:.1} tiles_ms={:.1} first_upload_ms={:.1} total_upload_ms={:.1} first_frame_ms={:.1} tiles={}",
                     lt.file,
@@ -2309,6 +2482,9 @@ impl eframe::App for D3dApp {
         if self.show_help {
             show_shortcut_sheet(&ctx, palette, &mut self.show_help);
         }
+        if self.show_about {
+            about::show_about_dialog(&ctx, palette, &mut self.show_about, &self.report);
+        }
 
         self.handle_actions(&ctx, palette, quality, actions);
         self.save_layout_if_dirty();
@@ -2384,12 +2560,26 @@ impl D3dApp {
             }
             if b.scenario == BenchScenario::AbToggle
                 && let Some(p2) = b.second_path.clone()
-                && self.ws.sources.len() < 2
             {
-                self.enqueue_path(p2);
-                ctx.request_repaint();
-                self.bench = Some(b);
-                return;
+                let key2 = canonical_key(&p2);
+                if !self.ws.sources.contains_key(&key2) {
+                    if self.active_load.is_none() && self.load_queue.is_empty() {
+                        self.enqueue_path(p2);
+                    }
+                    ctx.request_repaint();
+                    self.bench = Some(b);
+                    return;
+                }
+            }
+            if b.scenario == BenchScenario::Pick
+                && let Some(src_key) = self
+                    .ws
+                    .sources
+                    .iter()
+                    .find(|(_, s)| matches!(s.data, SourceData::Mesh { .. }))
+                    .map(|(k, _)| k.clone())
+            {
+                b.pick_targets = self.canvas.tile_origins(&src_key, 256);
             }
             b.base_cam = Some(self.camera);
             b.setup_done = true;
@@ -2473,9 +2663,18 @@ impl D3dApp {
                     if !vis.gpu.is_empty() {
                         let vw = self.last_canvas_px.0.max(1.0) as u32;
                         let vh = self.last_canvas_px.1.max(1.0) as u32;
-                        let fx = ((fi as f64 * 0.37).sin() * 0.25 + 0.5).clamp(0.1, 0.9);
-                        let fy = ((fi as f64 * 0.53).cos() * 0.25 + 0.5).clamp(0.1, 0.9);
-                        let px = ((vw as f64 * fx) as u32, (vh as f64 * fy) as u32);
+                        let px = if !b.pick_targets.is_empty() {
+                            let world = b.pick_targets[fi % b.pick_targets.len()];
+                            let sc = self.camera.world_to_screen(world, vw as f64, vh as f64);
+                            (
+                                (sc[0].round() as i32).clamp(1, vw as i32 - 2) as u32,
+                                (sc[1].round() as i32).clamp(1, vh as i32 - 2) as u32,
+                            )
+                        } else {
+                            let fx = ((fi as f64 * 0.37).sin() * 0.25 + 0.5).clamp(0.1, 0.9);
+                            let fy = ((fi as f64 * 0.53).cos() * 0.25 + 0.5).clamp(0.1, 0.9);
+                            ((vw as f64 * fx) as u32, (vh as f64 * fy) as u32)
+                        };
                         let tok = b.next_pick_token;
                         b.next_pick_token += 1;
                         let t_sub = Instant::now();

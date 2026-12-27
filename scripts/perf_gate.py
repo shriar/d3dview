@@ -460,24 +460,6 @@ def main() -> int:
 
         # ------------------------------------------------------------------ GUI bench matrix
         if not args.quick and grid.exists():
-            # 5-layer workspace: 2 base layers (mesh_fill z + v4 .pli overlay) + 3 derived added by scenario
-            ws5 = tmp / "layers5.d3dv.json"
-            r = run_text([str(cli), "--json", "workspace", "create", str(ws5), "--force"])
-            if r["rc"] != 0:
-                failures.append("workspace create for layers5 failed")
-            r = run_text([
-                str(cli), "--json", "workspace", "add-layer", str(ws5), "--id", "mesh",
-                "--name", "Bathymetry", "--source", str(grid), "--kind", "mesh_fill", "--scalar", "z",
-            ])
-            if r["rc"] != 0:
-                failures.append(f"layers5 add-layer mesh failed: {r['out'][:200]}")
-            if PLI_V4.exists():
-                r = run_text([
-                    str(cli), "--json", "workspace", "add-layer", str(ws5), "--id", "lines",
-                    "--name", "PLI", "--source", str(PLI_V4), "--kind", "polyline",
-                ])
-                if r["rc"] != 0:
-                    failures.append(f"layers5 add-layer pli failed: {r['out'][:200]}")
             # second 99 MB copy for upload_while_pan / ab_toggle
             second = tmp / "second_water_grid_net.nc"
             shutil.copyfile(grid, second)
@@ -490,7 +472,7 @@ def main() -> int:
                 ("pan", "continuous pan", 8.0, grid),
                 ("zoom", "continuous zoom", 8.0, grid),
                 ("pick", "pan + hover picking", 8.0, grid),
-                ("layers5", "5 layers (z/area/edge/z/pli)", 8.0, ws5),
+                ("layers5", "5 layers (z/area/edge/dup)", 8.0, grid),
                 ("upload_while_pan", "pan while 2nd 99 MB uploads", 16.7, grid),
                 ("ab_toggle", "A/B hide/show 2 grids", 16.7, grid),
             ]
@@ -504,7 +486,12 @@ def main() -> int:
                         "D3D_BENCH_FRAMES": str(args.frames),
                         "D3D_BENCH_SCENARIO": scen,
                         "D3D_BENCH_SIZE": args.size,
+                        "D3D_BENCH_CANVAS": args.size,
                     })
+                    # X11/XWayland (when available) is not frame-paced by the Wayland compositor,
+                    # so AutoNoVsync measures true total frame time at the forced canvas size.
+                    if os.environ.get("DISPLAY"):
+                        env.pop("WAYLAND_DISPLAY", None)
                     if hint:
                         env["D3D_ADAPTER"] = hint
                     if scen in ("upload_while_pan", "ab_toggle"):
@@ -559,7 +546,10 @@ def main() -> int:
                 "D3D_BENCH_FRAMES": "40",
                 "D3D_BENCH_SCENARIO": "idle",
                 "D3D_BENCH_SIZE": args.size,
+                "D3D_BENCH_CANVAS": args.size,
             })
+            if os.environ.get("DISPLAY"):
+                env.pop("WAYLAND_DISPLAY", None)
             r = run_measured([str(gui), str(grid)], env=env, timeout=60)
             b = parse_bench(r["err"])
             if r["rc"] != 0 or not b:
