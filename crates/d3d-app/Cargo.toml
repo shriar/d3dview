@@ -14,5 +14,7 @@ d3d-core = { path = "../d3d-core" }
 d3d-render = { path = "../d3d-render" }
 eframe.workspace = true
 egui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tracing.workspace = true
 wgpu.workspace = true
