@@ -15,7 +15,11 @@ license = "MIT"
 [workspace.dependencies]
 bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
+criterion = "0.8"
 directories = "6"
+geographiclib-rs = "0.2"
+memmap2 = "0.9"
+rayon = "1"
 eframe = { version = "0.38.1" }
 egui = "0.38.1"
 fontdue = "0.9"

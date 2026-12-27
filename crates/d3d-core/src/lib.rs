@@ -1,8 +1,17 @@
+pub mod crs;
+pub mod geo;
 pub mod logging;
+pub mod mesh;
 pub mod netcdf_probe;
+pub mod pli;
+pub mod progress;
 pub mod spike_grid;
 pub mod types;
+pub mod ugrid;
 
+pub use crs::Crs;
+pub use mesh::{Bbox, DatasetInfo, Mesh, MeshMetadata, VariableClass, VariableInfo};
+pub use progress::{CancelToken, ProgressCallback, ProgressEvent, ReadOptions};
 pub use types::*;
 
 /// Inter font bytes embedded once and shared by `d3d-render` (overlay/glyph atlas)

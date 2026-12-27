@@ -34,6 +34,10 @@ pub enum D3dError {
     Netcdf(String),
     #[error("missing mesh topology or unsupported format: {0}")]
     UnsupportedFormat(String),
+    #[error("missing mesh topology: {0}")]
+    MissingMeshTopology(String),
+    #[error("unknown CRS: {0}")]
+    CrsUnknown(String),
     #[error("corrupt file: {0}")]
     Corrupt(String),
     #[error("CRS mismatch: {0}")]
@@ -53,7 +57,9 @@ impl D3dError {
         match self {
             D3dError::Io(_) | D3dError::Other(_) => ExitCode::Runtime,
             D3dError::Netcdf(_) => ExitCode::MissingOrCorrupt,
-            D3dError::UnsupportedFormat(_) => ExitCode::UnsupportedFormat,
+            D3dError::UnsupportedFormat(_)
+            | D3dError::MissingMeshTopology(_)
+            | D3dError::CrsUnknown(_) => ExitCode::UnsupportedFormat,
             D3dError::Corrupt(_) => ExitCode::MissingOrCorrupt,
             D3dError::CrsMismatch(_) => ExitCode::CrsMismatch,
             D3dError::Validation(_) => ExitCode::ValidationFailed,

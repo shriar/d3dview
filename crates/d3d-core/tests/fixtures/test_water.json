@@ -1,0 +1,47 @@
+{
+  "container": "NETCDF4/HDF5",
+  "crs_epsg": 4326,
+  "edge_length": {
+    "max": 55.376679983299404,
+    "mean": 53.350258743947016,
+    "median": 55.364945742968224,
+    "min": 51.00789714124777,
+    "p95": 55.37503970783197
+  },
+  "edge_nodes": "mesh2d_edge_nodes",
+  "face_area": {
+    "max": 2859.2166020274162,
+    "median": 2843.372976899147,
+    "min": 2824.653366714716,
+    "sum": 2973493118.7471037
+  },
+  "face_nodes": "mesh2d_face_nodes",
+  "face_size_histogram": {
+    "4": 1046218
+  },
+  "file": "test_water_grid_net.nc",
+  "n_edges": 2148907,
+  "n_faces": 1046218,
+  "n_nodes": 1102405,
+  "node_x": "mesh2d_node_x",
+  "node_y": "mesh2d_node_y",
+  "node_z": "mesh2d_node_z",
+  "variable_class": {
+    "mesh2d": "index",
+    "mesh2d_crs": "grid_mapping",
+    "mesh2d_edge_nodes": "data",
+    "mesh2d_face_nodes": "data",
+    "mesh2d_nNodes": "index",
+    "mesh2d_node_x": "data",
+    "mesh2d_node_y": "data",
+    "mesh2d_node_z": "data"
+  },
+  "z": {
+    "max": 10.690053410453698,
+    "mean": -6.616132885349217,
+    "median": -6.236965402266625,
+    "min": -36.102247038527075,
+    "missing": 0,
+    "valid": 1102405
+  }
+}

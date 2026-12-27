@@ -33,7 +33,7 @@ pub struct NetcdfMetadata {
     pub attributes: BTreeMap<String, String>,
 }
 
-fn container_kind(path: &Path) -> String {
+pub fn container_kind(path: &Path) -> String {
     let mut magic = [0u8; 8];
     let Ok(mut f) = std::fs::File::open(path) else {
         return "unknown".into();

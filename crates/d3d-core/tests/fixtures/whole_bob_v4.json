@@ -1,0 +1,48 @@
+{
+  "container": "NETCDF4/HDF5",
+  "crs_epsg": 4326,
+  "edge_length": {
+    "max": 32958.24754703178,
+    "mean": 1614.571312186545,
+    "median": 450.23356434444804,
+    "min": 445.97200802953483,
+    "p95": 3630.3426982236892
+  },
+  "edge_nodes": "mesh2d_edge_nodes",
+  "face_area": {
+    "max": 936981288.0186386,
+    "median": 202379.56722462692,
+    "min": 99937.3898286309,
+    "sum": 2061057187485.378
+  },
+  "face_nodes": "mesh2d_face_nodes",
+  "face_size_histogram": {
+    "3": 3034,
+    "4": 71274
+  },
+  "file": "Whole_BoB_v4_net.nc",
+  "n_edges": 147681,
+  "n_faces": 74308,
+  "n_nodes": 73371,
+  "node_x": "mesh2d_node_x",
+  "node_y": "mesh2d_node_y",
+  "node_z": "mesh2d_node_z",
+  "variable_class": {
+    "mesh2d": "index",
+    "mesh2d_crs": "grid_mapping",
+    "mesh2d_edge_nodes": "data",
+    "mesh2d_face_nodes": "data",
+    "mesh2d_nNodes": "index",
+    "mesh2d_node_x": "data",
+    "mesh2d_node_y": "data",
+    "mesh2d_node_z": "data"
+  },
+  "z": {
+    "max": 10.0,
+    "mean": -68.89124850278358,
+    "median": -2.4448438044844076,
+    "min": -3956.824793885813,
+    "missing": 0,
+    "valid": 73371
+  }
+}
