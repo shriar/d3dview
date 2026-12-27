@@ -37,7 +37,8 @@ d3d-cli --json query grid_net.nc --face 1234
 d3d-cli --json query grid_net.nc --node 0
 
 # 6. Deterministic headless render (same renderer/overlays as GUI screenshots)
-d3d-cli --json --backend cpu render grid_net.nc -o out.png --width 1280 --height 800 --colorbar
+d3d-cli --json --backend cpu render grid_net.nc -o out.png --width 1280 --height 800 \
+  --colormap bathymetry --stretch linear --colorbar
 
 # 7. Build a workspace for the GUI / reuse in CLI render
 d3d-cli --json workspace create model.d3dv.json

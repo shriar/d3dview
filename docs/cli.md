@@ -58,6 +58,8 @@ Use `--no-timing` for byte-stable golden comparisons.
 ```
 d3d-cli render grid_net.nc -o out.png --width 1280 --height 800 \
   [--bbox x0,y0,x1,y1] [--fit] [--edges auto|on|off] [--nodes auto|on|off] \
+  [--colormap bathymetry|viridis|turbo|inferno|grayscale|flat] [--reverse] \
+  [--range min,max | --auto-percentile 2,98] [--stretch linear|symlog|power] \
   [--colorbar] [--scale-bar] [--graticule] [--quality auto|high|balanced|fast] \
   [--backend cpu] [--json] [--save-workspace ws.d3dv.json]
 ```
@@ -68,8 +70,12 @@ d3d-cli render grid_net.nc -o out.png --width 1280 --height 800 \
 - Deterministic: same args + same backend/adapter → identical PNG bytes; cross-adapter
   comparisons should use per-pixel/perceptual tolerance.
 - `--time` is reserved for Phase 2 (`task117`) and currently exits 3 with a clear message.
-- `--colormap/--range/--stretch` flags are accepted and recorded in `style`; LUT coloring
-  arrives in M3 (`task113`); M2 renders the flat bathymetry tint + edges + overlay text.
+- **Scalar coloring (M3):** default scalar is node `z` with `bathymetry` colormap and smart
+  p2–p98 / 0 m-anchored default range; `--range min,max` overrides, `--auto-percentile lo,hi`
+  or `--stretch linear|symlog|power` tune normalization, `--reverse` flips the LUT,
+  `--colormap flat` falls back to flat fill. Output JSON `scalar` reports the resolved
+  domain/colormap/stretch/range; `stats.geom_uploads_since_style` stays 0 for style changes.
+  Workspace layers support `scalar: z | area | edge_length` with per-layer style.
 
 ### `query`
 
