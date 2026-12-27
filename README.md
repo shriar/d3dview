@@ -75,6 +75,8 @@ output share the same renderer and overlay code.
   scale-bar/graticule/title burn-in, progress JSONL, timeout cancel, PNG fallback when ffmpeg
   is missing), and workspace `set-style --clip/--show-nan-swatch`.
 
+![Phase 2 — map-file playback in d3dview: time bar, Variables browser, NaN dry face, colorbar and Inspector](docs/screenshots/phase2.png)
+
 ## Binaries
 
 | Binary | Purpose |
