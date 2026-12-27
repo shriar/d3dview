@@ -1148,15 +1148,6 @@ impl D3dApp {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
 
-        // Attach asynchronously built MeshQueryIndex instances whenever ready.
-        while let Ok(qr) = self.query_rx.try_recv() {
-            if let Some(src) = self.ws.sources.get_mut(&qr.key)
-                && let SourceData::Mesh { query, .. } = &mut src.data
-            {
-                *query = Some(qr.query);
-            }
-        }
-
         if let Some((
             key,
             path,
@@ -1283,6 +1274,31 @@ impl D3dApp {
             } else {
                 self.show_error("Cannot open file", &path.display().to_string(), &error);
             }
+        }
+        // Attach asynchronously built MeshQueryIndex instances AFTER the source was inserted
+        // above (a QueryReady arriving before MeshDone is buffered in the channel and drained
+        // on the next pass, so it is never lost).
+        let mut attached_query = false;
+        while let Ok(qr) = self.query_rx.try_recv() {
+            if let Some(src) = self.ws.sources.get_mut(&qr.key)
+                && let SourceData::Mesh { query, .. } = &mut src.data
+            {
+                *query = Some(qr.query);
+                attached_query = true;
+            }
+        }
+        if attached_query {
+            ctx.request_repaint();
+        }
+        // If a mesh just finished loading, its background query index may arrive shortly;
+        // schedule one follow-up poll while idle so picking/series works without user input.
+        if self
+            .ws
+            .sources
+            .values()
+            .any(|s| matches!(&s.data, SourceData::Mesh { query: None, .. }))
+        {
+            ctx.request_repaint_after(Duration::from_millis(80));
         }
     }
 

@@ -49,40 +49,43 @@ pub fn show_time_bar(
             // Row 1: transport buttons, ISO UTC timestamp, badges, toggles, export button
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                if ui.small_button("⏮").on_hover_text("Start (Home)").clicked() {
+                let r = ui.small_button("⏮").on_hover_text("Start (Home)");
+                if r.clicked() {
                     actions.push(TimeBarAction::JumpStart);
+                    r.surrender_focus();
                 }
-                if ui
-                    .small_button("◀")
-                    .on_hover_text("Previous step (←)")
-                    .clicked()
-                {
+                let r = ui.small_button("◀").on_hover_text("Previous step (←)");
+                if r.clicked() {
                     actions.push(TimeBarAction::Step(-1));
+                    r.surrender_focus();
                 }
                 let play_lbl = if pb.playing { "⏸ Pause" } else { "▶ Play" };
-                if ui
+                let r = ui
                     .small_button(play_lbl)
-                    .on_hover_text("Play / Pause (Space)")
-                    .clicked()
-                {
+                    .on_hover_text("Play / Pause (Space)");
+                if r.clicked() {
                     actions.push(TimeBarAction::TogglePlay);
+                    pb.has_focus = true;
+                    // Space must toggle playback via the shortcut only, not also re-activate
+                    // this focused button (which would double-toggle).
+                    r.surrender_focus();
                 }
-                if ui
-                    .small_button("▶|")
-                    .on_hover_text("Next step (→)")
-                    .clicked()
-                {
+                let r = ui.small_button("▶|").on_hover_text("Next step (→)");
+                if r.clicked() {
                     actions.push(TimeBarAction::Step(1));
+                    r.surrender_focus();
                 }
-                if ui.small_button("⏭").on_hover_text("End (End)").clicked() {
+                let r = ui.small_button("⏭").on_hover_text("End (End)");
+                if r.clicked() {
                     actions.push(TimeBarAction::JumpEnd);
+                    r.surrender_focus();
                 }
-                if ui
+                let r = ui
                     .small_button(pb.loop_mode.label())
-                    .on_hover_text("Cycle loop mode (Shift+L)")
-                    .clicked()
-                {
+                    .on_hover_text("Cycle loop mode (Shift+L)");
+                if r.clicked() {
                     actions.push(TimeBarAction::CycleLoop);
+                    r.surrender_focus();
                 }
 
                 let cur_speed = pb.speed;
@@ -132,12 +135,12 @@ pub fn show_time_bar(
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
+                    let r = ui
                         .small_button("Export…")
-                        .on_hover_text("Export deterministic 2D map animation")
-                        .clicked()
-                    {
+                        .on_hover_text("Export deterministic 2D map animation");
+                    if r.clicked() {
                         actions.push(TimeBarAction::OpenExportDialog);
+                        r.surrender_focus();
                     }
                     let mut interp = pb.interpolate;
                     if ui
@@ -178,23 +181,27 @@ pub fn show_time_bar(
                 });
             });
 
-            // Row 2: interactive timeline slider + cached slice tick strip
+            // Row 2: interactive timeline slider + cached slice tick strip.
+            // Width is computed outside the horizontal row (inside it `available_width` can be
+            // near zero), and programmatic playhead updates never emit Seek — only real pointer
+            // interaction does, so playback is not paused by slider step rounding.
+            let row_w = (ui.available_width() - 2.0).max(160.0);
             ui.horizontal(|ui| {
                 let mut pos = pb.playhead;
                 let max_f = (n - 1).max(1) as f64;
-                let avail_w = (ui.available_width() - 8.0).max(120.0);
+                ui.spacing_mut().slider_width = (row_w - 28.0).max(120.0);
                 let step = if pb.interpolate { 0.05 } else { 1.0 };
-                let slider_resp = ui.add_sized(
-                    [avail_w, 16.0],
+                let slider_resp = ui.add(
                     egui::Slider::new(&mut pos, 0.0..=max_f)
                         .step_by(step)
                         .show_value(false),
                 );
-                if slider_resp.changed() {
-                    actions.push(TimeBarAction::Seek(pos));
-                }
-                if slider_resp.clicked() || slider_resp.dragged() {
+                let pointer_active = slider_resp.dragged() || slider_resp.clicked();
+                if pointer_active {
                     pb.has_focus = true;
+                }
+                if pointer_active && slider_resp.changed() {
+                    actions.push(TimeBarAction::Seek(pos));
                 }
                 // Paint trim highlight and cached tick markers directly under the slider track.
                 let r = slider_resp.rect;

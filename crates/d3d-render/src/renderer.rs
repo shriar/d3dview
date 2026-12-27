@@ -118,12 +118,17 @@ struct ScalarParams {
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) val: f32,
+    // Explicit NaN flag (0/1) interpolated as a normal float: some GPUs do not preserve NaN
+    // through varying interpolation, which would otherwise turn NaN cells into value 0.
+    @location(1) nan_flag: f32,
 };
 
 @vertex
 fn vs_main(@location(0) local_pos: vec2<f32>, @location(1) scalar: f32) -> VsOut {
     let world_rel = local_pos + tile.rel_origin;
     let ppm = cam.viewport_scale.z;
+    // Ordered range check: false for NaN/Inf regardless of NaN comparison semantics.
+    let finite = (scalar >= -3.4e37) && (scalar <= 3.4e37);
     var out: VsOut;
     out.pos = vec4<f32>(
         (world_rel.x * ppm) / (cam.viewport_scale.x * 0.5),
@@ -131,7 +136,8 @@ fn vs_main(@location(0) local_pos: vec2<f32>, @location(1) scalar: f32) -> VsOut
         0.0,
         1.0
     );
-    out.val = scalar;
+    out.val = select(0.0, scalar, finite);
+    out.nan_flag = select(1.0, 0.0, finite);
     return out;
 }
 
@@ -142,8 +148,8 @@ fn symlog(v: f32, lt: f32) -> f32 {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let v = in.val;
-    // Detect NaN / Inf (WGSL: v != v is true for NaN).
-    if (v != v || abs(v) > 3.4e37) {
+    // Detect NaN / Inf via the interpolated flag plus an ordered range check.
+    if (in.nan_flag > 0.0 || !(v >= -3.4e37 && v <= 3.4e37)) {
         if (sp.flags.z != 0u) {
             return vec4<f32>(sp.nan_color.rgb, sp.range.w);
         }
@@ -3192,6 +3198,81 @@ mod tests {
             },
             time_axis: None,
         }
+    }
+
+    #[test]
+    fn nan_face_renders_nan_color_not_colormap_minimum() {
+        let opts = AdapterOptions {
+            backend: Some("cpu".into()),
+            ..Default::default()
+        };
+        let Ok(ctx) = GpuContext::new(&opts) else {
+            eprintln!("skipping NaN face test: no CPU adapter");
+            return;
+        };
+        let mesh = tiny_quad_mesh();
+        let cpu = build_tiles(&mesh, 256);
+        let mut renderer = SceneRenderer::new(&ctx.device);
+        let mut gpu = renderer.create_mesh_resource(&ctx.device, &ctx.queue, cpu);
+        gpu.upload_all(&renderer, &ctx.device, &ctx.queue);
+        let cam = Camera2D::fit_bounds(gpu.bounds, 512.0, 320.0, 0.12);
+        let quality = QualityGovernor::default().decide(Quality::Balanced);
+        let overlays = OverlayConfig::default();
+        // Face 0 is all-NaN (dry cell), face 1 is finite.
+        let scalar_opts = ScalarRenderOptions {
+            domain: ScalarLocation::Face,
+            name: "s1".into(),
+            units: "m".into(),
+            values: vec![f32::NAN, 5.0],
+            colormap: Colormap::Viridis,
+            reverse: false,
+            stretch: Stretch::Linear,
+            range_min: Some(0.0),
+            range_max: Some(10.0),
+            auto_percentile: None,
+            clip: true,
+            show_nan_swatch: true,
+            nan_color: [0.33, 0.37, 0.41],
+            opacity: 1.0,
+            draw_edges: false,
+            force_edges: false,
+        };
+        let clear = wgpu::Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let (rgba, _stats, _style) = renderer
+            .render_to_image_with_style(
+                &ctx.device,
+                &ctx.queue,
+                &mut gpu,
+                &cam,
+                &scalar_opts,
+                quality,
+                &overlays,
+                (512, 320),
+                clear,
+            )
+            .expect("render");
+        let sample = |world: [f64; 2]| -> [u8; 3] {
+            let [sx, sy] = cam.world_to_screen(world, 512.0, 320.0);
+            let x = (sx.round() as usize).clamp(0, 511);
+            let y = (sy.round() as usize).clamp(0, 319);
+            let i = (y * 512 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2]]
+        };
+        let nan_px = sample([50.0, 50.0]);
+        let wet_px = sample([150.0, 50.0]);
+        // NaN color [0.33, 0.37, 0.41] -> ~(84,94,105), not viridis minimum (68,1,84).
+        assert!(
+            (nan_px[0] as i32 - 84).abs() <= 4
+                && (nan_px[1] as i32 - 94).abs() <= 4
+                && (nan_px[2] as i32 - 105).abs() <= 4,
+            "NaN face pixel {nan_px:?} should be the gray NaN swatch color"
+        );
+        assert_ne!(wet_px, nan_px, "wet face should use the colormap, not NaN");
     }
 
     #[test]
