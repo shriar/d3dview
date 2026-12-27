@@ -132,7 +132,7 @@ open. The in-app shortcut sheet also lists Phase 2 reserved keys (`Space`, `←/
 
 ## Screenshots
 
-| Overview (v4 BoB grid + `.pli`, scalar bathymetry) | Zoomed + multi-layer Inspect |
+| Overview (v4 BoB grid + `.pli`, scalar bathymetry) | Multi-layer Inspect (bathymetry + `edge_length` Turbo + PLI) |
 |---|---|
 | ![overview](docs/screenshots/overview.png) | ![layers](docs/screenshots/layers.png) |
 
