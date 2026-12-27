@@ -11,12 +11,18 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use d3d_core::geo::{ScalarLocation, web_mercator_xy};
+use d3d_core::mapfile::{
+    MapFileSummary, compute_global_range, inspect_map_file, read_map_time_slice,
+    read_map_var_series,
+};
+use d3d_core::overlay::{OverlayKind, read_overlay};
 use d3d_core::pli::read_pli;
 use d3d_core::query::MeshQueryIndex;
 use d3d_core::stats::{MeshStats, compute_mesh_stats};
+use d3d_core::transform::{can_transform, transform_point, transform_points};
 use d3d_core::ugrid::{inspect_dataset, read_ugrid};
 use d3d_core::{
-    CancelToken, Crs, DatasetInfo, LayerKind, OverlayConfig, Quality, ReadOptions, logging,
+    Bbox, CancelToken, Crs, DatasetInfo, LayerKind, OverlayConfig, Quality, ReadOptions, logging,
 };
 use d3d_render::{
     AdapterReport, Camera2D, CameraAnimator, Colormap, DEFAULT_TARGET_FACES, LayerDrawOptions,
@@ -27,15 +33,24 @@ use eframe::egui;
 
 use crate::about;
 use crate::canvas::{CanvasHost, ResolvedDraw};
+use crate::export_dialog::{
+    ExportDialogAction, ExportDialogState, ExportEvent, ExportFormat, ExportJob, probe_ffmpeg,
+    show_export_dialog,
+};
+use crate::export_worker::{ExportRequest, spawn_export_job};
 use crate::layout::{
     LoadOutcome, SecondaryCrsReadout, UiLayoutState, default_layout_path, load_layout, save_layout,
 };
+use crate::mdu::{discover_model_folder, parse_mdu};
 use crate::panels::{
     self, ShellAction, StatusInfo, show_error_dialog, show_left_panel, show_log_panel,
-    show_perf_hud, show_right_panel, show_shortcut_sheet, show_status_bar, show_time_bar_slot,
-    show_toasts, show_toolbar,
+    show_perf_hud, show_right_panel, show_shortcut_sheet, show_status_bar, show_toasts,
+    show_toolbar,
 };
+use crate::series::PointSeries;
 use crate::theme::{Palette, apply_theme, install_fonts};
+use crate::time_bar::{TimeBarAction, show_time_bar};
+use crate::time_state::{PlaybackState, SliceCache, interpolate_slices};
 use crate::ui_state::{AppLog, ErrorDialog, LogLevel, SavedPanels, ToastAction, ToastQueue};
 use crate::workspace_mgr::{
     SourceData, SourceEntry, WorkspaceState, canonical_key, check_crs_compatible,
@@ -53,6 +68,7 @@ enum LoadEvent {
         path: PathBuf,
         mesh: Box<d3d_core::Mesh>,
         info: Box<Option<DatasetInfo>>,
+        map_summary: Box<Option<MapFileSummary>>,
         node_z_f32: Option<Vec<f32>>,
         cpu: Box<MeshCpuTiles>,
         meta_ms: f64,
@@ -66,6 +82,26 @@ enum LoadEvent {
         path: PathBuf,
         error: String,
     },
+}
+
+struct SliceReady {
+    source_key: String,
+    var_name: String,
+    idx: usize,
+    values: Vec<f32>,
+}
+
+struct SeriesReady {
+    source_key: String,
+    var_name: String,
+    entity_id: usize,
+    result: Result<Vec<f64>, String>,
+}
+
+struct RangeReady {
+    layer_id: String,
+    lo: f64,
+    hi: f64,
 }
 
 struct QueryReady {
@@ -275,6 +311,20 @@ pub struct D3dApp {
     startup_logged: bool,
     load_timing: Option<PendingLoadTiming>,
     bench: Option<BenchState>,
+    // Phase 2: time-series playback, slice LRU cache, point series, animation export
+    playback: PlaybackState,
+    playback_last_tick: Option<Instant>,
+    slice_cache: SliceCache,
+    slice_in_flight: std::collections::HashSet<(String, String, usize)>,
+    slice_tx: mpsc::Sender<SliceReady>,
+    slice_rx: Receiver<SliceReady>,
+    range_tx: mpsc::Sender<RangeReady>,
+    range_rx: Receiver<RangeReady>,
+    series_tx: mpsc::Sender<SeriesReady>,
+    series_rx: Receiver<SeriesReady>,
+    point_series: Option<PointSeries>,
+    export_dialog: ExportDialogState,
+    ffmpeg_probe_rx: Option<Receiver<bool>>,
 }
 
 impl D3dApp {
@@ -324,6 +374,9 @@ impl D3dApp {
             .map(|(w, h)| (w as f64, h as f64))
             .unwrap_or((800.0, 600.0));
         let (query_tx, query_rx) = mpsc::channel();
+        let (slice_tx, slice_rx) = mpsc::channel();
+        let (range_tx, range_rx) = mpsc::channel();
+        let (series_tx, series_rx) = mpsc::channel();
 
         let mut app = Self {
             report,
@@ -378,6 +431,19 @@ impl D3dApp {
             startup_logged: false,
             load_timing: None,
             bench,
+            playback: PlaybackState::default(),
+            playback_last_tick: None,
+            slice_cache: SliceCache::default(),
+            slice_in_flight: std::collections::HashSet::new(),
+            slice_tx,
+            slice_rx,
+            range_tx,
+            range_rx,
+            series_tx,
+            series_rx,
+            point_series: None,
+            export_dialog: ExportDialogState::default(),
+            ffmpeg_probe_rx: None,
         };
 
         for p in cli_files {
@@ -388,9 +454,21 @@ impl D3dApp {
     }
 
     fn enqueue_path(&mut self, path: PathBuf) {
+        if path.is_dir() {
+            self.load_model_folder(&path);
+            return;
+        }
         let lower = path.display().to_string().to_ascii_lowercase();
+        if lower.ends_with(".mdu") {
+            self.load_mdu_file(&path);
+            return;
+        }
         if lower.ends_with(".d3dv.json") {
             self.load_workspace_file(&path);
+            return;
+        }
+        if lower.ends_with(".ldb") || lower.ends_with(".geojson") {
+            self.load_overlay_file(&path, true);
             return;
         }
         if lower.ends_with(".pli") {
@@ -421,7 +499,203 @@ impl D3dApp {
         self.show_error(
             "Unsupported file format",
             &path.display().to_string(),
-            "Unsupported extension. Phase 1 supports FM UGRID *_net.nc (netCDF3/4), .pli, and .d3dv.json workspaces.",
+            "Supported: FM UGRID *_net.nc / *_map.nc (netCDF3/4), .pli, .ldb, .geojson, .mdu / model folder, and .d3dv.json workspaces.",
+        );
+    }
+
+    fn load_overlay_file(&mut self, path: &Path, add_layer: bool) {
+        let key = canonical_key(path);
+        if self.ws.sources.contains_key(&key) {
+            if add_layer
+                && let Some(lid) = self
+                    .ws
+                    .workspace
+                    .layers
+                    .iter()
+                    .find(|l| l.source == key)
+                    .map(|l| l.id.clone())
+            {
+                self.ws.active_layer_id = Some(lid);
+            }
+            return;
+        }
+        let t0 = Instant::now();
+        match read_overlay(path) {
+            Ok(ovl) => {
+                let mut polylines: Vec<Vec<[f64; 2]>> = Vec::new();
+                let mut points: Vec<[f64; 2]> = Vec::new();
+                for f in &ovl.features {
+                    match f.kind {
+                        OverlayKind::Polyline | OverlayKind::Polygon => {
+                            let line: Vec<[f64; 2]> = f.points.iter().map(|p| [p.x, p.y]).collect();
+                            if line.len() >= 2 {
+                                polylines.push(line);
+                            }
+                        }
+                        OverlayKind::Point => {
+                            for p in &f.points {
+                                points.push([p.x, p.y]);
+                            }
+                        }
+                    }
+                }
+                let ovl_crs = if ovl.crs_geographic {
+                    Crs::Geographic {
+                        epsg: Some(4326),
+                        wkt: None,
+                    }
+                } else {
+                    self.ws.workspace_crs.clone().unwrap_or(Crs::Unknown)
+                };
+                let target_crs = self.ws.workspace_crs.clone();
+                if let Some(target) = &target_crs {
+                    if !matches!(target, Crs::Unknown)
+                        && !matches!(ovl_crs, Crs::Unknown)
+                        && !(target.is_geographic() == ovl_crs.is_geographic()
+                            && match (target.epsg(), ovl_crs.epsg()) {
+                                (Some(a), Some(b)) => a == b,
+                                _ => true,
+                            })
+                    {
+                        let mut ok = can_transform(&ovl_crs, target);
+                        if ok {
+                            for line in &mut polylines {
+                                if transform_points(&ovl_crs, target, line).is_err() {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok && transform_points(&ovl_crs, target, &mut points).is_err() {
+                                ok = false;
+                            }
+                        }
+                        if !ok {
+                            self.show_error(
+                                "CRS mismatch",
+                                &path.display().to_string(),
+                                &format!(
+                                    "CRS mismatch: workspace uses {}, overlay uses {}. Built-in reprojection supports EPSG:4326, 3857 and UTM 326xx/327xx.",
+                                    target.label(),
+                                    ovl_crs.label()
+                                ),
+                            );
+                            return;
+                        }
+                    }
+                } else if !matches!(ovl_crs, Crs::Unknown) {
+                    self.ws.workspace_crs = Some(ovl_crs.clone());
+                }
+                let is_geo = self
+                    .ws
+                    .workspace_crs
+                    .as_ref()
+                    .map_or(ovl.crs_geographic, |c| c.is_geographic());
+                let stored_crs = self.ws.workspace_crs.clone().unwrap_or(ovl_crs);
+                let kind_tag = if ovl.source_format == "ldb" {
+                    "ldb"
+                } else {
+                    "geo"
+                };
+                let n_lines = polylines.len();
+                let n_pts = points.len();
+                self.canvas
+                    .insert_overlay(key.clone(), &polylines, &points, is_geo);
+                let name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| key.clone());
+                self.ws.sources.insert(
+                    key.clone(),
+                    SourceEntry {
+                        canonical_key: key.clone(),
+                        path: path.to_path_buf(),
+                        display_name: name.clone(),
+                        crs: stored_crs,
+                        load_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        data: SourceData::Overlay {
+                            polylines,
+                            points,
+                            is_geographic: is_geo,
+                            kind_tag,
+                        },
+                    },
+                );
+                if add_layer {
+                    self.ws.add_overlay_layer(&key, &ovl.source_format);
+                }
+                if self.ws.sources.len() == 1
+                    && let Some(b) = self.ws.sources.get(&key).and_then(|s| s.world_bounds())
+                {
+                    let fit =
+                        Camera2D::fit_bounds(b, self.last_canvas_px.0, self.last_canvas_px.1, 0.05);
+                    self.camera = fit;
+                    self.cam_anim = None;
+                }
+                self.layout.push_recent(path.display().to_string());
+                self.layout_dirty = true;
+                self.needs_render = true;
+                let msg = format!(
+                    "Loaded {name} ({}): {n_lines} line/poly feature(s), {n_pts} point(s)",
+                    ovl.source_format
+                );
+                self.log.push(LogLevel::Info, msg.clone());
+                self.toasts.push(LogLevel::Info, msg, None);
+            }
+            Err(e) => self.show_error(
+                "Cannot open overlay",
+                &path.display().to_string(),
+                &e.to_string(),
+            ),
+        }
+    }
+
+    fn load_mdu_file(&mut self, path: &Path) {
+        match parse_mdu(path) {
+            Ok(bundle) => self.apply_model_bundle(bundle),
+            Err(e) => self.show_error("Cannot open .mdu", &path.display().to_string(), &e),
+        }
+    }
+
+    fn load_model_folder(&mut self, dir: &Path) {
+        match discover_model_folder(dir) {
+            Ok(bundle) => self.apply_model_bundle(bundle),
+            Err(e) => self.show_error("Cannot open model folder", &dir.display().to_string(), &e),
+        }
+    }
+
+    fn apply_model_bundle(&mut self, bundle: crate::mdu::ModelBundle) {
+        let mut loaded = 0usize;
+        if let Some(net) = bundle.net_file {
+            self.enqueue_path(net);
+            loaded += 1;
+        } else if let Some(map) = bundle.map_file {
+            self.enqueue_path(map);
+            loaded += 1;
+        }
+        for ov in bundle.overlays {
+            self.enqueue_path(ov);
+            loaded += 1;
+        }
+        let msg = if bundle.missing.is_empty() {
+            format!(
+                "Queued {loaded} file(s) from {}",
+                bundle.model_dir.display()
+            )
+        } else {
+            format!(
+                "Queued {loaded} file(s) ({} referenced file(s) missing)",
+                bundle.missing.len()
+            )
+        };
+        self.log.push(LogLevel::Info, msg.clone());
+        self.toasts.push(
+            if bundle.missing.is_empty() {
+                LogLevel::Info
+            } else {
+                LogLevel::Warn
+            },
+            msg,
+            None,
         );
     }
 
@@ -438,12 +712,14 @@ impl D3dApp {
         let tx_prog = tx.clone();
         let cancel_bg = cancel.clone();
         let path_bg = path.clone();
+        let ws_crs_bg = self.ws.workspace_crs.clone();
         let query_tx = self.query_tx.clone();
         self.log
             .push(LogLevel::Info, format!("Loading {}", path.display()));
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let info = inspect_dataset(&path_bg).ok();
+            let mut info = inspect_dataset(&path_bg).ok();
+            let mut map_summary = inspect_map_file(&path_bg).ok();
             let meta_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let t_read = Instant::now();
             let opts = ReadOptions::new()
@@ -455,7 +731,77 @@ impl D3dApp {
                     });
                 });
             match read_ugrid(&path_bg, &opts) {
-                Ok(mesh) => {
+                Ok(mut mesh) => {
+                    // Phase 2: reproject into the workspace CRS when supported (EPSG:4326/3857/
+                    // UTM 326xx/327xx); unsupported mismatches fail with a clear message.
+                    if let Some(target) = &ws_crs_bg
+                        && !matches!(target, Crs::Unknown)
+                        && !matches!(mesh.crs, Crs::Unknown)
+                    {
+                        let same = mesh.crs.is_geographic() == target.is_geographic()
+                            && match (mesh.crs.epsg(), target.epsg()) {
+                                (Some(a), Some(b)) => a == b,
+                                _ => true,
+                            };
+                        if !same {
+                            if !can_transform(&mesh.crs, target) {
+                                let _ = tx.send(LoadEvent::Failed {
+                                    path: path_bg,
+                                    error: format!(
+                                        "CRS mismatch: workspace uses {}, file uses {}. Built-in reprojection supports EPSG:4326, 3857 and UTM 326xx/327xx.",
+                                        target.label(),
+                                        mesh.crs.label()
+                                    ),
+                                });
+                                return;
+                            }
+                            let from = mesh.crs.clone();
+                            let mut failed: Option<String> = None;
+                            for p in &mut mesh.node_xy {
+                                match transform_point(&from, target, p[0], p[1]) {
+                                    Ok(q) => *p = q,
+                                    Err(e) => {
+                                        failed = Some(e.to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(err) = failed {
+                                let _ = tx.send(LoadEvent::Failed {
+                                    path: path_bg,
+                                    error: err,
+                                });
+                                return;
+                            }
+                            let (mut min_x, mut max_x, mut min_y, mut max_y) = (
+                                f64::INFINITY,
+                                f64::NEG_INFINITY,
+                                f64::INFINITY,
+                                f64::NEG_INFINITY,
+                            );
+                            for p in &mesh.node_xy {
+                                if p[0].is_finite() && p[1].is_finite() {
+                                    min_x = min_x.min(p[0]);
+                                    max_x = max_x.max(p[0]);
+                                    min_y = min_y.min(p[1]);
+                                    max_y = max_y.max(p[1]);
+                                }
+                            }
+                            mesh.bbox = Bbox {
+                                min_x,
+                                max_x,
+                                min_y,
+                                max_y,
+                            };
+                            mesh.crs = target.clone();
+                            if let Some(i) = info.as_mut() {
+                                i.crs = target.clone();
+                            }
+                            if let Some(m) = map_summary.as_mut() {
+                                m.crs = target.clone();
+                            }
+                        }
+                    }
                     let read_ms = t_read.elapsed().as_secs_f64() * 1000.0;
                     let _ = tx.send(LoadEvent::Progress {
                         stage: "tiling".into(),
@@ -503,6 +849,7 @@ impl D3dApp {
                         path: path_bg,
                         mesh: Box::new(mesh),
                         info: Box::new(info),
+                        map_summary: Box::new(map_summary),
                         node_z_f32,
                         cpu: Box::new(cpu),
                         meta_ms,
@@ -628,6 +975,8 @@ impl D3dApp {
                     let lower = resolved.display().to_string().to_ascii_lowercase();
                     if lower.ends_with(".pli") {
                         self.load_pli_file(&resolved, false);
+                    } else if lower.ends_with(".ldb") || lower.ends_with(".geojson") {
+                        self.load_overlay_file(&resolved, false);
                     } else if lower.ends_with(".nc") {
                         self.load_queue.push_back((resolved, false));
                     }
@@ -736,7 +1085,7 @@ impl D3dApp {
         self.error_dialog = Some(ErrorDialog {
             title: title.into(),
             message: format!("{msg}\n\nFile: {path}"),
-            hint: "Phase 1 supports FM UGRID *_net.nc (netCDF3/4), .pli overlays, and .d3dv.json workspaces.".into(),
+            hint: "Supports FM UGRID *_net.nc / *_map.nc (netCDF3/4), .pli/.ldb/.geojson overlays, .mdu/model folders, and .d3dv.json workspaces.".into(),
             diagnostics: diag,
         });
     }
@@ -757,6 +1106,7 @@ impl D3dApp {
                         path,
                         mesh,
                         info,
+                        map_summary,
                         node_z_f32,
                         cpu,
                         meta_ms,
@@ -771,6 +1121,7 @@ impl D3dApp {
                             path,
                             mesh,
                             info,
+                            map_summary,
                             node_z_f32,
                             cpu,
                             meta_ms,
@@ -811,6 +1162,7 @@ impl D3dApp {
             path,
             mesh,
             info,
+            map_summary,
             node_z_f32,
             cpu,
             meta_ms,
@@ -855,6 +1207,17 @@ impl D3dApp {
             if let Some(vals) = node_z_f32.clone() {
                 self.canvas.seed_initial_node_scalar(&key, vals);
             }
+            let first_time_var = map_summary.as_ref().as_ref().and_then(|ms| {
+                ms.time.as_ref().filter(|t| !t.is_empty()).and_then(|t| {
+                    ms.variables
+                        .iter()
+                        .find(|v| v.is_time_varying)
+                        .and_then(|v| {
+                            v.scalar_location()
+                                .map(|loc| (v.name.clone(), loc, t.len()))
+                        })
+                })
+            });
             self.ws.sources.insert(
                 key.clone(),
                 SourceEntry {
@@ -866,6 +1229,7 @@ impl D3dApp {
                     data: SourceData::Mesh {
                         mesh,
                         info,
+                        map_summary,
                         node_z_f32,
                         face_area_f32: None,
                         edge_len_f32: None,
@@ -875,7 +1239,15 @@ impl D3dApp {
                 },
             );
             if add_default {
-                self.ws.add_default_mesh_layer_with_range(&key, z_range);
+                if let Some((var_name, loc, n_steps)) = first_time_var {
+                    if let Some(lid) = self.ws.add_time_layer(&key, &var_name, loc, None) {
+                        self.playback.reset_for_steps(n_steps);
+                        self.request_global_range(&key, &var_name, &lid);
+                        self.request_time_slice(&key, &var_name, 0);
+                    }
+                } else {
+                    self.ws.add_default_mesh_layer_with_range(&key, z_range);
+                }
             } else {
                 // Workspace restore may reference face/edge derived layers.
                 self.sync_non_node_layer_scalars(&key);
@@ -1052,12 +1424,25 @@ impl D3dApp {
                 }
                 LayerKind::MeshFill | LayerKind::MeshEdges | LayerKind::MeshNodes => {
                     self.canvas.touch_mesh(&l.source);
-                    let domain = match l.scalar.as_deref() {
-                        Some("area") => ScalarLocation::Face,
-                        Some("edge_length") => ScalarLocation::Edge,
-                        _ => ScalarLocation::Node,
-                    };
+                    let domain = self
+                        .ws
+                        .sources
+                        .get(&l.source)
+                        .and_then(|s| match &s.data {
+                            SourceData::Mesh { map_summary, .. } => map_summary
+                                .as_ref()
+                                .as_ref()
+                                .and_then(|ms| l.scalar.as_deref().and_then(|n| ms.variable(n)))
+                                .and_then(|v| v.scalar_location()),
+                            _ => None,
+                        })
+                        .unwrap_or(match l.scalar.as_deref() {
+                            Some("area") => ScalarLocation::Face,
+                            Some("edge_length") => ScalarLocation::Edge,
+                            _ => ScalarLocation::Node,
+                        });
                     let scalar_active = l.scalar.is_some();
+                    let is_time_layer = l.time_axis.is_some();
                     let cm = Colormap::parse(&l.style.colormap).unwrap_or(match domain {
                         ScalarLocation::Face => Colormap::Viridis,
                         ScalarLocation::Edge => Colormap::Turbo,
@@ -1093,7 +1478,8 @@ impl D3dApp {
                         draw_nodes: l.kind == LayerKind::MeshNodes,
                         force_edges: self.force_edges,
                         use_preview: l.kind == LayerKind::MeshFill
-                            && domain == ScalarLocation::Node,
+                            && domain == ScalarLocation::Node
+                            && !is_time_layer,
                         scalar: style,
                         ..Default::default()
                     };
@@ -1157,13 +1543,40 @@ impl D3dApp {
             match action {
                 ShellAction::OpenFiles => {
                     if let Some(paths) = rfd::FileDialog::new()
-                        .add_filter("Delft3D UGRID / PLI / Workspace", &["nc", "pli", "json"])
+                        .add_filter(
+                            "Delft3D / GeoJSON / Workspace",
+                            &["nc", "pli", "ldb", "geojson", "mdu", "json"],
+                        )
                         .pick_files()
                     {
                         for p in paths {
                             self.enqueue_path(p);
                         }
                     }
+                }
+                ShellAction::OpenModelFolder => {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        self.load_model_folder(&dir);
+                    }
+                }
+                ShellAction::OpenExportDialog => {
+                    if let Some((_, _, axis, _, _)) = self.active_time_context() {
+                        self.export_dialog.frame_in = self.playback.trim_in;
+                        self.export_dialog.frame_out =
+                            self.playback.trim_out.min(axis.len().saturating_sub(1));
+                    }
+                    if self.export_dialog.output_path.is_empty() {
+                        let default_name = self.default_export_filename();
+                        self.export_dialog.output_path = default_name;
+                    }
+                    if self.export_dialog.ffmpeg_ok.is_none() && self.ffmpeg_probe_rx.is_none() {
+                        let (tx, rx) = mpsc::channel();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(probe_ffmpeg());
+                        });
+                        self.ffmpeg_probe_rx = Some(rx);
+                    }
+                    self.export_dialog.open = true;
                 }
                 ShellAction::OpenWorkspace => {
                     if let Some(p) = rfd::FileDialog::new()
@@ -1318,6 +1731,34 @@ impl D3dApp {
                 ShellAction::AddDerivedLayer { source_key, scalar } => {
                     if self.ws.add_derived_layer(&source_key, &scalar).is_some() {
                         self.sync_layer_scalars(&source_key);
+                        self.needs_render = true;
+                    }
+                }
+                ShellAction::AddTimeLayer {
+                    source_key,
+                    var_name,
+                } => {
+                    let info = self
+                        .ws
+                        .sources
+                        .get(&source_key)
+                        .and_then(|s| match &s.data {
+                            SourceData::Mesh { map_summary, .. } => {
+                                map_summary.as_ref().as_ref().and_then(|ms| {
+                                    let nt = ms.time.as_ref()?.len();
+                                    let v = ms.variable(&var_name)?;
+                                    let loc = v.scalar_location()?;
+                                    Some((loc, nt))
+                                })
+                            }
+                            _ => None,
+                        });
+                    if let Some((loc, nt)) = info
+                        && let Some(lid) = self.ws.add_time_layer(&source_key, &var_name, loc, None)
+                    {
+                        self.playback.reset_for_steps(nt);
+                        self.request_global_range(&source_key, &var_name, &lid);
+                        self.request_time_slice(&source_key, &var_name, 0);
                         self.needs_render = true;
                     }
                 }
@@ -1705,7 +2146,11 @@ impl D3dApp {
             let lx = ((pos.x - canvas_rect.left()) * ppp).round().max(0.0) as u32;
             let ly = ((pos.y - canvas_rect.top()) * ppp).round().max(0.0) as u32;
             if let Some((_, sel)) = self.pick_at(lx, ly, vw as u32, vh as u32, pos) {
+                let s_key = sel.source_key.clone();
+                let s_face = sel.face_id as usize;
                 self.selected_face = Some(sel);
+                self.playback.has_focus = true;
+                self.spawn_point_series_for_face(&s_key, s_face);
                 self.needs_render = true;
             }
         }
@@ -2008,6 +2453,7 @@ impl eframe::App for D3dApp {
 
         self.pump_load_queue();
         self.poll_loader(&ctx);
+        self.poll_phase2_channels(&ctx);
         if self.pending_fit && self.active_load.is_none() && self.load_queue.is_empty() {
             if let Some(b) = self.workspace_bounds() {
                 let fit =
@@ -2142,6 +2588,37 @@ impl eframe::App for D3dApp {
                 }
             }
             if !typing && !any_modal {
+                if self.active_time_context().is_some() && self.playback.has_focus {
+                    if i.key_pressed(egui::Key::Space) && !i.modifiers.any() {
+                        self.playback.playing = !self.playback.playing;
+                        self.playback_last_tick = Some(Instant::now());
+                    }
+                    if i.key_pressed(egui::Key::ArrowLeft)
+                        && !i.modifiers.alt
+                        && !i.modifiers.command
+                    {
+                        self.playback.step(-1);
+                        self.apply_playback_slice();
+                    }
+                    if i.key_pressed(egui::Key::ArrowRight)
+                        && !i.modifiers.alt
+                        && !i.modifiers.command
+                    {
+                        self.playback.step(1);
+                        self.apply_playback_slice();
+                    }
+                    if i.key_pressed(egui::Key::Home) {
+                        self.playback.jump_start();
+                        self.apply_playback_slice();
+                    }
+                    if i.key_pressed(egui::Key::End) {
+                        self.playback.jump_end();
+                        self.apply_playback_slice();
+                    }
+                    if i.key_pressed(egui::Key::L) && i.modifiers.shift && !i.modifiers.command {
+                        self.playback.loop_mode = self.playback.loop_mode.cycle();
+                    }
+                }
                 if i.key_pressed(egui::Key::L) && !i.modifiers.shift && !i.modifiers.command {
                     actions.push(ShellAction::ToggleLeft);
                 }
@@ -2172,6 +2649,9 @@ impl eframe::App for D3dApp {
             .and_then(|c| c.epsg().map(|e| format!("EPSG:{e}")))
             .unwrap_or_default();
 
+        let time_ctx = self.active_time_context();
+        let cur_t_idx = self.playback.current_idx();
+        let n_t_steps = time_ctx.as_ref().map(|t| t.2.len()).unwrap_or(0);
         if !canvas_only {
             show_toolbar(
                 ui,
@@ -2198,7 +2678,9 @@ impl eframe::App for D3dApp {
                             stats.as_ref().clone(),
                             Some(s.load_ms),
                         ),
-                        SourceData::Polyline { .. } => (false, None, Some(s.load_ms)),
+                        SourceData::Polyline { .. } | SourceData::Overlay { .. } => {
+                            (false, None, Some(s.load_ms))
+                        }
                     })
                     .unwrap_or((false, None, None));
                 let stats_loading =
@@ -2214,6 +2696,9 @@ impl eframe::App for D3dApp {
                     stats_opt.as_ref(),
                     stats_loading,
                     load_ms,
+                    self.point_series.as_ref(),
+                    cur_t_idx,
+                    n_t_steps,
                     &mut actions,
                 );
             }
@@ -2238,7 +2723,25 @@ impl eframe::App for D3dApp {
                 },
                 &mut actions,
             );
-            show_time_bar_slot(ui, palette, false);
+            if let Some((src_key, var_name, axis, _, units)) = &time_ctx {
+                let flags = self.slice_cache.cached_flags(src_key, var_name, axis.len());
+                let lbl = if units.is_empty() {
+                    var_name.clone()
+                } else {
+                    format!("{var_name} ({units})")
+                };
+                let mut tb_actions = Vec::new();
+                show_time_bar(
+                    ui,
+                    palette,
+                    axis,
+                    &mut self.playback,
+                    &flags,
+                    &lbl,
+                    &mut tb_actions,
+                );
+                self.handle_time_bar_actions(tb_actions, &mut actions);
+            }
             if self.layout.show_log {
                 show_log_panel(ui, palette, &mut self.layout, &mut self.log, &mut actions);
             }
@@ -2555,6 +3058,19 @@ impl eframe::App for D3dApp {
         if self.show_about {
             about::show_about_dialog(&ctx, palette, &mut self.show_about, &self.report);
         }
+        let canvas_sz = (
+            self.last_canvas_px.0.max(2.0) as u32,
+            self.last_canvas_px.1.max(2.0) as u32,
+        );
+        if let Some(exp_act) = show_export_dialog(
+            &ctx,
+            palette,
+            &mut self.export_dialog,
+            n_t_steps.max(1),
+            canvas_sz,
+        ) {
+            self.handle_export_action(exp_act, palette);
+        }
 
         self.handle_actions(&ctx, palette, quality, actions);
         self.save_layout_if_dirty();
@@ -2866,5 +3382,553 @@ impl D3dApp {
             ctx.request_repaint();
         }
         self.bench = Some(b);
+    }
+
+    // ------------------------------------------------------------------
+    // Phase 2 helpers: time-varying map.nc, slice LRU/prefetch, series, export
+    // ------------------------------------------------------------------
+
+    /// Returns `(source_key, var_name, time_axis, location, units)` for the active (or first
+    /// visible) time-varying layer, if any.
+    fn active_time_context(
+        &self,
+    ) -> Option<(
+        String,
+        String,
+        d3d_core::time::TimeAxis,
+        ScalarLocation,
+        String,
+    )> {
+        let candidate = self
+            .ws
+            .active_layer()
+            .filter(|l| l.time_axis.is_some())
+            .or_else(|| {
+                self.ws
+                    .workspace
+                    .layers
+                    .iter()
+                    .find(|l| l.time_axis.is_some())
+            })?;
+        let var_name = candidate.scalar.clone()?;
+        let src = self.ws.sources.get(&candidate.source)?;
+        let SourceData::Mesh { map_summary, .. } = &src.data else {
+            return None;
+        };
+        let ms = map_summary.as_ref().as_ref()?;
+        let axis = ms.time.clone()?;
+        let vinfo = ms.variable(&var_name)?;
+        let loc = vinfo.scalar_location()?;
+        Some((
+            candidate.source.clone(),
+            var_name,
+            axis,
+            loc,
+            vinfo.units.clone(),
+        ))
+    }
+
+    fn request_time_slice(&mut self, source_key: &str, var_name: &str, idx: usize) {
+        if self.slice_cache.contains(source_key, var_name, idx) {
+            return;
+        }
+        let flight_key = (source_key.to_string(), var_name.to_string(), idx);
+        if !self.slice_in_flight.insert(flight_key) {
+            return;
+        }
+        let Some(src) = self.ws.sources.get(source_key) else {
+            return;
+        };
+        let path = src.path.clone();
+        let sk = source_key.to_string();
+        let vn = var_name.to_string();
+        let tx = self.slice_tx.clone();
+        std::thread::spawn(move || {
+            if let Ok(values) = read_map_time_slice(&path, &vn, idx) {
+                let _ = tx.send(SliceReady {
+                    source_key: sk,
+                    var_name: vn,
+                    idx,
+                    values,
+                });
+            }
+        });
+    }
+
+    fn request_global_range(&self, source_key: &str, var_name: &str, layer_id: &str) {
+        let Some(src) = self.ws.sources.get(source_key) else {
+            return;
+        };
+        let path = src.path.clone();
+        let vn = var_name.to_string();
+        let lid = layer_id.to_string();
+        let tx = self.range_tx.clone();
+        std::thread::spawn(move || {
+            if let Ok((lo, hi, _)) = compute_global_range(&path, &vn, None, 2.0, 98.0) {
+                let _ = tx.send(RangeReady {
+                    layer_id: lid,
+                    lo,
+                    hi,
+                });
+            }
+        });
+    }
+
+    fn apply_playback_slice(&mut self) {
+        let Some((src_key, var_name, axis, loc, _)) = self.active_time_context() else {
+            return;
+        };
+        let n = axis.len();
+        if n == 0 {
+            return;
+        }
+        let idx = self.playback.current_idx().min(n - 1);
+        let frac = self.playback.frac() as f32;
+        let use_lerp = self.playback.is_interpolated_now() && idx + 1 < n;
+
+        // Gather slice data from LRU cache; queue missing slices asynchronously.
+        let cur_opt = self
+            .slice_cache
+            .get(&src_key, &var_name, idx)
+            .map(|s| s.to_vec());
+        let next_opt = if use_lerp {
+            self.slice_cache
+                .get(&src_key, &var_name, idx + 1)
+                .map(|s| s.to_vec())
+        } else {
+            None
+        };
+
+        let Some(cur_vals) = cur_opt else {
+            self.request_time_slice(&src_key, &var_name, idx);
+            return;
+        };
+        let slice = if let Some(nxt) = next_opt {
+            interpolate_slices(&cur_vals, &nxt, frac)
+        } else {
+            if use_lerp {
+                self.request_time_slice(&src_key, &var_name, idx + 1);
+            }
+            cur_vals
+        };
+
+        if self.playback.per_frame_auto_range
+            && let Some(layer) = self.ws.active_layer_mut()
+            && layer.time_axis.is_some()
+        {
+            let cm = Colormap::parse(&layer.style.colormap).unwrap_or(Colormap::Viridis);
+            let (lo, hi) = smart_default_range(&slice, cm);
+            layer.style.range_min = Some(lo);
+            layer.style.range_max = Some(hi);
+        }
+
+        // Pure scalar buffer upload (zero geometry re-upload).
+        self.canvas.write_scalar_slice(&src_key, loc, &slice);
+        self.canvas.reset_geom_upload_counters();
+        self.needs_render = true;
+
+        // Directional prefetch ahead of the playhead.
+        for pf in self.playback.prefetch_indices(3) {
+            self.request_time_slice(&src_key, &var_name, pf);
+        }
+    }
+
+    fn poll_phase2_channels(&mut self, ctx: &egui::Context) {
+        let mut got_slice = false;
+        while let Ok(sr) = self.slice_rx.try_recv() {
+            self.slice_in_flight
+                .remove(&(sr.source_key.clone(), sr.var_name.clone(), sr.idx));
+            self.slice_cache
+                .insert(sr.source_key, sr.var_name, sr.idx, sr.values);
+            got_slice = true;
+        }
+        if got_slice {
+            self.apply_playback_slice();
+        }
+        if !self.slice_in_flight.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(25));
+        }
+
+        while let Ok(rr) = self.range_rx.try_recv() {
+            if let Some(layer) = self.ws.workspace.layer_mut(&rr.layer_id) {
+                layer.style.range_min = Some(rr.lo);
+                layer.style.range_max = Some(rr.hi);
+                self.needs_render = true;
+            }
+        }
+
+        while let Ok(sres) = self.series_rx.try_recv() {
+            if let Some(ps) = &mut self.point_series
+                && ps.source_key == sres.source_key
+                && ps.var_name == sres.var_name
+                && ps.entity_id == sres.entity_id
+            {
+                ps.loading = false;
+                match sres.result {
+                    Ok(vals) => ps.values = vals,
+                    Err(e) => ps.error = Some(e),
+                }
+                ctx.request_repaint();
+            }
+        }
+
+        if let Some(rx) = &self.ffmpeg_probe_rx
+            && let Ok(ok) = rx.try_recv()
+        {
+            self.export_dialog.ffmpeg_ok = Some(ok);
+            if !ok && self.export_dialog.format != ExportFormat::PngSequence {
+                self.export_dialog.format = ExportFormat::PngSequence;
+            }
+            self.ffmpeg_probe_rx = None;
+            ctx.request_repaint();
+        }
+
+        // Poll background animation export job.
+        let mut export_done: Option<Result<(PathBuf, usize), String>> = None;
+        if let Some(job) = &mut self.export_dialog.job {
+            while let Ok(ev) = job.rx.try_recv() {
+                match ev {
+                    ExportEvent::Progress { done, total, eta_s } => {
+                        job.done = done;
+                        job.total = total;
+                        job.eta_s = eta_s;
+                    }
+                    ExportEvent::Done { output, frames } => {
+                        export_done = Some(Ok((output, frames)));
+                    }
+                    ExportEvent::Failed { error } => {
+                        export_done = Some(Err(error));
+                    }
+                }
+            }
+            if export_done.is_none() {
+                ctx.request_repaint_after(Duration::from_millis(60));
+            }
+        }
+        if let Some(res) = export_done {
+            self.export_dialog.job = None;
+            match res {
+                Ok((output, frames)) => {
+                    let msg = format!("Exported {frames} frames to {}", output.display());
+                    self.log.push(LogLevel::Info, msg.clone());
+                    self.toasts.push(LogLevel::Info, msg, None);
+                }
+                Err(e) => {
+                    if e.to_ascii_lowercase().contains("cancelled") {
+                        self.toasts
+                            .push(LogLevel::Info, "Animation export cancelled.", None);
+                    } else {
+                        self.show_error("Animation export failed", "", &e);
+                    }
+                }
+            }
+        }
+
+        // Advance playback clock only while playing (idle stays 0 repaints).
+        if self.playback.playing && self.active_time_context().is_some() {
+            let now = Instant::now();
+            let dt = self
+                .playback_last_tick
+                .map(|prev| now.duration_since(prev).as_secs_f64().clamp(0.0, 0.25))
+                .unwrap_or(0.0);
+            self.playback_last_tick = Some(now);
+            if self.playback.advance(dt) {
+                self.apply_playback_slice();
+            }
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else {
+            self.playback_last_tick = None;
+        }
+    }
+
+    fn handle_time_bar_actions(
+        &mut self,
+        tb_actions: Vec<TimeBarAction>,
+        shell_actions: &mut Vec<ShellAction>,
+    ) {
+        for act in tb_actions {
+            match act {
+                TimeBarAction::TogglePlay => {
+                    self.playback.playing = !self.playback.playing;
+                    self.playback_last_tick = Some(Instant::now());
+                }
+                TimeBarAction::Step(d) => {
+                    self.playback.step(d);
+                    self.apply_playback_slice();
+                }
+                TimeBarAction::JumpStart => {
+                    self.playback.jump_start();
+                    self.apply_playback_slice();
+                }
+                TimeBarAction::JumpEnd => {
+                    self.playback.jump_end();
+                    self.apply_playback_slice();
+                }
+                TimeBarAction::Seek(pos) => {
+                    self.playback.playing = false;
+                    self.playback.playhead = pos;
+                    self.playback.clamp_trim();
+                    self.apply_playback_slice();
+                }
+                TimeBarAction::CycleLoop => {
+                    self.playback.loop_mode = self.playback.loop_mode.cycle();
+                }
+                TimeBarAction::SetSpeed(s) => self.playback.speed = s,
+                TimeBarAction::SetTrimIn(v) => {
+                    self.playback.trim_in = v;
+                    self.playback.clamp_trim();
+                }
+                TimeBarAction::SetTrimOut(v) => {
+                    self.playback.trim_out = v;
+                    self.playback.clamp_trim();
+                }
+                TimeBarAction::ToggleAutoRange => {
+                    self.playback.per_frame_auto_range = !self.playback.per_frame_auto_range;
+                    self.apply_playback_slice();
+                }
+                TimeBarAction::ToggleInterpolate => {
+                    self.playback.interpolate = !self.playback.interpolate;
+                    self.apply_playback_slice();
+                }
+                TimeBarAction::OpenExportDialog => {
+                    shell_actions.push(ShellAction::OpenExportDialog);
+                }
+            }
+        }
+    }
+
+    fn spawn_point_series_for_face(&mut self, source_key: &str, face_id: usize) {
+        let Some((t_src, var_name, _axis, loc, units)) = self.active_time_context() else {
+            return;
+        };
+        if t_src != source_key {
+            return;
+        }
+        let Some(src) = self.ws.sources.get(source_key) else {
+            return;
+        };
+        let SourceData::Mesh { mesh, .. } = &src.data else {
+            return;
+        };
+        if face_id >= mesh.face_count() {
+            return;
+        }
+        let entity_id = match loc {
+            ScalarLocation::Face => face_id,
+            ScalarLocation::Node => mesh.face(face_id).first().copied().unwrap_or(0) as usize,
+            ScalarLocation::Edge => return,
+        };
+        let c = mesh.face_centroid(face_id);
+        let coords_label = if mesh.crs.is_geographic() {
+            format!("{:.4}°E, {:.4}°N", c[0], c[1])
+        } else {
+            format!("{:.1}, {:.1}", c[0], c[1])
+        };
+        let loc_label = if loc == ScalarLocation::Face {
+            "face"
+        } else {
+            "node"
+        };
+        self.point_series = Some(PointSeries {
+            source_key: source_key.to_string(),
+            var_name: var_name.clone(),
+            units,
+            location_label: loc_label.into(),
+            entity_id,
+            coords_label,
+            values: Vec::new(),
+            loading: true,
+            error: None,
+        });
+        let path = src.path.clone();
+        let sk = source_key.to_string();
+        let vn = var_name;
+        let tx = self.series_tx.clone();
+        std::thread::spawn(move || {
+            let result = read_map_var_series(&path, &vn, entity_id).map_err(|e| e.to_string());
+            let _ = tx.send(SeriesReady {
+                source_key: sk,
+                var_name: vn,
+                entity_id,
+                result,
+            });
+        });
+    }
+
+    fn default_export_filename(&self) -> String {
+        let Some((sk, var_name, axis, _, _)) = self.active_time_context() else {
+            return "animation.mp4".into();
+        };
+        let stem = self
+            .ws
+            .sources
+            .get(&sk)
+            .and_then(|s| s.path.file_stem())
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "model".into());
+        let ext = self.export_dialog.format.ext();
+        let s0 = axis
+            .iso_utc(self.export_dialog.frame_in)
+            .unwrap_or_else(|| "start".into())
+            .replace([':', 'Z'], "");
+        let s1 = axis
+            .iso_utc(self.export_dialog.frame_out)
+            .unwrap_or_else(|| "end".into())
+            .replace([':', 'Z'], "");
+        if self.export_dialog.format == ExportFormat::PngSequence {
+            format!("{stem}_{var_name}_{s0}_{s1}_frames")
+        } else {
+            format!("{stem}_{var_name}_{s0}_{s1}.{ext}")
+        }
+    }
+
+    fn handle_export_action(&mut self, act: ExportDialogAction, palette: Palette) {
+        match act {
+            ExportDialogAction::Close => self.export_dialog.open = false,
+            ExportDialogAction::CancelExport => {
+                if let Some(job) = &self.export_dialog.job {
+                    job.cancel.cancel();
+                }
+            }
+            ExportDialogAction::BrowseOutput => {
+                if self.export_dialog.format == ExportFormat::PngSequence {
+                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                        self.export_dialog.output_path = dir.display().to_string();
+                    }
+                } else {
+                    let ext = self.export_dialog.format.ext();
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter(self.export_dialog.format.label(), &[ext])
+                        .set_file_name(self.default_export_filename())
+                        .save_file()
+                    {
+                        self.export_dialog.output_path = p.display().to_string();
+                    }
+                }
+            }
+            ExportDialogAction::PreviewFrame => {
+                let (rw, rh) = self.export_dialog.resolution.dims((
+                    self.last_canvas_px.0.max(2.0) as u32,
+                    self.last_canvas_px.1.max(2.0) as u32,
+                ));
+                let idx = self.export_dialog.frame_in;
+                let info = format!(
+                    "Preview ready: frame {idx} @ {rw}×{rh} ({})",
+                    self.export_dialog.format.label()
+                );
+                let out_tmp = std::env::temp_dir().join("d3dview_anim_preview.png");
+                let (draw_list, active_style) = self.build_draw_list();
+                let overlays = OverlayConfig {
+                    colorbar: self.export_dialog.colorbar && active_style.is_some(),
+                    scale_bar: self.export_dialog.scale_bar && !draw_list.is_empty(),
+                    graticule: self.export_dialog.graticule && !draw_list.is_empty(),
+                    title: (!self.export_dialog.title.trim().is_empty())
+                        .then(|| self.export_dialog.title.trim().to_string()),
+                    timestamp: self.active_time_context().and_then(|t| t.2.iso_utc(idx)),
+                    nan_swatch: active_style.as_ref().is_some_and(|s| s.show_nan_swatch),
+                };
+                let q = self.quality_gov.decide(d3d_core::Quality::High);
+                match self.canvas.export_png(
+                    &out_tmp,
+                    palette,
+                    &self.camera,
+                    q,
+                    &overlays,
+                    active_style.as_ref(),
+                    (rw.min(1920), rh.min(1080)),
+                    &draw_list,
+                ) {
+                    Ok(()) => {
+                        self.export_dialog.last_preview_info =
+                            Some(format!("{info} → {}", out_tmp.display()));
+                    }
+                    Err(e) => {
+                        self.export_dialog.last_preview_info = Some(format!("Preview failed: {e}"));
+                    }
+                }
+            }
+            ExportDialogAction::StartExport => {
+                let Some((src_key, var_name, axis, loc, units)) = self.active_time_context() else {
+                    self.show_error(
+                        "Cannot export animation",
+                        "",
+                        "Select a time-varying *_map.nc layer first.",
+                    );
+                    return;
+                };
+                let Some(src) = self.ws.sources.get(&src_key) else {
+                    return;
+                };
+                let SourceData::Mesh { map_summary, .. } = &src.data else {
+                    return;
+                };
+                let Some(ms) = map_summary.as_ref().clone() else {
+                    return;
+                };
+                let style = self
+                    .ws
+                    .active_layer()
+                    .map(|l| ScalarStyle {
+                        active: true,
+                        domain: loc,
+                        name: var_name.clone(),
+                        units,
+                        colormap: Colormap::parse(&l.style.colormap).unwrap_or(Colormap::Viridis),
+                        reverse: l.style.reverse,
+                        stretch: l.style.stretch,
+                        range_min: l.style.range_min.unwrap_or(-10.0),
+                        range_max: l.style.range_max.unwrap_or(2.0),
+                        clip: l.style.clip,
+                        show_nan_swatch: l.style.show_nan_swatch,
+                        nan_color: [0.33, 0.37, 0.41],
+                        opacity: l.style.opacity.clamp(0.05, 1.0),
+                    })
+                    .unwrap_or_default();
+                let (w, h) = self.export_dialog.resolution.dims((
+                    self.last_canvas_px.0.max(2.0) as u32,
+                    self.last_canvas_px.1.max(2.0) as u32,
+                ));
+                let frame_out = self
+                    .export_dialog
+                    .frame_out
+                    .min(axis.len().saturating_sub(1));
+                let frame_in = self.export_dialog.frame_in.min(frame_out);
+                let total = (frame_out - frame_in) / self.export_dialog.stride.max(1) + 1;
+                let req = ExportRequest {
+                    nc_path: src.path.clone(),
+                    map_summary: ms,
+                    var_name,
+                    location: loc,
+                    style,
+                    camera: self.camera,
+                    frame_in,
+                    frame_out,
+                    stride: self.export_dialog.stride.max(1),
+                    fps: self.export_dialog.fps,
+                    out_size: (w, h),
+                    format: self.export_dialog.format,
+                    crf: self.export_dialog.crf,
+                    output_path: PathBuf::from(self.export_dialog.output_path.trim()),
+                    colorbar: self.export_dialog.colorbar,
+                    timestamp: self.export_dialog.timestamp,
+                    title: (!self.export_dialog.title.trim().is_empty())
+                        .then(|| self.export_dialog.title.trim().to_string()),
+                    scale_bar: self.export_dialog.scale_bar,
+                    graticule: self.export_dialog.graticule,
+                    clear_color: palette.canvas_clear_wgpu(),
+                    dark_theme: self.applied_dark,
+                };
+                let cancel = CancelToken::new();
+                let (tx, rx) = mpsc::channel();
+                spawn_export_job(req, cancel.clone(), tx);
+                self.export_dialog.job = Some(ExportJob {
+                    rx,
+                    cancel,
+                    done: 0,
+                    total,
+                    eta_s: 0.0,
+                });
+            }
+        }
     }
 }

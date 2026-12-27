@@ -2,14 +2,14 @@
 
 This project ships two binaries with one shared engine (`d3d-core` + `d3d-render`):
 
-- `d3dview` — GUI (eframe/egui + wgpu; fixed collapsible panels)
+- `d3dview` — GUI (eframe/egui + wgpu; fixed collapsible panels, Phase 2 playback/export)
 - `d3d-cli` — headless CLI for agents, CI and scripting (zero GUI dependencies)
 
 No display is needed for `d3d-cli`. Use `--backend cpu` when no hardware GPU is available
 (software Vulkan via llvmpipe/lavapipe; on CI `mesa-vulkan-drivers` provides it).
-For `render` (and `self-check` adapter selection), `--backend cpu` requires a Cpu adapter and
-exits `6` if none is found — it never silently uses a hardware GPU. (`adapters` just lists all
-adapters for the selected backend(s); an unknown `--backend` also exits `6`.)
+For `render`/`animate` (and `self-check` adapter selection), `--backend cpu` requires a Cpu
+adapter and exits `6` if none is found — it never silently uses a hardware GPU. (`adapters`
+just lists all adapters for the selected backend(s); an unknown `--backend` also exits `6`.)
 
 ## Quick agent recipes
 
@@ -19,66 +19,138 @@ d3d-cli --describe --json
 d3d-cli --json self-check
 d3d-cli --json adapters                     # lists all adapters; Cpu = software fallback
 
-# 2. Inspect a grid without loading the full mesh (~20 ms on 99 MB)
+# 2. Inspect a grid/map without loading the full mesh (~20 ms on 99 MB)
 d3d-cli --json --no-timing inspect grid_net.nc | jq '{counts,crs,bbox,data_variables}'
 d3d-cli --json --no-timing inspect grid_net.nc --all-vars   # include Aux/Index/GridMapping
 
-# 3. Statistics
+# 3. Time axis and variables (*_map.nc, *_his.nc, static grids; metadata only, no GPU)
+d3d-cli --json --no-timing times grid_map.nc | jq '{time, time_variables, variables}'
+d3d-cli --json --no-timing times FlowFM_his.nc | jq '{note, time, time_variables}'
+
+# 4. Statistics
 d3d-cli --json stats grid_net.nc --var z
 d3d-cli --json stats grid_net.nc --var area          # geodesic WGS84 face areas (m2)
 d3d-cli --json stats grid_net.nc --var edge_length
 
-# 4. Validate (exit 7 with --strict if issues)
+# 5. Validate (exit 7 with --strict if issues)
 d3d-cli --json validate grid_net.nc
 d3d-cli --json validate grid_net.nc --strict
 
-# 5. CPU spatial queries (no GPU)
+# 6. CPU spatial queries (no GPU)
 d3d-cli --json query grid_net.nc --lon 90.0 --lat 21.0
 d3d-cli --json query grid_net.nc --points "[[90.0,21.0],[90.1,21.1]]"
 d3d-cli --json query grid_net.nc --face 1234
 d3d-cli --json query grid_net.nc --node 0
 
-# 6. Deterministic headless render (same renderer/overlays as GUI screenshots)
+# 7. Deterministic headless render (same renderer/overlays as GUI screenshots)
 d3d-cli --json --backend cpu render grid_net.nc -o out.png --width 1280 --height 800 \
   --colormap bathymetry --stretch linear --colorbar
 
-# 7. Build a workspace for the GUI / reuse in CLI render
+# 8. Time-slice render (*_map.nc; --time is 0-based index or ISO-8601 UTC timestamp)
+d3d-cli --json --backend cpu render grid_map.nc -o t0.png --width 1280 --height 800
+d3d-cli --json --backend cpu render grid_map.nc -o t2.png --time 2 --var mesh2d_s1
+d3d-cli --json --backend cpu render grid_map.nc -o t_iso.png --time 2025-07-15T02:30:00Z --colorbar
+
+# 9. Deterministic animation (MP4/WebM/GIF or PNG sequence; falls back to PNG if ffmpeg missing)
+d3d-cli --json --backend cpu animate grid_map.nc -o anim.mp4 --width 1280 --height 720 \
+  --fps 15 --time-range 0:9 --stride 1 --var mesh2d_s1 --colorbar
+d3d-cli --json --backend cpu animate grid_map.nc -o frames/ --format png \
+  --time-range 0:4 --stride 2 --progress-jsonl
+
+# 10. Build a workspace for the GUI / reuse in CLI render/animate
 d3d-cli --json workspace create model.d3dv.json
 d3d-cli --json workspace add-layer model.d3dv.json --id bathy --source grid_net.nc \
   --kind mesh_fill --scalar z
+d3d-cli --json workspace add-layer model.d3dv.json --id coast --source coast.ldb --kind polyline
+d3d-cli --json workspace add-layer model.d3dv.json --id geo --source basin.geojson --kind polyline
+d3d-cli --json workspace set-style model.d3dv.json --id bathy --clip false --show-nan-swatch false
 d3d-cli --json workspace validate model.d3dv.json
 d3d-cli --json render model.d3dv.json -o model.png
+d3d-cli --json animate model.d3dv.json -o model_anim --format png --time-range 0:2
 
-# 8. Batch many ops with a single file load
+# 11. Batch many ops with a single file load (inspect/stats/validate/query/render)
+# render ops also accept "time" (string idx/ISO) and "var"
 d3d-cli --json batch script.json      # or: cat script.json | d3d-cli --json batch -
 ```
+
+`.mdu` files and model folders are resolved by the GUI (`File → Open model folder… (.mdu)` /
+opening a `.mdu` / dropping a folder), not by `d3d-cli`; for the CLI pass the `*_net.nc` /
+`*_map.nc` and overlays/workspace directly.
 
 ## Contract every agent can rely on
 
 - With `--json`, stdout is **exactly one JSON object** (success or
   `{schema_version, ok:false, error:{code,kind,message}}`) — except `batch`, which prints a
   JSON array of per-op results. Logs/progress never touch stdout.
-- Exit codes: `0` ok, `1` IO/runtime, `2` bad args, `3` missing mesh topology/unsupported
-  (`--time`, unknown `stats` column), `4` CRS mismatch (reserved; no CLI command currently
-  emits it — CRS compatibility is checked in the GUI), `5` missing file/non-NetCDF/corrupt
-  workspace, `6` no adapter/GPU, `7` validation failed (also out-of-range query ids and
-  duplicate/unknown workspace layer ids), `8` timeout/cancelled (`--timeout SECS`, checked at
-  mesh-read checkpoints; `inspect`/`probe`/`workspace` do not watch it).
-- Face/node indices are **0-based**. Face `z` = mean of finite corner z; `null` if none.
+- Exit codes: `0` ok, `1` IO/runtime, `2` bad args (clap/parse errors, invalid
+  colormap/stretch/edges/nodes/quality/format/fps, invalid/out-of-range `--time`, unknown or
+  static map `--var`, bad `--time-range`/`--range`), `3` missing mesh topology / unsupported
+  format (valid NetCDF without UGRID mesh, `*_his.nc` render/animate, `render --time`/`--var`
+  on a file without a CF time axis, `animate` on a static/non-map file, unknown `stats`
+  column), `4` CRS mismatch (reserved; no CLI command currently emits it — CRS compatibility
+  is checked in the GUI), `5` missing file/non-NetCDF/corrupt workspace, `6` no adapter/GPU,
+  `7` validation failed (also out-of-range query ids, duplicate/unknown workspace layer ids,
+  workspace with no eligible mesh layer), `8` timeout/cancelled (`--timeout SECS`, checked at
+  mesh-read checkpoints and per animation frame; `inspect`/`probe`/`times`/`workspace` do not
+  watch it; `animate` cancellation removes partial output/temp files).
+- Missing `ffmpeg` (or a required codec) is **not** an error for `animate`: it exits `0` and
+  falls back to a PNG sequence (`format:"png_sequence"`, `used_fallback:true`, `out` = fallback
+  dir, `out_requested` = requested path). Fallback dir is `out.with_extension("frames")` when
+  `out` has an extension (e.g. `anim.mp4` → `anim.frames`), else `out` itself.
+- `times` is metadata-only (no GPU, no timeout watch) and accepts static grids, `*_map.nc`,
+  and `*_his.nc` (no mesh topology → `time` + station `variables`, `mesh_variable:null`,
+  `note`); missing/non-NetCDF files exit `5`.
+- Face/node and timestep indices are **0-based**. Face `z` = mean of finite corner z; `null`
+  if none. `render --time` accepts a timestep index or ISO-8601 UTC timestamp (nearest
+  timestep); `animate --time-range a:b` is inclusive with 0-based index or ISO-8601 UTC
+  endpoints (timestamps containing `:` work; `a..b` and `a,b` are accepted aliases).
 - Deterministic render: same args + same backend/adapter → identical PNG bytes
-  (`pixel_hash` is FNV-1a 64 of RGBA). Cross-adapter comparisons should use tolerance.
+  (`pixel_hash` is FNV-1a 64 of RGBA). `animate` reports `hash` FNV-1a 64 over RGBA frames
+  (`hash_kind:"fnv1a64_rgba_frames"`): same args/backend/adapter → identical frame pixels and
+  hash across MP4/WebM/GIF/PNG sequence; container bytes differ. Cross-adapter comparisons
+  should use tolerance.
 - Inputs are opened read-only; never modified. Workspace writes are atomic.
 - `validate` non-strict always exits `0` (`report.valid`/`report.issues`); `--strict` exits `7`
   when invalid. `workspace validate` also always exits `0` and reports `valid:false` for
   invalid/missing/corrupt workspaces (`list`/`inspect`/layer edits exit `5` on those).
 - `render` defaults: `1280x800`, `bathymetry`, `linear`, `auto` quality/edges/nodes; `--fit` is
-  the default view; `--theme` is echoed in `style.theme` but not applied in Phase 1; `--layers
-  id1,id2` filters workspace layers; `--time` exits `3` (Phase 2).
+  the default view; `--theme` is echoed in `style.theme` but not applied; `--layers`
+  id1,id2 filters workspace layers; on `*_map.nc` timestep `0` and the default time-varying
+  variable render automatically unless `--time`/`--var` are given; `--time`/`--var` on static
+  grids exit `3`; time slices use a locked global p2–p98 range reported in `time.locked_range`
+  unless `--range`, a workspace range, or `--auto-percentile lo,hi` overrides/opts out
+  (`--auto-percentile` computes the requested percentile range per slice and reports
+  `locked_range:null`).
+- `animate` defaults: `1280x800`, `fps 10`, `crf 23`, `stride 1`, colormap `bathymetry`,
+  locked global p2–p98 range; default overlay title is `"{var} — {file}"` unless `--title` or
+  the workspace title is set; `--auto-percentile` switches to per-frame range only when no
+  explicit `--range`/workspace range is set; PNG sequence writes `frame_0001.png`, … (1-based);
+  `--progress-jsonl` writes per-frame JSON progress lines to stderr (`{type:"progress",frame,
+  total,time_index,iso,elapsed_s,eta_s}`).
+- Workspace `polyline` (alias `pli`) layers accept `.pli`, `.ldb` (land boundary) and
+  `.geojson` overlay sources; the GUI draws `.ldb`/GeoJSON vectors (polygons as outlines,
+  points as markers); `d3d-cli render`/`animate` skip polyline layers for mesh selection and
+  do not draw them. `workspace set-style` supports `--clip true|false` and
+  `--show-nan-swatch true|false` (both default `true`).
 - `--no-timing` removes the non-deterministic `timing` field from `inspect`/`stats`/`render`
-  (and batch results).
+  (and batch results); `animate` always reports `elapsed_ms`.
 - `--describe --json` is the authoritative machine-readable command/schema reference (also
   printed when no command is given).
 - `d3d-cli` never opens a window/surface; no `DISPLAY`/`WAYLAND_DISPLAY` needed.
+
+## Phase 2 fixtures and real data
+
+- `crates/d3d-core/tests/fixtures/phase2/`:
+  - `tiny_map.nc` — NETCDF4 map file, 10 hourly steps; `mesh2d_node_s1` (node),
+    `mesh2d_s1` (face), `mesh2d_ucx` (edge), plus static `mesh2d_flowelem_bl`/`mesh2d_node_z`.
+  - `tiny_map_nc3.nc` — NETCDF3_CLASSIC equivalent of the same map file.
+  - `tiny_his.nc` — no UGRID mesh (station/history); `waterlevel` over 10 half-hour steps;
+    `times` works, `render`/`animate` exit `3`.
+- Static grid fixture: `crates/d3d-cli/tests/fixtures/tiny_grid.nc` (no CF time axis;
+  `render --time`/`--var` and `animate` exit `3`).
+- Real thesis data under `/mnt/Job/Extra/002 - Research - focus/003 - MSc_Thesis` (override
+  with `D3D_THESIS_DATA`; read-only) contains `FlowFM.mdu` files, `.ldb`/`.geojson` overlays,
+  and nested `output/FlowFM_his.nc` (e.g. 2161 steps, 44 station variables). Never modify it.
 
 ## Development rules for agents
 

@@ -339,10 +339,24 @@ pub fn inspect_map_file(path: &Path) -> Result<MapFileSummary, D3dError> {
             time_dim: Some(time_dim),
         });
     }
-    // Sort: time-varying first (FM order preserved otherwise by name).
+    // Sort: time-varying first, preferring the primary face water-level variable
+    // (`mesh2d_s1`), then face/node/edge, then by name. GUI/CLI default selection matches.
+    fn var_rank(v: &MapVarInfo) -> u8 {
+        if v.name == "mesh2d_s1" {
+            0
+        } else {
+            match v.location.as_str() {
+                "face" => 1,
+                "node" => 2,
+                "edge" => 3,
+                _ => 4,
+            }
+        }
+    }
     variables.sort_by(|a, b| {
         b.is_time_varying
             .cmp(&a.is_time_varying)
+            .then_with(|| var_rank(a).cmp(&var_rank(b)))
             .then_with(|| a.name.cmp(&b.name))
     });
     // Counts + bbox (metadata-only node coords).

@@ -3,10 +3,16 @@
 mod about;
 mod app;
 mod canvas;
+mod export_dialog;
+mod export_worker;
 mod icons;
 mod layout;
+mod mdu;
 mod panels;
+mod series;
 mod theme;
+mod time_bar;
+mod time_state;
 mod ui_state;
 mod workspace_mgr;
 
@@ -147,7 +153,7 @@ fn main() {
 fn print_usage() {
     println!(
         "\
-d3dview — Fast Delft3D UGRID / D-Flow FM grid viewer (Phase 1)
+d3dview — Fast Delft3D UGRID / D-Flow FM grid & map viewer (Phase 2)
 
 Usage: d3dview [OPTIONS] [FILE]...
 

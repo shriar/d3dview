@@ -7,10 +7,13 @@ output share the same renderer and overlay code.
 
 ![d3dview — multi-layer workspace with scalar bathymetry, colorbar and Inspector](docs/screenshots/overview.png)
 
-> Phase 1 target: **Linux only** for now (Windows port deferred to `task122`).
-> Phase 1 scope: FM UGRID `*_net.nc` (NETCDF3_CLASSIC + NETCDF4/HDF5) + `.pli` overlays.
+> Phase 2 target: **Linux only** for now (Windows port deferred to `task122`).
+> Scope: FM UGRID `*_net.nc` / time-varying `*_map.nc` (NETCDF3_CLASSIC + NETCDF4/HDF5),
+> `.pli` / `.ldb` / `.geojson` overlays, `.mdu` / model folders, and `.d3dv.json` workspaces.
 
-## Features (Phase 1)
+## Features
+
+### Phase 1
 
 - **Fast tiled renderer** — sparse occupancy tiles, BVH culling, per-tile edge/node LOD,
   premultiplied preview raster, adaptive quality governor, progressive GPU upload, LRU
@@ -23,8 +26,9 @@ output share the same renderer and overlay code.
   file-grouped Layers tree (visibility, reorder via right-click Move up/Move down, duplicate,
   remove, **zoom to any layer** via row button / double-click / right-click / Inspector),
   Variables browser (derived layers, hidden index/aux vars), Inspector bound to the active
-  layer, metadata-only undo/redo (`Ctrl+Z` / `Ctrl+Shift+Z`), single-CRS enforcement with
-  clear refusal.
+  layer, metadata-only undo/redo (`Ctrl+Z` / `Ctrl+Shift+Z`), single workspace CRS with
+  built-in reprojection for EPSG:4326/3857/UTM grids and overlays (unsupported CRS pairs are
+  refused clearly).
 - **Map tools** — hover tooltip (lon/lat, z, face id, nearest node), click face selection
   + outline (`Esc` clears), dynamic UTM / decimal-degrees coordinate readout, view history
   (`Alt+←/→`), graticule, scale bar, animated zoom-to-fit, zoom box (`Shift+drag`).
@@ -42,20 +46,49 @@ output share the same renderer and overlay code.
   no display needed (`--backend cpu` strictly requires llvmpipe/lavapipe), workspaces and
   single-load `batch` for agents and CI.
 
+### Phase 2
+
+- **Map-file playback & time bar** — opens time-varying `*_map.nc` with CF time axes; the
+  bottom time bar provides transport (start/step/play/end), loop mode (`Once` / `Loop` /
+  `Ping-pong`), speed presets (`0.25×`–`4×`), trim `in`/`out`, ISO UTC timestamp + `[i/N]` and
+  active variable, a timeline with cached-slice ticks, `Lerp` interpolation (`Interpolated`
+  badge), `Per-frame range` toggle (default locked global p2–p98 range) and `Export…`; time
+  slices are cached (LRU) with directional prefetch and time-varying variables can be added
+  from the Variables browser.
+- **Model folders & vector overlays** — `File → Open model folder… (.mdu)` (or opening a
+  `.mdu` / dropping a folder) queues the `.mdu` `NetFile` mesh (or `*_map.nc` output fallback),
+  `.ext` boundary `locationFile`/`FILENAME` overlays and sibling `.pli`/`.ldb`/`.geojson`
+  files; `.ldb` land boundaries and GeoJSON vectors (`Point`, `MultiPoint`, `LineString`,
+  `MultiLineString`, `Polygon`, `MultiPolygon`, `GeometryCollection`; polygon rings drawn as
+  outlines, holes preserved) load as overlay layers.
+- **Point time series** — clicking a cell on an active time-varying map layer plots that
+  variable's series for the clicked face/node in the right panel's Statistics tab (min/max,
+  NaN/dry breaks, current playhead marker + value; for the active time-varying layer's scalar
+  variable).
+- **Animation export** — the time bar `Export…` dialog renders deterministic frames off the
+  UI thread to MP4 (H.264), WebM (VP9), GIF (via ffmpeg) or a PNG sequence (always available;
+  auto-selected when ffmpeg is missing); range/stride/FPS/resolution/CRF/title; ffmpeg is
+  probed on open; progress/ETA, cancel, and cleanup of partial output.
+- **Headless CLI Phase 2** — `times` (CF time axis + variables for map/his/static NetCDF),
+  `render --time <idx|ISO> --var <name>` (locked global p2–p98 range, node-slice preview
+  bypass), `animate` (MP4/WebM/GIF/PNG sequence, locked or per-frame range, colorbar/
+  scale-bar/graticule/title burn-in, progress JSONL, timeout cancel, PNG fallback when ffmpeg
+  is missing), and workspace `set-style --clip/--show-nan-swatch`.
+
 ## Binaries
 
 | Binary | Purpose |
 |---|---|
 | `d3dview` | Desktop GUI (eframe/egui 0.38 + wgpu 30) |
-| `d3d-cli` | Headless agent/CI CLI: `inspect` `stats` `validate` `query` `render` `workspace` `batch` `adapters` `self-check` `probe` `describe` |
+| `d3d-cli` | Headless agent/CI CLI: `inspect` `times` `stats` `validate` `query` `render` `animate` `workspace` `batch` `adapters` `self-check` `probe` `describe` |
 
 ## Workspace crates
 
 | Crate | Role |
 |---|---|
-| `crates/d3d-core` | GUI-free, wgpu-free: UGRID/PLI readers, canonical `Mesh`, CRS, geodesic metrics (WGS84 via `geographiclib-rs`), Web Mercator helpers, derived scalars (node z / face area / edge length), stats, CPU spatial query index, workspace types/ops, logging + crash hook, embedded Inter font |
-| `crates/d3d-render` | Window-free, egui-free wgpu renderer: sparse occupancy tiles + BVH, per-tile edge/node LOD, premultiplied preview raster, scalar LUT colormaps + stretch, colorbar/overlay text with its own glyph layer, `RG32Uint` picking, f64 camera, quality governor, `render_layers_to_image` / `render_to_image` |
-| `crates/d3d-app` | GUI `d3dview`: theme/light+dark, persisted layout (`schema_version:1`), panels, welcome screen, toasts, shortcuts, perf HUD, workspace manager |
+| `crates/d3d-core` | GUI-free, wgpu-free: UGRID/PLI/`.ldb`/GeoJSON readers, CF time-axis parser, map/his metadata + time-slice/series readers, canonical `Mesh`, CRS, basic CRS transforms (`EPSG:4326`/`3857`/UTM `326xx`/`327xx`), geodesic metrics (WGS84 via `geographiclib-rs`), Web Mercator helpers, derived scalars (node z / face area / edge length), animation encoder engine (ffmpeg MP4/WebM/GIF + PNG fallback), stats, CPU spatial query index, workspace types/ops, logging + crash hook, embedded Inter font |
+| `crates/d3d-render` | Window-free, egui-free wgpu renderer: sparse occupancy tiles + BVH, per-tile edge/node LOD, premultiplied preview raster, scalar LUT colormaps + stretch, vector overlay resources (lines/polygons/points), colorbar/overlay text with its own glyph layer, `RG32Uint` picking, f64 camera, quality governor, `render_layers_to_image` / `render_to_image` |
+| `crates/d3d-app` | GUI `d3dview`: theme/light+dark, persisted layout (`schema_version:1`), panels, welcome screen, toasts, shortcuts, perf HUD, workspace manager, `.mdu`/model-folder loader, time bar/playback cache, point series card, animation export dialog/worker |
 | `crates/d3d-cli` | Headless CLI `d3d-cli` (clap) |
 
 Dependency direction: `d3d-core` ← `d3d-render` ← `d3d-cli`; `d3d-app` = core + render + egui/eframe.
@@ -79,6 +112,8 @@ GUI:
 
 ```bash
 ./target/release/d3dview path/to/grid_net.nc      # or open via button / drag-drop / Ctrl+O
+./target/release/d3dview path/to/FlowFM_map.nc    # time-varying map (time bar + playback)
+./target/release/d3dview path/to/FlowFM.mdu       # .mdu / model folder discovery
 ./target/release/d3dview model.d3dv.json          # open a workspace
 ./target/release/d3dview --quality fast --backend cpu path/to/grid_net.nc
 ./target/release/d3dview --help                   # CLI options, examples, exit codes
@@ -97,10 +132,15 @@ Headless CLI (no display; works via software Vulkan with `--backend cpu`):
 
 ```bash
 ./target/release/d3d-cli --json --no-timing inspect path/to/grid_net.nc
+./target/release/d3d-cli --json --no-timing times path/to/FlowFM_map.nc
 ./target/release/d3d-cli --json stats path/to/grid_net.nc --var z
 ./target/release/d3d-cli --json query path/to/grid_net.nc --lon 90.0 --lat 21.0
 ./target/release/d3d-cli --json --backend cpu render path/to/grid_net.nc -o out.png \
   --width 1280 --height 800 --colormap bathymetry --stretch linear --colorbar
+./target/release/d3d-cli --json --backend cpu render path/to/FlowFM_map.nc -o t0.png \
+  --width 1280 --height 800 --time 0 --var mesh2d_s1
+./target/release/d3d-cli --json --backend cpu animate path/to/FlowFM_map.nc -o anim.mp4 \
+  --width 1280 --height 720 --fps 15 --time-range 0:9
 ./target/release/d3d-cli --describe --json
 ```
 
@@ -117,6 +157,10 @@ Full CLI contract, exit codes, workspace/batch recipes: [`docs/cli.md`](docs/cli
 | `F` | Zoom to fit |
 | `Shift+drag` | Zoom box |
 | `Alt+←` / `Alt+→` | View history Back / Forward |
+| `Space` | Play / Pause (time-varying layer active) |
+| `←` / `→` | Step −1 / +1 timestep (time-varying layer active) |
+| `Home` / `End` | Jump to start / end timestep (time-varying layer active) |
+| `Shift+L` | Cycle loop mode `Once` / `Loop` / `Ping-pong` (`L` stays Layers) |
 | `L` | Toggle Layers / Variables panel |
 | `P` | Toggle Inspector / Statistics panel |
 | `Tab` | Canvas-only mode |
@@ -127,8 +171,8 @@ Full CLI contract, exit codes, workspace/batch recipes: [`docs/cli.md`](docs/cli
 | `Inspector` | Zoom to layer (active layer) |
 
 Single-key shortcuts (`L`, `P`, `F`, `Tab`, `?`) are ignored while typing or while a dialog is
-open. The in-app shortcut sheet also lists Phase 2 reserved keys (`Space`, `←/→`, `Home/End`,
-`Shift+L`).
+open. The playback shortcuts (`Space`, `←/→`, `Home/End`, `Shift+L`) require an active
+time-varying map layer and playback focus (canvas or time bar); `L` alone remains Layers.
 
 ## Screenshots
 
@@ -138,23 +182,43 @@ open. The in-app shortcut sheet also lists Phase 2 reserved keys (`Space`, `←/
 
 ## Supported input
 
-- D-Flow FM UGRID NetCDF grids: `*_net.nc` in **NETCDF4/HDF5** and **NETCDF3_CLASSIC**;
-  attribute-driven discovery (`cf_role=mesh_topology`, `face_node_connectivity`,
-  `edge_node_connectivity`, `node_coordinates`), `start_index` 0/1, int32/int64/float64
-  connectivity, `_FillValue`/NaN/-999/-1 handling, mixed triangles/quads/n-gons, missing edge
-  connectivity derived from faces, CRS from grid-mapping attrs / units (EPSG:4326 supported).
-- Delft3D `.pli` polylines (multi-block, CRLF/LF, 2–3 columns) as overlays.
-- `.d3dv.json` workspaces (`schema_version: 1`, shared between GUI and CLI).
-- Out of scope for Phase 1: classic structured `.grd/.enc/.dep`, `*_map.nc` time series and
-  animation recording (Phase 2, `task117`/`task120`), grid editing via MeshKernel (Phase 3, `task118`),
-  Windows port/packaging (`task122`).
+- D-Flow FM UGRID NetCDF grids: `*_net.nc` and time-varying `*_map.nc` in **NETCDF4/HDF5**
+  and **NETCDF3_CLASSIC**; attribute-driven discovery (`cf_role=mesh_topology`,
+  `face_node_connectivity`, `edge_node_connectivity`, `node_coordinates`), `start_index` 0/1,
+  int32/int64/float64 connectivity, `_FillValue`/NaN/-999/-1 handling, mixed
+  triangles/quads/n-gons, missing edge connectivity derived from faces, CRS from
+  grid-mapping attrs / units (EPSG:4326 supported).
+- Map time axes: CF `time` coordinates/units/calendars and time-varying face/node/edge
+  variables (`mesh2d_s1`, `mesh2d_node_s1`, `mesh2d_ucx`, etc.); `d3d-cli times` lists the
+  axis and variables for any map/static file.
+- `*_his.nc` station/history files: `d3d-cli times` parses the CF time axis and lists station
+  variables (no mesh topology; rendering/playback/animation not supported).
+- Delft3D `.pli` polylines (multi-block, CRLF/LF, 2–3 columns), `.ldb` land boundaries and
+  GeoJSON vectors (Point/MultiPoint/LineString/MultiLineString/Polygon/MultiPolygon/
+  GeometryCollection) as overlay layers.
+- Delft3D-FM `.mdu` files and model folders (GUI): resolves `NetFile`, `MapFile`/output map
+  fallback, `.ext` boundary `locationFile`/`FILENAME` overlays and nearby `.pli`/`.ldb`/
+  `.geojson` files.
+- `.d3dv.json` workspaces (`schema_version: 1`, shared between GUI and CLI; layers include
+  style `clip`/`show_nan_swatch` and optional time-layer metadata).
+- Out of scope: classic structured `.grd/.enc/.dep`, grid editing via MeshKernel (Phase 3,
+  `task118`), Windows port/packaging (`task122`).
 
-## Known limits (v0.1.0)
+## Known limits (Phase 2)
 
 - Linux desktop only (Wayland; X11/XWayland works). Windows deferred to `task122`.
-- One CRS per workspace in Phase 1; adding a file with a different CRS is refused with a
-  clear message (reprojection is Phase 2).
-- Static grids only: `*_map.nc` time slicing / playback / animation are Phase 2.
+- CRS handling: built-in reprojection supports `EPSG:4326` (WGS84 lon/lat), `EPSG:3857`
+  (Web Mercator) and UTM `EPSG:326xx`/`327xx` (WGS84). Adding a mesh/overlay in one of these
+  CRSs to a workspace in another supported CRS reprojects it into the workspace CRS; arbitrary
+  EPSG codes are not supported and are refused with a clear message.
+- `*_his.nc` station plots are not available in the GUI: `*_his.nc` has no UGRID mesh
+  topology (only `d3d-cli times` reads its time axis/variables; `render`/`animate` exit `3`).
+  The GUI point time-series card plots only the active time-varying map layer's scalar
+  variable for a clicked cell (face variables use the face; node variables use the first node
+  of the clicked face; edge time layers have no point series), not multiple variables at once.
+- Animation export formats MP4/WebM/GIF require `ffmpeg` with libx264/libvpx-vp9/gif; the GUI
+  falls back to PNG sequence (CLI `animate` also falls back to PNG sequence with
+  `used_fallback:true`). GeoJSON polygons render as outlines (not filled).
 - Layer reorder uses right-click **Move up / Move down**; pointer drag-reorder is deferred for
   v0.1.0. Other accepted v0.1.0 polish gaps (see `docs/ux-checklist.md`): panel collapse
   animation, canvas north arrow, metadata preview shimmer, tabular numerals, reduced-motion
@@ -165,7 +229,9 @@ open. The in-app shortcut sheet also lists Phase 2 reserved keys (`Space`, `←/
   suppressed). The GUI loads the layer with all-NaN z, showing the NaN/missing swatch and
   reporting 71706 missing values in Statistics.
 - Deterministic render bytes are guaranteed on the same adapter; cross-adapter comparisons
-  should use visual/perceptual tolerance.
+  should use visual/perceptual tolerance. `animate` frame hashes are identical across
+  MP4/WebM/GIF/PNG sequence for the same args/backend/adapter, while encoded container bytes
+  differ.
 
 ## Docs
 

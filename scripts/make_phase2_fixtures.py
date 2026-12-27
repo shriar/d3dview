@@ -179,7 +179,84 @@ def write_his() -> None:
     print("wrote", p)
 
 
+def write_utm_grid() -> None:
+    """Projected EPSG:32646 (UTM 46N, metres) copy of the static tiny_grid for mixed-CRS tests."""
+    src = ROOT / "crates/d3d-cli/tests/fixtures/tiny_grid.nc"
+    dst = OUT / "tiny_grid_utm46.nc"
+
+    def lonlat_to_utm46(lon_deg, lat_deg):
+        import math
+        a = 6378137.0
+        f = 1.0 / 298.257223563
+        e2 = f * (2.0 - f)
+        ep2 = e2 / (1.0 - e2)
+        k0 = 0.9996
+        lat = math.radians(lat_deg)
+        lon = math.radians(lon_deg)
+        cm = math.radians(93.0)  # UTM zone 46 central meridian
+        sl, cl, tl = math.sin(lat), math.cos(lat), math.tan(lat)
+        n = a / math.sqrt(1.0 - e2 * sl * sl)
+        t = tl * tl
+        c = ep2 * cl * cl
+        A = cl * (lon - cm)
+        m = a * (
+            (1 - e2 / 4 - 3 * e2**2 / 64 - 5 * e2**3 / 256) * lat
+            - (3 * e2 / 8 + 3 * e2**2 / 32 + 45 * e2**3 / 1024) * math.sin(2 * lat)
+            + (15 * e2**2 / 256 + 45 * e2**3 / 1024) * math.sin(4 * lat)
+            - (35 * e2**3 / 3072) * math.sin(6 * lat)
+        )
+        east = k0 * n * (
+            A + (1 - t + c) * A**3 / 6
+            + (5 - 18 * t + t * t + 72 * c - 58 * ep2) * A**5 / 120
+        ) + 500000.0
+        north = k0 * (
+            m + n * tl * (
+                A * A / 2
+                + (5 - t + 9 * c + 4 * c * c) * A**4 / 24
+                + (61 - 58 * t + t * t + 600 * c - 330 * ep2) * A**6 / 720
+            )
+        )
+        return east, north
+
+    with Dataset(src) as a:
+        xs = a.variables["mesh2d_node_x"][:]
+        ys = a.variables["mesh2d_node_y"][:]
+        pairs = [lonlat_to_utm46(float(x), float(y)) for x, y in zip(xs, ys)]
+        ux = np.array([p[0] for p in pairs])
+        uy = np.array([p[1] for p in pairs])
+        with Dataset(dst, "w", format="NETCDF4") as b:
+            for name, dim in a.dimensions.items():
+                b.createDimension(name, None if dim.isunlimited() else len(dim))
+            for name, var in a.variables.items():
+                fill = var.getncattr("_FillValue") if "_FillValue" in var.ncattrs() else None
+                fillv = None if fill is None else fill
+                nv = b.createVariable(name, var.datatype, var.dimensions, fill_value=fillv)
+                for att in var.ncattrs():
+                    if att == "_FillValue":
+                        continue
+                    setattr(nv, att, var.getncattr(att))
+                if name == "mesh2d_node_x":
+                    nv.units = "m"
+                    if "standard_name" in nv.ncattrs():
+                        del nv.standard_name
+                    nv.long_name = "UTM 46N easting"
+                    nv[:] = np.asarray(ux, dtype=np.float64)
+                elif name == "mesh2d_node_y":
+                    nv.units = "m"
+                    if "standard_name" in nv.ncattrs():
+                        del nv.standard_name
+                    nv.long_name = "UTM 46N northing"
+                    nv[:] = np.asarray(uy, dtype=np.float64)
+                elif name == "mesh2d_crs":
+                    nv.epsg = np.int32(32646)
+                    nv.grid_mapping_name = "transverse_mercator"
+                else:
+                    nv[:] = var[:]
+    print("wrote", dst)
+
+
 if __name__ == "__main__":
     write_map("tiny_map.nc", "NETCDF4")
     write_map("tiny_map_nc3.nc", "NETCDF3_CLASSIC")
     write_his()
+    write_utm_grid()

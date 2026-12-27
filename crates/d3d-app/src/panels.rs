@@ -10,15 +10,18 @@ use eframe::egui::{
 
 use crate::icons::{Icon, close_button, icon_button, small_icon_button};
 use crate::layout::{LeftTab, RightTab, SecondaryCrsReadout, UiLayoutState};
+use crate::series::{PointSeries, show_point_series_card};
 use crate::theme::{Palette, ThemeMode, UiScale, spacing};
 use crate::ui_state::{AppLog, ErrorDialog, LogLevel, MAX_VISIBLE_TOASTS, ToastAction, ToastQueue};
 use crate::workspace_mgr::{SourceData, WorkspaceState};
 
 pub enum ShellAction {
     OpenFiles,
+    OpenModelFolder,
     OpenWorkspace,
     SaveWorkspace,
     ExportScreenshot,
+    OpenExportDialog,
     FitWorkspace,
     ZoomBoxToggle,
     HistoryBack,
@@ -50,13 +53,28 @@ pub enum ShellAction {
     RequestRedraw,
     // M4a layer actions
     SelectLayer(String),
-    ToggleLayerVisible { id: String, shift: bool },
-    ToggleGroupVisible { source_key: String },
-    MoveLayer { id: String, delta: isize },
+    ToggleLayerVisible {
+        id: String,
+        shift: bool,
+    },
+    ToggleGroupVisible {
+        source_key: String,
+    },
+    MoveLayer {
+        id: String,
+        delta: isize,
+    },
     ZoomToLayer(String),
     DuplicateLayer(String),
     RemoveLayer(String),
-    AddDerivedLayer { source_key: String, scalar: String },
+    AddDerivedLayer {
+        source_key: String,
+        scalar: String,
+    },
+    AddTimeLayer {
+        source_key: String,
+        var_name: String,
+    },
     LocateMissing(String),
     DropMissing(String),
     // M3/M4a Inspector style actions (bound to active layer)
@@ -138,6 +156,10 @@ pub fn show_toolbar(
                         actions.push(ShellAction::OpenFiles);
                         ui.close();
                     }
+                    if ui.button("Open model folder… (.mdu)").clicked() {
+                        actions.push(ShellAction::OpenModelFolder);
+                        ui.close();
+                    }
                     if ui.button("Open workspace… (.d3dv.json)").clicked() {
                         actions.push(ShellAction::OpenWorkspace);
                         ui.close();
@@ -148,6 +170,10 @@ pub fn show_toolbar(
                     }
                     if ui.button("Export screenshot PNG… (Ctrl+Shift+S)").clicked() {
                         actions.push(ShellAction::ExportScreenshot);
+                        ui.close();
+                    }
+                    if ui.button("Export animation…").clicked() {
+                        actions.push(ShellAction::OpenExportDialog);
                         ui.close();
                     }
                     ui.separator();
@@ -475,10 +501,19 @@ pub fn show_left_panel(
                                 let is_active = ws.active_layer_id.as_deref() == Some(lid.as_str());
                                 let mut vis = layer.visible;
                                 let kind_tag = match layer.kind {
-                                    LayerKind::MeshFill => "fill",
+                                    LayerKind::MeshFill => {
+                                        if layer.time_axis.is_some() {
+                                            "time"
+                                        } else {
+                                            "fill"
+                                        }
+                                    }
                                     LayerKind::MeshEdges => "edge",
                                     LayerKind::MeshNodes => "node",
-                                    LayerKind::Polyline => "pli",
+                                    LayerKind::Polyline => match ws.sources.get(&layer.source).map(|s| &s.data) {
+                                        Some(SourceData::Overlay { kind_tag, .. }) => kind_tag,
+                                        _ => "pli",
+                                    },
                                 };
                                 let row_frame = Frame::NONE
                                     .fill(if is_active {
@@ -593,12 +628,53 @@ pub fn show_left_panel(
                                 continue;
                             };
                             let SourceData::Mesh {
-                                info, node_z_f32, ..
+                                info,
+                                map_summary,
+                                node_z_f32,
+                                ..
                             } = &src.data
                             else {
                                 continue;
                             };
                             ui.collapsing(&src.display_name, |ui| {
+                                if let Some(ms) = map_summary.as_ref() {
+                                    let tvars: Vec<_> = ms
+                                        .variables
+                                        .iter()
+                                        .filter(|v| v.is_time_varying)
+                                        .collect();
+                                    if !tvars.is_empty() {
+                                        let nt = ms.time.as_ref().map(|t| t.len()).unwrap_or(0);
+                                        ui.label(
+                                            RichText::new(format!("Time-varying ({nt} steps)"))
+                                                .size(11.0)
+                                                .color(palette.accent_primary),
+                                        );
+                                        for v in tvars {
+                                            ui.horizontal(|ui| {
+                                                let u = if v.units.is_empty() {
+                                                    String::new()
+                                                } else {
+                                                    format!(", {}", v.units)
+                                                };
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} ({}{u})",
+                                                        v.name, v.location
+                                                    ))
+                                                    .size(12.0),
+                                                );
+                                                if ui.small_button("+ Add").clicked() {
+                                                    actions.push(ShellAction::AddTimeLayer {
+                                                        source_key: key.clone(),
+                                                        var_name: v.name.clone(),
+                                                    });
+                                                }
+                                            });
+                                        }
+                                        ui.separator();
+                                    }
+                                }
                                 ui.label(
                                     RichText::new("Addable layers")
                                         .size(11.0)
@@ -687,6 +763,9 @@ pub fn show_right_panel(
     stats: Option<&MeshStats>,
     stats_loading: bool,
     load_ms: Option<f64>,
+    point_series: Option<&PointSeries>,
+    current_time_idx: usize,
+    n_time_steps: usize,
     actions: &mut Vec<ShellAction>,
 ) {
     let frame = Frame::NONE
@@ -777,11 +856,12 @@ pub fn show_right_panel(
                                     .color(palette.text_secondary),
                             );
                             let cur_s = layer.scalar.as_deref().unwrap_or("");
-                            let cur_label = match cur_s {
-                                "z" | "mesh2d_node_z" => "z (node, m)",
-                                "area" => "area (face, m²)",
-                                "edge_length" => "edge_length (edge, m)",
-                                _ => "Flat / solid",
+                            let cur_label: String = match cur_s {
+                                "" => "Flat / solid".into(),
+                                "z" | "mesh2d_node_z" => "z (node, m)".into(),
+                                "area" => "area (face, m²)".into(),
+                                "edge_length" => "edge_length (edge, m)".into(),
+                                other => format!("{other} (map variable)"),
                             };
                             egui::ComboBox::from_id_salt("scalar_choice")
                                 .selected_text(cur_label)
@@ -1055,6 +1135,14 @@ pub fn show_right_panel(
                             "Total",
                             &format!("{:.2} km²", st.total_face_area_m2 / 1e6),
                         );
+                        ui.add_space(6.0);
+                        show_point_series_card(
+                            ui,
+                            palette,
+                            point_series,
+                            current_time_idx,
+                            n_time_steps,
+                        );
                     });
                 }
             }
@@ -1178,8 +1266,8 @@ pub fn show_log_panel(
         .clamp(spacing::LOG_MIN, spacing::LOG_MAX);
 }
 
-/// Reserved Phase 2 time-bar slot (`task117` / `task120`).
-/// Always hidden (`0 px`) when no time-varying layer is loaded (all of Phase 1).
+/// Reserved Phase 2 time-bar slot (`task117` / `task120`), superseded by `time_bar::show_time_bar`.
+#[allow(dead_code)]
 pub fn show_time_bar_slot(ui: &mut egui::Ui, palette: Palette, has_time_data: bool) {
     if !has_time_data {
         return;
@@ -1630,7 +1718,7 @@ pub fn show_shortcut_sheet(ctx: &egui::Context, palette: Palette, open: &mut boo
             ui.add_space(10.0);
             ui.separator();
             ui.label(
-                RichText::new("Reserved for Phase 2 (time-varying map playback)")
+                RichText::new("Time-varying map playback (Phase 2)")
                     .size(11.5)
                     .color(palette.text_secondary),
             );
@@ -1649,9 +1737,9 @@ pub fn show_shortcut_sheet(ctx: &egui::Context, palette: Palette, open: &mut boo
                             RichText::new(k)
                                 .monospace()
                                 .size(12.0)
-                                .color(palette.text_disabled),
+                                .color(palette.accent_primary),
                         );
-                        ui.label(RichText::new(d).size(12.0).color(palette.text_secondary));
+                        ui.label(RichText::new(d).size(12.0).color(palette.text_primary));
                         ui.end_row();
                     }
                 });

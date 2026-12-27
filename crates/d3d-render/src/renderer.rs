@@ -949,15 +949,18 @@ struct SamplePipelines {
     text: TextRenderer,
 }
 
-/// GPU polyline overlay resource (uploaded once from a `.pli` file).
+/// GPU vector overlay resource (uploaded once from `.pli`, `.ldb`, or `.geojson`).
+/// Supports both `LineList` polylines/polygon rings and optional `PointList` markers.
 pub struct PolylineGpuResource {
     pub origin: [f64; 2],
     pub bounds: TileAabb,
     pub vertex_count: u32,
     pub point_count: usize,
     pub block_count: usize,
+    pub marker_count: u32,
     pub gpu_bytes: usize,
     vb: wgpu::Buffer,
+    points_vb: Option<wgpu::Buffer>,
     ub: wgpu::Buffer,
     tile_bg: wgpu::BindGroup,
 }
@@ -1517,23 +1520,57 @@ impl SceneRenderer {
         pli: &d3d_core::pli::PliFile,
         is_geographic: bool,
     ) -> PolylineGpuResource {
-        let mut bounds = TileAabb::empty();
-        let mut blocks: Vec<Vec<[f64; 2]>> = Vec::with_capacity(pli.polylines.len());
-        let mut point_count = 0usize;
-        for b in &pli.polylines {
-            let mut pts = Vec::with_capacity(b.points.len());
-            for p in &b.points {
-                let xy = if is_geographic {
-                    d3d_core::geo::web_mercator_xy(p[0], p[1])
-                } else {
-                    [p[0], p[1]]
-                };
-                bounds.include(xy[0], xy[1]);
-                pts.push(xy);
-                point_count += 1;
+        let lines: Vec<Vec<[f64; 2]>> = pli
+            .polylines
+            .iter()
+            .map(|b| b.points.iter().map(|p| [p[0], p[1]]).collect())
+            .collect();
+        self.create_overlay_resource(device, &lines, &[], is_geographic)
+    }
+
+    /// Uploads a general vector overlay (lines/polygon rings + point markers) relative to
+    /// its bbox center (`f64` → `f32`) for crisp Web Mercator / projected rendering.
+    pub fn create_overlay_resource(
+        &self,
+        device: &wgpu::Device,
+        polylines: &[Vec<[f64; 2]>],
+        points: &[[f64; 2]],
+        is_geographic: bool,
+    ) -> PolylineGpuResource {
+        let project = |p: [f64; 2]| {
+            if is_geographic {
+                d3d_core::geo::web_mercator_xy(p[0], p[1])
+            } else {
+                p
             }
-            blocks.push(pts);
+        };
+        let mut bounds = TileAabb::empty();
+        let mut blocks: Vec<Vec<[f64; 2]>> = Vec::with_capacity(polylines.len());
+        let mut point_count = 0usize;
+        for b in polylines {
+            let mut pts = Vec::with_capacity(b.len());
+            for &p in b {
+                let xy = project(p);
+                if xy[0].is_finite() && xy[1].is_finite() {
+                    bounds.include(xy[0], xy[1]);
+                    pts.push(xy);
+                    point_count += 1;
+                }
+            }
+            if !pts.is_empty() {
+                blocks.push(pts);
+            }
         }
+        let mut projected_pts: Vec<[f64; 2]> = Vec::with_capacity(points.len());
+        for &p in points {
+            let xy = project(p);
+            if xy[0].is_finite() && xy[1].is_finite() {
+                bounds.include(xy[0], xy[1]);
+                projected_pts.push(xy);
+            }
+        }
+        point_count += projected_pts.len();
+
         if !bounds.is_valid() {
             bounds = TileAabb {
                 min_x: 0.0,
@@ -1550,16 +1587,34 @@ impl SceneRenderer {
                 verts.push([(w[1][0] - origin[0]) as f32, (w[1][1] - origin[1]) as f32]);
             }
         }
+        let line_vert_count = verts.len() as u32;
         if verts.is_empty() {
             verts.push([0.0, 0.0]);
             verts.push([0.0, 0.0]);
         }
-        let gpu_bytes = std::mem::size_of_val(verts.as_slice());
+        let mut gpu_bytes = std::mem::size_of_val(verts.as_slice());
         let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("d3d-pli-vb"),
             contents: bytemuck::cast_slice(&verts),
             usage: wgpu::BufferUsages::VERTEX,
         });
+
+        let (points_vb, marker_count) = if projected_pts.is_empty() {
+            (None, 0u32)
+        } else {
+            let pverts: Vec<[f32; 2]> = projected_pts
+                .iter()
+                .map(|p| [(p[0] - origin[0]) as f32, (p[1] - origin[1]) as f32])
+                .collect();
+            gpu_bytes += std::mem::size_of_val(pverts.as_slice());
+            let pbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("d3d-overlay-pts-vb"),
+                contents: bytemuck::cast_slice(&pverts),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            (Some(pbuf), pverts.len() as u32)
+        };
+
         let ub = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("d3d-pli-ub"),
             contents: bytemuck::bytes_of(&TileUniform {
@@ -1579,15 +1634,13 @@ impl SceneRenderer {
         PolylineGpuResource {
             origin,
             bounds,
-            vertex_count: if point_count >= 2 {
-                verts.len() as u32
-            } else {
-                0
-            },
+            vertex_count: line_vert_count,
             point_count,
-            block_count: pli.polylines.len(),
+            block_count: polylines.len(),
+            marker_count,
             gpu_bytes,
             vb,
+            points_vb,
             ub,
             tile_bg,
         }
@@ -2048,13 +2101,25 @@ impl SceneRenderer {
                     SceneLayerDraw::Polyline {
                         polyline, uniforms, ..
                     } => {
-                        if polyline.vertex_count > 0 && polyline.bounds.intersects(&view_bounds) {
-                            pass.set_pipeline(&pipes.edges_flat);
-                            pass.set_bind_group(0, &uniforms.edge_cam_bg, &[]);
-                            pass.set_bind_group(1, &polyline.tile_bg, &[]);
-                            pass.set_vertex_buffer(0, polyline.vb.slice(..));
-                            pass.draw(0..polyline.vertex_count, 0..1);
-                            stats.lines_submitted += (polyline.vertex_count / 2) as u64;
+                        if polyline.bounds.intersects(&view_bounds) {
+                            if polyline.vertex_count > 0 {
+                                pass.set_pipeline(&pipes.edges_flat);
+                                pass.set_bind_group(0, &uniforms.edge_cam_bg, &[]);
+                                pass.set_bind_group(1, &polyline.tile_bg, &[]);
+                                pass.set_vertex_buffer(0, polyline.vb.slice(..));
+                                pass.draw(0..polyline.vertex_count, 0..1);
+                                stats.lines_submitted += (polyline.vertex_count / 2) as u64;
+                            }
+                            if let Some(pvb) = &polyline.points_vb
+                                && polyline.marker_count > 0
+                            {
+                                pass.set_pipeline(&pipes.nodes_flat);
+                                pass.set_bind_group(0, &uniforms.edge_cam_bg, &[]);
+                                pass.set_bind_group(1, &polyline.tile_bg, &[]);
+                                pass.set_vertex_buffer(0, pvb.slice(..));
+                                pass.draw(0..polyline.marker_count, 0..1);
+                                stats.drew_nodes = true;
+                            }
                         }
                     }
                 }

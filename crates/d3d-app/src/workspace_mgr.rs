@@ -1,18 +1,20 @@
 //! Multi-file GIS workspace manager (`task114` / `task119`):
 //! - Canonical-path source deduplication (`Mesh` + `.pli`)
 //! - Shared `d3d_core::Workspace` metadata-only undo/redo snapshots (zero Mesh/GPU clones)
-//! - Single workspace CRS check (clear refusal for mismatched CRS in Phase 1)
+//! - Workspace CRS check: supported mismatches (EPSG:4326/3857/UTM) are reprojected by the
+//!   loader; unsupported CRS pairs are refused with a clear message.
 //! - Atomic `.d3dv.json` load/save with missing-source detection (`Locate…`)
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use d3d_core::geo::{ScalarLocation, edge_lengths, face_areas, web_mercator_xy};
+use d3d_core::mapfile::MapFileSummary;
 use d3d_core::pli::PliFile;
 use d3d_core::query::MeshQueryIndex;
 use d3d_core::stats::MeshStats;
 use d3d_core::{
-    Crs, DatasetInfo, LayerKind, LayerSpec, Mesh, SCHEMA_VERSION, StyleSpec, Workspace,
+    Crs, DatasetInfo, LayerKind, LayerSpec, Mesh, SCHEMA_VERSION, StyleSpec, TimeAxis, Workspace,
 };
 use d3d_render::{Colormap, TileAabb, smart_default_range};
 
@@ -24,6 +26,7 @@ pub enum SourceData {
     Mesh {
         mesh: Box<Mesh>,
         info: Box<Option<DatasetInfo>>,
+        map_summary: Box<Option<MapFileSummary>>,
         node_z_f32: Option<Vec<f32>>,
         face_area_f32: Option<Vec<f32>>,
         edge_len_f32: Option<Vec<f32>>,
@@ -35,6 +38,16 @@ pub enum SourceData {
         pli: PliFile,
         #[allow(dead_code)]
         is_geographic: bool,
+    },
+    Overlay {
+        #[allow(dead_code)]
+        polylines: Vec<Vec<[f64; 2]>>,
+        #[allow(dead_code)]
+        points: Vec<[f64; 2]>,
+        #[allow(dead_code)]
+        is_geographic: bool,
+        #[allow(dead_code)]
+        kind_tag: &'static str,
     },
 }
 
@@ -105,6 +118,39 @@ impl SourceEntry {
                 }
                 out.is_valid().then_some(out)
             }
+            SourceData::Overlay {
+                polylines,
+                points,
+                is_geographic,
+                ..
+            } => {
+                let mut out = TileAabb::empty();
+                let mut inc = |p: [f64; 2]| {
+                    if !p[0].is_finite() || !p[1].is_finite() {
+                        return;
+                    }
+                    let [x, y] = if *is_geographic {
+                        web_mercator_xy(p[0].clamp(-180.0, 180.0), p[1].clamp(-85.0, 85.0))
+                    } else {
+                        p
+                    };
+                    out = out.union(TileAabb {
+                        min_x: x,
+                        max_x: x,
+                        min_y: y,
+                        max_y: y,
+                    });
+                };
+                for line in polylines {
+                    for &p in line {
+                        inc(p);
+                    }
+                }
+                for &p in points {
+                    inc(p);
+                }
+                out.is_valid().then_some(out)
+            }
         }
     }
 
@@ -164,11 +210,11 @@ pub fn check_crs_compatible(workspace_crs: Option<&Crs>, incoming: &Crs) -> Resu
         (Some(a), Some(b)) => a == b,
         _ => true,
     };
-    if same_kind && same_epsg {
+    if (same_kind && same_epsg) || d3d_core::transform::can_transform(incoming, ws_crs) {
         Ok(())
     } else {
         Err(format!(
-            "CRS mismatch: workspace uses {}, but file uses {}. Phase 1 supports one CRS per workspace (reprojection arrives in Phase 2).",
+            "CRS mismatch: workspace uses {}, but file uses {}. Built-in reprojection supports EPSG:4326, 3857 and UTM 326xx/327xx.",
             ws_crs.label(),
             incoming.label()
         ))
@@ -346,6 +392,86 @@ impl WorkspaceState {
         Some(id)
     }
 
+    pub fn add_overlay_layer(&mut self, source_key: &str, label: &str) -> Option<String> {
+        let display = self.sources.get(source_key)?.display_name.clone();
+        self.snapshot();
+        let id = self.next_layer_id("ovl");
+        let layer = LayerSpec {
+            id: id.clone(),
+            name: format!("{display} ({label})"),
+            source: source_key.to_string(),
+            kind: LayerKind::Polyline,
+            visible: true,
+            style: StyleSpec {
+                opacity: 0.95,
+                edge_width: 1.5,
+                point_size: 3.0,
+                ..Default::default()
+            },
+            scalar: None,
+            time_axis: None,
+        };
+        let _ = self.workspace.add_layer(layer);
+        self.active_layer_id = Some(id.clone());
+        Some(id)
+    }
+
+    pub fn add_time_layer(
+        &mut self,
+        source_key: &str,
+        var_name: &str,
+        location: ScalarLocation,
+        range: Option<(f64, f64)>,
+    ) -> Option<String> {
+        let (display, time_meta) = {
+            let entry = self.sources.get(source_key)?;
+            let SourceData::Mesh { map_summary, .. } = &entry.data else {
+                return None;
+            };
+            let ta = map_summary
+                .as_ref()
+                .as_ref()
+                .and_then(|s| s.time.as_ref())
+                .map(|t| TimeAxis {
+                    values: t.values_secs.clone(),
+                    units: t.units.clone(),
+                    calendar: t.calendar.clone(),
+                });
+            (entry.display_name.clone(), ta)
+        };
+        let (kind, cm) = match location {
+            ScalarLocation::Node => (LayerKind::MeshFill, "bathymetry"),
+            ScalarLocation::Face => (LayerKind::MeshFill, "viridis"),
+            ScalarLocation::Edge => (LayerKind::MeshEdges, "turbo"),
+        };
+        let (rmin, rmax) = range
+            .map(|(a, b)| (Some(a), Some(b)))
+            .unwrap_or((None, None));
+        self.snapshot();
+        let id = self.next_layer_id("time");
+        let layer = LayerSpec {
+            id: id.clone(),
+            name: format!("{display} — {var_name}"),
+            source: source_key.to_string(),
+            kind,
+            visible: true,
+            style: StyleSpec {
+                colormap: cm.to_string(),
+                range_min: rmin,
+                range_max: rmax,
+                opacity: 1.0,
+                edge_width: 1.2,
+                point_size: 2.5,
+                ..Default::default()
+            },
+            scalar: Some(var_name.to_string()),
+            time_axis: time_meta,
+        };
+        let _ = self.workspace.add_layer(layer);
+        self.active_layer_id = Some(id.clone());
+        Some(id)
+    }
+
     pub fn add_derived_layer(&mut self, source_key: &str, scalar_name: &str) -> Option<String> {
         let (kind, cm, label) = match scalar_name {
             "z" | "mesh2d_node_z" => (LayerKind::MeshFill, "bathymetry", "z (node)"),
@@ -496,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn crs_compatibility_refuses_mismatch() {
+    fn crs_compatibility_allows_supported_transforms_and_refuses_unknown() {
         let wgs = Crs::Geographic {
             epsg: Some(4326),
             wkt: None,
@@ -505,8 +631,16 @@ mod tests {
             epsg: Some(32646),
             units: "m".into(),
         };
+        let other = Crs::Projected {
+            epsg: Some(2154),
+            units: "m".into(),
+        };
         assert!(check_crs_compatible(Some(&wgs), &wgs).is_ok());
-        assert!(check_crs_compatible(Some(&wgs), &utm).is_err());
+        // WGS84 <-> UTM 46N is supported by built-in reprojection
+        assert!(check_crs_compatible(Some(&wgs), &utm).is_ok());
+        assert!(check_crs_compatible(Some(&utm), &wgs).is_ok());
+        // Unsupported projected CRS is still refused clearly
+        assert!(check_crs_compatible(Some(&wgs), &other).is_err());
         assert!(check_crs_compatible(None, &utm).is_ok());
     }
 
@@ -609,6 +743,7 @@ mod tests {
             data: SourceData::Mesh {
                 mesh: Box::new(mesh),
                 info: Box::new(None),
+                map_summary: Box::new(None),
                 node_z_f32: None,
                 face_area_f32: None,
                 edge_len_f32: None,

@@ -46,9 +46,11 @@ pub fn show_about_dialog(
                         );
                         ui.add_space(2.0);
                         ui.label(
-                            RichText::new("Fast Delft3D UGRID / D-Flow FM grid viewer — Phase 1")
-                                .size(12.5)
-                                .color(palette.text_secondary),
+                            RichText::new(
+                                "Fast Delft3D UGRID / D-Flow FM grid & map viewer — Phase 2",
+                            )
+                            .size(12.5)
+                            .color(palette.text_secondary),
                         );
                         ui.add_space(10.0);
                         ui.separator();

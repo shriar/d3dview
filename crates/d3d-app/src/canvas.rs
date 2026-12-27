@@ -125,6 +125,19 @@ impl CanvasHost {
         self.polylines.insert(key, res);
     }
 
+    pub fn insert_overlay(
+        &mut self,
+        key: String,
+        polylines: &[Vec<[f64; 2]>],
+        points: &[[f64; 2]],
+        is_geographic: bool,
+    ) {
+        let res =
+            self.scene
+                .create_overlay_resource(&self.device, polylines, points, is_geographic);
+        self.polylines.insert(key, res);
+    }
+
     pub fn ensure_layer_uniforms(&mut self, layer_id: &str) {
         if !self.layer_uniforms.contains_key(layer_id) {
             let u = self.scene.create_layer_uniforms(&self.device);
