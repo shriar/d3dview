@@ -12,6 +12,7 @@ pub mod query;
 pub mod spike_grid;
 pub mod stats;
 pub mod time;
+pub mod transform;
 pub mod types;
 pub mod ugrid;
 pub mod workspace;
