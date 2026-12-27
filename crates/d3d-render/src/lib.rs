@@ -8,6 +8,7 @@ pub mod adapter;
 pub mod camera;
 pub mod colormap;
 pub mod perf;
+pub mod pick;
 pub mod quality;
 pub mod renderer;
 pub mod target;
@@ -24,10 +25,13 @@ pub use colormap::{
     percentile_range, sample_lut, smart_default_range, symmetric_range,
 };
 pub use perf::{PerfResult, run_perf_spike};
+pub use pick::{
+    AsyncPickResult, FacePicker, PICK_FORMAT, PICK_SENTINEL_LAYER, PickHit, PickSubmit,
+};
 pub use quality::{QualityDecision, QualityGovernor};
 pub use renderer::{
-    FrameStats, LayerDrawOptions, MeshGpuResource, ReadbackRing, ScalarRenderOptions, ScalarStyle,
-    SceneRenderer,
+    FrameStats, LayerDrawOptions, LayerGpuUniforms, MeshGpuResource, PolylineGpuResource,
+    ReadbackRing, ScalarRenderOptions, ScalarStyle, SceneLayerDraw, SceneRenderer,
 };
 pub use target::{
     OffscreenTarget, TARGET_FORMAT, readback_rgba, render_only, render_to_png, render_to_rgba,

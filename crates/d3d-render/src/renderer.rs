@@ -342,6 +342,8 @@ struct TileGpu {
     node_scalar_vb: wgpu::Buffer,
     face_scalar_vb: Option<wgpu::Buffer>,
     edge_scalar_vb: Option<wgpu::Buffer>,
+    /// Per-face-corner global face id buffer (`u32`) for `RG32Uint` GPU picking.
+    face_id_vb: Option<wgpu::Buffer>,
     // Global index mappings for fast slice writes.
     local_to_node: Vec<u32>,
     tri_face_ids: Vec<u32>,
@@ -513,6 +515,25 @@ impl MeshGpuResource {
                 )
             };
 
+            let face_id_vb = if td.tri_face_ids.is_empty() {
+                None
+            } else {
+                let mut fids = Vec::with_capacity(td.tri_face_ids.len() * 3);
+                for &fi in &td.tri_face_ids {
+                    fids.push(fi);
+                    fids.push(fi);
+                    fids.push(fi);
+                }
+                bytes += std::mem::size_of_val(fids.as_slice());
+                Some(
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("d3d-tile-face-ids"),
+                        contents: bytemuck::cast_slice(&fids),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+                )
+            };
+
             let edge_scalar_vb = if td.edge_ids.is_empty() {
                 None
             } else {
@@ -564,6 +585,7 @@ impl MeshGpuResource {
                 node_scalar_vb,
                 face_scalar_vb,
                 edge_scalar_vb,
+                face_id_vb,
                 local_to_node: td.local_to_node.clone(),
                 tri_face_ids: td.tri_face_ids.clone(),
                 edge_ids: td.edge_ids.clone(),
@@ -732,6 +754,17 @@ impl MeshGpuResource {
 
     pub fn reset_geom_upload_counter(&mut self) {
         self.geometry_uploads_since_style = 0;
+    }
+
+    pub(crate) fn pick_tile_buffers(
+        &self,
+        _device: &wgpu::Device,
+        tile_idx: usize,
+    ) -> Option<(wgpu::Buffer, wgpu::Buffer, u32, [f64; 2])> {
+        let tile = self.tiles.get(tile_idx)?.as_ref()?;
+        let (fpos, vcount) = tile.face_corner_vb.as_ref()?;
+        let fid = tile.face_id_vb.as_ref()?;
+        Some((fpos.clone(), fid.clone(), *vcount, tile.origin))
     }
 }
 
@@ -1620,7 +1653,8 @@ impl SceneRenderer {
                             Stretch::Symlog => 1u32,
                             Stretch::Power => 2u32,
                         };
-                        let lt = symlog_linthresh(opts.scalar.range_min, opts.scalar.range_max) as f32;
+                        let lt =
+                            symlog_linthresh(opts.scalar.range_min, opts.scalar.range_max) as f32;
                         queue.write_buffer(
                             &uniforms.scalar_buf,
                             0,
@@ -1935,7 +1969,8 @@ impl SceneRenderer {
             if let Some(poly) = highlight_polygon_world
                 && poly.len() >= 3
             {
-                let to_ndc = |x: f32, y: f32| -> [f32; 2] { [x / vw * 2.0 - 1.0, 1.0 - y / vh * 2.0] };
+                let to_ndc =
+                    |x: f32, y: f32| -> [f32; 2] { [x / vw * 2.0 - 1.0, 1.0 - y / vh * 2.0] };
                 let col = if self.dark_theme {
                     [1.0, 0.72, 0.30, 1.0]
                 } else {
@@ -1944,7 +1979,8 @@ impl SceneRenderer {
                 let mut hv = Vec::with_capacity(poly.len() * 2);
                 for i in 0..poly.len() {
                     let a = camera.world_to_screen(poly[i], vw as f64, vh as f64);
-                    let b = camera.world_to_screen(poly[(i + 1) % poly.len()], vw as f64, vh as f64);
+                    let b =
+                        camera.world_to_screen(poly[(i + 1) % poly.len()], vw as f64, vh as f64);
                     hv.push(ScreenVert {
                         pos: to_ndc(a[0] as f32, a[1] as f32),
                         color: col,

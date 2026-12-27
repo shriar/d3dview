@@ -1,7 +1,8 @@
 //! Fixed collapsible panel views, toolbar, status bar, Welcome screen, toasts, and modals
 //! implementing `docs/ux-spec.md` §3–§10 on `egui 0.38.1` (`egui::Panel`).
 
-use d3d_core::Quality;
+use d3d_core::stats::MeshStats;
+use d3d_core::{LayerKind, LayerSpec, Quality, VariableClass};
 use d3d_render::AdapterReport;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2,
@@ -11,13 +12,19 @@ use crate::icons::{Icon, close_button, icon_button};
 use crate::layout::{LeftTab, RightTab, SecondaryCrsReadout, UiLayoutState};
 use crate::theme::{Palette, ThemeMode, UiScale, spacing};
 use crate::ui_state::{AppLog, ErrorDialog, LogLevel, MAX_VISIBLE_TOASTS, ToastAction, ToastQueue};
+use crate::workspace_mgr::{SourceData, WorkspaceState};
 
 pub enum ShellAction {
-    OpenStub,
-    FitStub,
+    OpenFiles,
+    OpenWorkspace,
+    SaveWorkspace,
+    ExportScreenshot,
+    FitWorkspace,
     ZoomBoxToggle,
     HistoryBack,
     HistoryForward,
+    Undo,
+    Redo,
     OpenRecent(String),
     RemoveRecent(String),
     CancelLoad,
@@ -40,31 +47,28 @@ pub enum ShellAction {
     OpenLogPath,
     CloseErrorDialog,
     RequestRedraw,
-    SelectScalar(ScalarChoice),
+    // M4a layer actions
+    SelectLayer(String),
+    ToggleLayerVisible { id: String, shift: bool },
+    ToggleGroupVisible { source_key: String },
+    MoveLayer { id: String, delta: isize },
+    ZoomToLayer(String),
+    DuplicateLayer(String),
+    RemoveLayer(String),
+    AddDerivedLayer { source_key: String, scalar: String },
+    LocateMissing(String),
+    DropMissing(String),
+    // M3/M4a Inspector style actions (bound to active layer)
+    InspectorSnapshot,
+    SetLayerScalar(Option<String>),
+    SetLayerColormap(String),
+    SetLayerStretch(d3d_core::Stretch),
+    SetLayerReverse(bool),
     StyleChanged,
     ResetRange,
     SymmetricRange,
     ZoomInEdges,
     ForceEdgesToggle,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScalarChoice {
-    Flat,
-    NodeZ,
-    FaceArea,
-    EdgeLength,
-}
-
-impl ScalarChoice {
-    pub fn label(self) -> &'static str {
-        match self {
-            ScalarChoice::Flat => "Flat mesh",
-            ScalarChoice::NodeZ => "z (node, m)",
-            ScalarChoice::FaceArea => "area (face, m²)",
-            ScalarChoice::EdgeLength => "edge_length (edge, m)",
-        }
-    }
 }
 
 fn quality_label(q: Quality) -> &'static str {
@@ -89,6 +93,8 @@ pub fn show_toolbar(
     palette: Palette,
     layout: &mut UiLayoutState,
     zoom_box_mode: bool,
+    can_undo: bool,
+    can_redo: bool,
     actions: &mut Vec<ShellAction>,
 ) {
     let frame = Frame::NONE
@@ -101,11 +107,11 @@ pub fn show_toolbar(
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                if icon_button(ui, Icon::Open, false, "Open file or workspace (Ctrl+O)").clicked() {
-                    actions.push(ShellAction::OpenStub);
+                if icon_button(ui, Icon::Open, false, "Open file(s) (Ctrl+O)").clicked() {
+                    actions.push(ShellAction::OpenFiles);
                 }
                 if icon_button(ui, Icon::Fit, false, "Zoom to fit (F)").clicked() {
-                    actions.push(ShellAction::FitStub);
+                    actions.push(ShellAction::FitWorkspace);
                 }
                 if icon_button(
                     ui,
@@ -125,6 +131,40 @@ pub fn show_toolbar(
                     actions.push(ShellAction::HistoryForward);
                 }
                 ui.separator();
+
+                ui.menu_button("File", |ui| {
+                    if ui.button("Open file(s)… (Ctrl+O)").clicked() {
+                        actions.push(ShellAction::OpenFiles);
+                        ui.close();
+                    }
+                    if ui.button("Open workspace… (.d3dv.json)").clicked() {
+                        actions.push(ShellAction::OpenWorkspace);
+                        ui.close();
+                    }
+                    if ui.button("Save workspace (Ctrl+S)").clicked() {
+                        actions.push(ShellAction::SaveWorkspace);
+                        ui.close();
+                    }
+                    if ui.button("Export screenshot PNG… (Ctrl+Shift+S)").clicked() {
+                        actions.push(ShellAction::ExportScreenshot);
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(can_undo, egui::Button::new("Undo (Ctrl+Z)"))
+                        .clicked()
+                    {
+                        actions.push(ShellAction::Undo);
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(can_redo, egui::Button::new("Redo (Ctrl+Shift+Z)"))
+                        .clicked()
+                    {
+                        actions.push(ShellAction::Redo);
+                        ui.close();
+                    }
+                });
 
                 ui.menu_button("View", |ui| {
                     let mut left = layout.show_left;
@@ -271,7 +311,7 @@ fn tab_button(ui: &mut egui::Ui, palette: Palette, selected: bool, label: &str) 
     } else {
         palette.text_secondary
     });
-    let resp = ui.add(
+    ui.add(
         egui::Button::new(text)
             .fill(if selected {
                 palette.bg_selected
@@ -284,15 +324,15 @@ fn tab_button(ui: &mut egui::Ui, palette: Palette, selected: bool, label: &str) 
                 Stroke::NONE
             })
             .corner_radius(CornerRadius::same(spacing::RADIUS_SM)),
-    );
-    resp.clicked()
+    )
+    .clicked()
 }
 
 pub fn show_left_panel(
     ui: &mut egui::Ui,
     palette: Palette,
     layout: &mut UiLayoutState,
-    open_files: &[String],
+    ws: &mut WorkspaceState,
     actions: &mut Vec<ShellAction>,
 ) {
     let frame = Frame::NONE
@@ -327,48 +367,289 @@ pub fn show_left_panel(
                 });
             });
             ui.separator();
-            match layout.left_tab {
-                LeftTab::Layers => {
-                    if open_files.is_empty() {
-                        ui.add_space(12.0);
+
+            if !ws.missing_sources.is_empty() {
+                Frame::NONE
+                    .fill(palette.bg_elevated)
+                    .stroke(Stroke::new(1.0, palette.status_warn))
+                    .corner_radius(CornerRadius::same(spacing::RADIUS_SM))
+                    .inner_margin(Margin::same(6))
+                    .show(ui, |ui| {
                         ui.label(
-                            RichText::new("No layers loaded")
-                                .color(palette.text_secondary)
-                                .size(13.0),
+                            RichText::new(format!("{} missing source(s)", ws.missing_sources.len()))
+                                .size(11.5)
+                                .color(palette.status_warn),
                         );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("Drop a *_net.nc or .pli file onto the window, or press Ctrl+O.")
-                                .color(palette.text_disabled)
-                                .size(11.5),
-                        );
-                    } else {
-                        for f in open_files {
-                            ui.collapsing(f, |ui| {
-                                ui.label(
-                                    RichText::new("Layer tree & toggles arrive in M4a (task114).")
-                                        .color(palette.text_secondary)
-                                        .size(11.5),
-                                );
+                        let missing = ws.missing_sources.clone();
+                        for m in missing {
+                            let name = std::path::Path::new(&m)
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| m.clone());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(name).size(11.0).color(palette.text_secondary))
+                                    .on_hover_text(&m);
+                                if ui.small_button("Locate…").clicked() {
+                                    actions.push(ShellAction::LocateMissing(m.clone()));
+                                }
+                                if ui.small_button("Drop").clicked() {
+                                    actions.push(ShellAction::DropMissing(m));
+                                }
                             });
                         }
-                    }
+                    });
+                ui.add_space(6.0);
+            }
+
+            match layout.left_tab {
+                LeftTab::Layers => {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        let groups = ws.file_groups();
+                        if groups.is_empty() {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new("No layers loaded")
+                                    .color(palette.text_secondary)
+                                    .size(13.0),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Drop a *_net.nc, .pli, or .d3dv.json onto the window, or press Ctrl+O.")
+                                    .color(palette.text_disabled)
+                                    .size(11.5),
+                            );
+                            return;
+                        }
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        for (src_key, layer_ids) in groups {
+                            let display_name = ws
+                                .sources
+                                .get(&src_key)
+                                .map(|s| s.display_name.clone())
+                                .unwrap_or_else(|| {
+                                    std::path::Path::new(&src_key)
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| src_key.clone())
+                                });
+                            let mut any_vis = false;
+                            for lid in &layer_ids {
+                                if ws.workspace.layer(lid).is_some_and(|l| l.visible) {
+                                    any_vis = true;
+                                }
+                            }
+                            let collapsed = *ws.collapsed_groups.get(&src_key).unwrap_or(&false);
+                            ui.horizontal(|ui| {
+                                let arrow = if collapsed { "▸" } else { "▾" };
+                                if ui
+                                    .add(egui::Button::new(arrow).frame(false))
+                                    .clicked()
+                                {
+                                    ws.collapsed_groups.insert(src_key.clone(), !collapsed);
+                                }
+                                let mut gvis = any_vis;
+                                if ui.checkbox(&mut gvis, "").changed() {
+                                    actions.push(ShellAction::ToggleGroupVisible {
+                                        source_key: src_key.clone(),
+                                    });
+                                }
+                                ui.label(
+                                    RichText::new(truncate_str(&display_name, 26))
+                                        .strong()
+                                        .size(12.0)
+                                        .color(palette.text_primary),
+                                )
+                                .on_hover_text(&src_key);
+                            });
+                            if collapsed {
+                                continue;
+                            }
+                            for lid in layer_ids {
+                                let Some(layer) = ws.workspace.layer(&lid) else {
+                                    continue;
+                                };
+                                let is_active = ws.active_layer_id.as_deref() == Some(lid.as_str());
+                                let mut vis = layer.visible;
+                                let kind_tag = match layer.kind {
+                                    LayerKind::MeshFill => "fill",
+                                    LayerKind::MeshEdges => "edge",
+                                    LayerKind::MeshNodes => "node",
+                                    LayerKind::Polyline => "pli",
+                                };
+                                let row_frame = Frame::NONE
+                                    .fill(if is_active {
+                                        palette.bg_selected
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    })
+                                    .corner_radius(CornerRadius::same(spacing::RADIUS_SM))
+                                    .inner_margin(Margin::symmetric(4, 2));
+                                let row = row_frame
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(12.0);
+                                            if ui.checkbox(&mut vis, "").changed() {
+                                                actions.push(ShellAction::ToggleLayerVisible {
+                                                    id: lid.clone(),
+                                                    shift,
+                                                });
+                                            }
+                                            let lbl = ui.add(
+                                                egui::Button::new(
+                                                    RichText::new(truncate_str(&layer.name, 20))
+                                                        .size(12.0)
+                                                        .color(if vis {
+                                                            palette.text_primary
+                                                        } else {
+                                                            palette.text_disabled
+                                                        }),
+                                                )
+                                                .frame(false),
+                                            );
+                                            if lbl.clicked() {
+                                                actions.push(ShellAction::SelectLayer(lid.clone()));
+                                            }
+                                            if lbl.double_clicked() {
+                                                actions.push(ShellAction::ZoomToLayer(lid.clone()));
+                                            }
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        RichText::new(kind_tag)
+                                                            .size(10.0)
+                                                            .color(palette.text_disabled),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    })
+                                    .response;
+                                row.context_menu(|ui| {
+                                    if ui.button("Zoom to layer").clicked() {
+                                        actions.push(ShellAction::ZoomToLayer(lid.clone()));
+                                        ui.close();
+                                    }
+                                    if ui.button("Move up").clicked() {
+                                        actions.push(ShellAction::MoveLayer {
+                                            id: lid.clone(),
+                                            delta: 1,
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui.button("Move down").clicked() {
+                                        actions.push(ShellAction::MoveLayer {
+                                            id: lid.clone(),
+                                            delta: -1,
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui.button("Duplicate").clicked() {
+                                        actions.push(ShellAction::DuplicateLayer(lid.clone()));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Remove").clicked() {
+                                        actions.push(ShellAction::RemoveLayer(lid.clone()));
+                                        ui.close();
+                                    }
+                                });
+                            }
+                            ui.add_space(4.0);
+                        }
+                    });
                 }
                 LeftTab::Variables => {
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new("CF variable browser")
-                            .color(palette.text_secondary)
-                            .size(13.0),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(
-                            "Shows data variables only (hides index/aux/grid-mapping vars by default) once a grid is open in M4a.",
-                        )
-                        .color(palette.text_disabled)
-                        .size(11.5),
-                    );
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.checkbox(&mut ws.show_all_vars, "Show all NetCDF variables");
+                        ui.separator();
+                        let mut keys: Vec<String> = ws.sources.keys().cloned().collect();
+                        keys.sort();
+                        if keys.is_empty() {
+                            ui.label(
+                                RichText::new("Open a *_net.nc grid to browse CF variables and derived diagnostics.")
+                                    .color(palette.text_disabled)
+                                    .size(11.5),
+                            );
+                            return;
+                        }
+                        for key in keys {
+                            let Some(src) = ws.sources.get(&key) else {
+                                continue;
+                            };
+                            let SourceData::Mesh {
+                                info, node_z_f32, ..
+                            } = &src.data
+                            else {
+                                continue;
+                            };
+                            ui.collapsing(&src.display_name, |ui| {
+                                ui.label(
+                                    RichText::new("Addable layers")
+                                        .size(11.0)
+                                        .color(palette.text_secondary),
+                                );
+                                if node_z_f32.is_some() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("z (node, m)").size(12.0));
+                                        if ui.small_button("+ Add").clicked() {
+                                            actions.push(ShellAction::AddDerivedLayer {
+                                                source_key: key.clone(),
+                                                scalar: "z".into(),
+                                            });
+                                        }
+                                    });
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("area (face, m²)").size(12.0));
+                                    if ui.small_button("+ Add").clicked() {
+                                        actions.push(ShellAction::AddDerivedLayer {
+                                            source_key: key.clone(),
+                                            scalar: "area".into(),
+                                        });
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("edge_length (edge, m)").size(12.0));
+                                    if ui.small_button("+ Add").clicked() {
+                                        actions.push(ShellAction::AddDerivedLayer {
+                                            source_key: key.clone(),
+                                            scalar: "edge_length".into(),
+                                        });
+                                    }
+                                });
+                                if let Some(ds) = info.as_ref() {
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new("Dataset variables")
+                                            .size(11.0)
+                                            .color(palette.text_secondary),
+                                    );
+                                    for v in &ds.variables {
+                                        if !ws.show_all_vars && v.classification != VariableClass::Data {
+                                            continue;
+                                        }
+                                        let cls = match v.classification {
+                                            VariableClass::Data => "data",
+                                            VariableClass::Aux => "aux",
+                                            VariableClass::Index => "idx",
+                                            VariableClass::GridMapping => "crs",
+                                        };
+                                        ui.label(
+                                            RichText::new(format!("{} [{}]", v.name, cls))
+                                                .monospace()
+                                                .size(11.0)
+                                                .color(if v.classification == VariableClass::Data {
+                                                    palette.text_primary
+                                                } else {
+                                                    palette.text_disabled
+                                                }),
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    });
                 }
             }
         });
@@ -379,21 +660,18 @@ pub fn show_left_panel(
         .clamp(spacing::LEFT_MIN, spacing::LEFT_MAX);
 }
 
-pub struct InspectorState<'a> {
-    pub has_mesh: bool,
-    pub has_z: bool,
-    pub choice: ScalarChoice,
-    pub style: &'a mut d3d_render::ScalarStyle,
-    pub draw_edges: &'a mut bool,
-    pub force_edges: &'a mut bool,
-}
-
+#[allow(clippy::too_many_arguments)]
 pub fn show_right_panel(
     ui: &mut egui::Ui,
     palette: Palette,
     layout: &mut UiLayoutState,
     report: &AdapterReport,
-    insp: InspectorState<'_>,
+    active_layer: Option<&mut LayerSpec>,
+    has_z: bool,
+    force_edges: &mut bool,
+    stats: Option<&MeshStats>,
+    stats_loading: bool,
+    load_ms: Option<f64>,
     actions: &mut Vec<ShellAction>,
 ) {
     let frame = Frame::NONE
@@ -435,7 +713,7 @@ pub fn show_right_panel(
             ui.separator();
             match layout.right_tab {
                 RightTab::Inspector => {
-                    if !insp.has_mesh {
+                    let Some(layer) = active_layer else {
                         ui.add_space(12.0);
                         ui.label(
                             RichText::new("No active layer")
@@ -444,45 +722,87 @@ pub fn show_right_panel(
                         );
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new("Open a *_net.nc grid to style scalars, colormaps, stretch, and ranges.")
+                            RichText::new("Select a layer or open a *_net.nc grid to style it.")
                                 .color(palette.text_disabled)
                                 .size(11.5),
                         );
-                    } else {
-                        egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.label(RichText::new(&report.name).size(12.0));
+                        ui.label(
+                            RichText::new(format!("{} · {}", report.backend, report.device_type))
+                                .color(palette.text_secondary)
+                                .size(11.5),
+                        );
+                        return;
+                    };
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.label(
+                            RichText::new(&layer.name)
+                                .strong()
+                                .size(12.5)
+                                .color(palette.text_primary),
+                        );
+                        ui.add_space(6.0);
+                        if matches!(layer.kind, LayerKind::MeshFill | LayerKind::MeshEdges) {
                             ui.label(
                                 RichText::new("Scalar field")
                                     .size(11.5)
                                     .color(palette.text_secondary),
                             );
+                            let cur_s = layer.scalar.as_deref().unwrap_or("");
+                            let cur_label = match cur_s {
+                                "z" | "mesh2d_node_z" => "z (node, m)",
+                                "area" => "area (face, m²)",
+                                "edge_length" => "edge_length (edge, m)",
+                                _ => "Flat / solid",
+                            };
                             egui::ComboBox::from_id_salt("scalar_choice")
-                                .selected_text(insp.choice.label())
+                                .selected_text(cur_label)
                                 .width(220.0)
                                 .show_ui(ui, |ui| {
-                                    for c in [
-                                        ScalarChoice::NodeZ,
-                                        ScalarChoice::FaceArea,
-                                        ScalarChoice::EdgeLength,
-                                        ScalarChoice::Flat,
-                                    ] {
-                                        if c == ScalarChoice::NodeZ && !insp.has_z {
-                                            continue;
-                                        }
-                                        if ui.selectable_label(insp.choice == c, c.label()).clicked()
-                                        {
-                                            actions.push(ShellAction::SelectScalar(c));
-                                        }
+                                    if has_z
+                                        && ui
+                                            .selectable_label(cur_s == "z", "z (node, m)")
+                                            .clicked()
+                                    {
+                                        actions.push(ShellAction::SetLayerScalar(Some("z".into())));
+                                    }
+                                    if ui
+                                        .selectable_label(cur_s == "area", "area (face, m²)")
+                                        .clicked()
+                                    {
+                                        actions
+                                            .push(ShellAction::SetLayerScalar(Some("area".into())));
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            cur_s == "edge_length",
+                                            "edge_length (edge, m)",
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(ShellAction::SetLayerScalar(Some(
+                                            "edge_length".into(),
+                                        )));
+                                    }
+                                    if ui
+                                        .selectable_label(cur_s.is_empty(), "Flat / solid")
+                                        .clicked()
+                                    {
+                                        actions.push(ShellAction::SetLayerScalar(None));
                                     }
                                 });
 
-                            if insp.choice != ScalarChoice::Flat {
+                            if !cur_s.is_empty() {
                                 ui.add_space(8.0);
                                 ui.label(
                                     RichText::new("Colormap")
                                         .size(11.5)
                                         .color(palette.text_secondary),
                                 );
-                                let cur_cm = insp.style.colormap;
+                                let cur_cm = d3d_render::Colormap::parse(&layer.style.colormap)
+                                    .unwrap_or(d3d_render::Colormap::Bathymetry);
                                 egui::ComboBox::from_id_salt("colormap_choice")
                                     .selected_text(cur_cm.label())
                                     .width(220.0)
@@ -492,16 +812,15 @@ pub fn show_right_panel(
                                                 .selectable_label(cur_cm == cm, cm.label())
                                                 .clicked()
                                             {
-                                                insp.style.colormap = cm;
-                                                actions.push(ShellAction::StyleChanged);
+                                                actions.push(ShellAction::SetLayerColormap(
+                                                    cm.id().into(),
+                                                ));
                                             }
                                         }
                                     });
-                                if ui
-                                    .checkbox(&mut insp.style.reverse, "Reverse colormap")
-                                    .changed()
-                                {
-                                    actions.push(ShellAction::StyleChanged);
+                                let mut rev = layer.style.reverse;
+                                if ui.checkbox(&mut rev, "Reverse colormap").changed() {
+                                    actions.push(ShellAction::SetLayerReverse(rev));
                                 }
 
                                 ui.add_space(8.0);
@@ -517,11 +836,10 @@ pub fn show_right_panel(
                                         (d3d_core::Stretch::Power, "Power"),
                                     ] {
                                         if ui
-                                            .selectable_label(insp.style.stretch == s, lbl)
+                                            .selectable_label(layer.style.stretch == s, lbl)
                                             .clicked()
                                         {
-                                            insp.style.stretch = s;
-                                            actions.push(ShellAction::StyleChanged);
+                                            actions.push(ShellAction::SetLayerStretch(s));
                                         }
                                     }
                                 });
@@ -532,28 +850,37 @@ pub fn show_right_panel(
                                         .size(11.5)
                                         .color(palette.text_secondary),
                                 );
+                                let mut rmin = layer.style.range_min.unwrap_or(-10.0);
+                                let mut rmax = layer.style.range_max.unwrap_or(2.0);
+                                let mut range_changed = false;
                                 ui.horizontal(|ui| {
                                     if ui
                                         .add(
-                                            egui::DragValue::new(&mut insp.style.range_min)
+                                            egui::DragValue::new(&mut rmin)
                                                 .speed(0.1)
                                                 .prefix("min "),
                                         )
                                         .changed()
                                     {
-                                        actions.push(ShellAction::StyleChanged);
+                                        range_changed = true;
                                     }
                                     if ui
                                         .add(
-                                            egui::DragValue::new(&mut insp.style.range_max)
+                                            egui::DragValue::new(&mut rmax)
                                                 .speed(0.1)
                                                 .prefix("max "),
                                         )
                                         .changed()
                                     {
-                                        actions.push(ShellAction::StyleChanged);
+                                        range_changed = true;
                                     }
                                 });
+                                if range_changed {
+                                    actions.push(ShellAction::InspectorSnapshot);
+                                    layer.style.range_min = Some(rmin);
+                                    layer.style.range_max = Some(rmax);
+                                    actions.push(ShellAction::StyleChanged);
+                                }
                                 ui.horizontal(|ui| {
                                     if ui.small_button("Reset (p2–p98)").clicked() {
                                         actions.push(ShellAction::ResetRange);
@@ -562,68 +889,99 @@ pub fn show_right_panel(
                                         actions.push(ShellAction::SymmetricRange);
                                     }
                                 });
-                                if ui
-                                    .checkbox(&mut insp.style.clip, "Clip out-of-range")
-                                    .changed()
-                                {
-                                    actions.push(ShellAction::StyleChanged);
-                                }
-                                if ui
-                                    .checkbox(&mut insp.style.show_nan_swatch, "Show NaN gray")
-                                    .changed()
-                                {
-                                    actions.push(ShellAction::StyleChanged);
-                                }
                             }
+                        }
 
-                            ui.add_space(8.0);
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut insp.style.opacity, 0.05..=1.0)
-                                        .text("Opacity"),
-                                )
-                                .changed()
-                            {
-                                actions.push(ShellAction::StyleChanged);
-                            }
-                            ui.add_space(6.0);
-                            if ui.checkbox(insp.draw_edges, "Show mesh edges (LOD)").changed() {
-                                actions.push(ShellAction::StyleChanged);
-                            }
-                            if ui.checkbox(insp.force_edges, "Bypass edge LOD").changed() {
-                                actions.push(ShellAction::StyleChanged);
-                            }
-                        });
-                    }
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.label(
-                        RichText::new("Renderer")
-                            .color(palette.text_secondary)
-                            .size(11.5),
-                    );
-                    ui.label(RichText::new(&report.name).size(12.0));
-                    ui.label(
-                        RichText::new(format!("{} · {}", report.backend, report.device_type))
-                            .color(palette.text_secondary)
-                            .size(11.5),
-                    );
+                        ui.add_space(8.0);
+                        let op_resp = ui.add(
+                            egui::Slider::new(&mut layer.style.opacity, 0.05..=1.0).text("Opacity"),
+                        );
+                        if op_resp.changed() {
+                            actions.push(ShellAction::StyleChanged);
+                        }
+                        ui.add_space(6.0);
+                        if ui.checkbox(force_edges, "Bypass edge LOD").changed() {
+                            actions.push(ShellAction::StyleChanged);
+                        }
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.label(
+                            RichText::new(format!("{} [{}]", report.name, report.backend))
+                                .color(palette.text_secondary)
+                                .size(11.0),
+                        );
+                    });
                 }
                 RightTab::Statistics => {
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new("No dataset loaded")
-                            .color(palette.text_secondary)
-                            .size(13.0),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(
-                            "Background counts, z percentiles, fill/NaN count, geodesic edge lengths, total area, and CRS appear here in M4b.",
-                        )
-                        .color(palette.text_disabled)
-                        .size(11.5),
-                    );
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        if stats_loading {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Computing mesh statistics…")
+                                    .color(palette.text_secondary)
+                                    .size(12.0),
+                            );
+                            return;
+                        }
+                        let Some(st) = stats else {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new("No dataset statistics yet")
+                                    .color(palette.text_secondary)
+                                    .size(13.0),
+                            );
+                            return;
+                        };
+                        ui.label(RichText::new("Topology").strong().size(12.0));
+                        stat_row(ui, palette, "Nodes", &st.node_count.to_string());
+                        stat_row(ui, palette, "Faces", &st.face_count.to_string());
+                        stat_row(ui, palette, "Edges", &st.edge_count.to_string());
+                        for (k, v) in &st.face_size_histogram {
+                            stat_row(ui, palette, &format!("{k}-node faces"), &v.to_string());
+                        }
+                        stat_row(ui, palette, "CRS", &st.crs.label());
+                        if let Some(ms) = load_ms {
+                            stat_row(ui, palette, "Load time", &format!("{ms:.0} ms"));
+                        }
+                        if let Some(z) = &st.z {
+                            ui.add_space(6.0);
+                            ui.separator();
+                            ui.label(RichText::new("Elevation z (m)").strong().size(12.0));
+                            stat_row(
+                                ui,
+                                palette,
+                                "Min / Max",
+                                &format!("{:.2} / {:.2}", z.min, z.max),
+                            );
+                            stat_row(ui, palette, "Median", &format!("{:.2}", z.median));
+                            stat_row(ui, palette, "Mean", &format!("{:.2}", z.mean));
+                            stat_row(ui, palette, "Missing / NaN", &st.z_missing.to_string());
+                        }
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.label(RichText::new("Edge length (m)").strong().size(12.0));
+                        stat_row(
+                            ui,
+                            palette,
+                            "Min / Med",
+                            &format!("{:.1} / {:.1}", st.edge_length.min, st.edge_length.median),
+                        );
+                        stat_row(
+                            ui,
+                            palette,
+                            "p95 / Max",
+                            &format!("{:.1} / {:.1}", st.edge_length.p95, st.edge_length.max),
+                        );
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.label(RichText::new("Geodesic area").strong().size(12.0));
+                        stat_row(
+                            ui,
+                            palette,
+                            "Total",
+                            &format!("{:.2} km²", st.total_face_area_m2 / 1e6),
+                        );
+                    });
                 }
             }
         });
@@ -632,6 +990,24 @@ pub fn show_right_panel(
         .rect
         .width()
         .clamp(spacing::RIGHT_MIN, spacing::RIGHT_MAX);
+}
+
+fn stat_row(ui: &mut egui::Ui, palette: Palette, label: &str, val: &str) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(label)
+                .size(11.5)
+                .color(palette.text_secondary),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(val)
+                    .monospace()
+                    .size(11.5)
+                    .color(palette.text_primary),
+            );
+        });
+    });
 }
 
 pub fn show_log_panel(
@@ -749,12 +1125,14 @@ pub struct StatusInfo<'a> {
     pub ppp: f32,
     pub open_count: usize,
     pub cursor_text: &'a str,
-    pub crs_label: &'a str,
+    pub crs_short: &'a str,
     pub loading: Option<(&'a str, f32)>,
     pub stepped_down: bool,
     pub gpu_mb: f64,
+    pub cached_meshes: usize,
 }
 
+/// Status bar layout with explicit clipping/short labels so left and right sides never overlap.
 pub fn show_status_bar(
     ui: &mut egui::Ui,
     palette: Palette,
@@ -771,11 +1149,12 @@ pub fn show_status_bar(
         .frame(frame)
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.spacing_mut().item_spacing.x = 8.0;
+                // Left side: loading progress OR compact Ready text
                 if let Some((stage, frac)) = info.loading {
                     ui.add(
                         egui::ProgressBar::new(frac.clamp(0.0, 1.0))
-                            .desired_width(140.0)
+                            .desired_width(130.0)
                             .text(format!("{stage} {:>3.0}%", frac * 100.0)),
                     );
                     if ui.small_button("Cancel").clicked() {
@@ -783,9 +1162,9 @@ pub fn show_status_bar(
                     }
                 } else {
                     let ready_text = if info.open_count == 0 {
-                        "Ready · No file loaded · Drag & drop anywhere to open".to_string()
+                        "Ready".to_string()
                     } else {
-                        format!("Ready · {} file(s)", info.open_count)
+                        format!("{} file(s)", info.open_count)
                     };
                     ui.label(
                         RichText::new(ready_text)
@@ -793,25 +1172,35 @@ pub fn show_status_bar(
                             .color(palette.text_secondary),
                     );
                 }
+                if !info.crs_short.is_empty() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(info.crs_short)
+                            .size(11.5)
+                            .color(palette.text_secondary),
+                    );
+                }
+
+                // Right side (compact, non-overlapping)
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
                         RichText::new(format!("ppp {:.2}", info.ppp))
-                            .size(11.5)
+                            .size(11.0)
                             .color(palette.text_disabled),
                     );
                     ui.separator();
                     ui.label(
                         RichText::new(format!(
-                            "GPU: {} ({}){}",
+                            "{} ({}){}",
                             short_gpu_name(&info.report.name),
                             quality_label(layout.quality),
                             if info.gpu_mb > 0.05 {
-                                format!(" · {:.1} MB", info.gpu_mb)
+                                format!(" · {:.0} MB/{}", info.gpu_mb, info.cached_meshes)
                             } else {
                                 String::new()
                             }
                         ))
-                        .size(11.5)
+                        .size(11.0)
                         .color(palette.text_secondary),
                     );
                     let dot_color = if info.stepped_down {
@@ -824,21 +1213,13 @@ pub fn show_status_bar(
                     ui.painter()
                         .circle_filled(dot_rect.center(), 3.5, dot_color);
                     if info.stepped_down {
-                        dot_resp
-                            .on_hover_text("Auto quality stepped down to maintain smooth 60 fps");
-                    }
-                    if !info.crs_label.is_empty() {
-                        ui.separator();
-                        ui.label(
-                            RichText::new(info.crs_label)
-                                .size(11.5)
-                                .color(palette.text_secondary),
-                        );
+                        dot_resp.on_hover_text("Auto quality stepped down to hold 60 fps");
                     }
                     ui.separator();
                     ui.label(
-                        RichText::new(info.cursor_text)
-                            .size(11.5)
+                        RichText::new(truncate_str(info.cursor_text, 34))
+                            .monospace()
+                            .size(11.0)
                             .color(palette.text_secondary),
                     );
                 });
@@ -847,11 +1228,23 @@ pub fn show_status_bar(
 }
 
 fn short_gpu_name(name: &str) -> String {
-    let trimmed = name.replace("NVIDIA GeForce ", "").replace("Intel(R) ", "");
-    if trimmed.chars().count() > 26 {
-        format!("{}…", trimmed.chars().take(25).collect::<String>())
+    let trimmed = name
+        .replace("NVIDIA GeForce ", "")
+        .replace("Intel(R) UHD Graphics ", "UHD ")
+        .replace("Intel(R) ", "");
+    truncate_str(&trimmed, 18)
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    if s.chars().count() > max_chars {
+        format!(
+            "{}…",
+            s.chars()
+                .take(max_chars.saturating_sub(1))
+                .collect::<String>()
+        )
     } else {
-        trimmed
+        s.to_string()
     }
 }
 
@@ -907,9 +1300,11 @@ pub fn show_welcome_overlay(
                         );
                         ui.add_space(6.0);
                         ui.label(
-                            RichText::new("Supports FM UGRID *_net.nc (netCDF3/4) & .pli")
-                                .size(11.5)
-                                .color(palette.text_disabled),
+                            RichText::new(
+                                "Supports FM UGRID *_net.nc (netCDF3/4), .pli & .d3dv.json",
+                            )
+                            .size(11.5)
+                            .color(palette.text_disabled),
                         );
                         ui.add_space(16.0);
                         ui.horizontal(|ui| {
@@ -921,7 +1316,7 @@ pub fn show_welcome_overlay(
                             .corner_radius(CornerRadius::same(spacing::RADIUS_MD))
                             .min_size(Vec2::new(132.0, spacing::PRIMARY_H));
                             if ui.add(btn).clicked() {
-                                actions.push(ShellAction::OpenStub);
+                                actions.push(ShellAction::OpenFiles);
                             }
                             if ui
                                 .add(
@@ -930,7 +1325,7 @@ pub fn show_welcome_overlay(
                                 )
                                 .clicked()
                             {
-                                actions.push(ShellAction::OpenStub);
+                                actions.push(ShellAction::OpenWorkspace);
                             }
                         });
                     });
@@ -1100,17 +1495,17 @@ pub fn show_shortcut_sheet(ctx: &egui::Context, palette: Palette, open: &mut boo
                 .spacing([24.0, 6.0])
                 .show(ui, |ui| {
                     for (k, d) in [
-                        ("Ctrl+O", "Open file or workspace"),
-                        ("Ctrl+S", "Save workspace (M4b)"),
-                        ("Ctrl+Shift+S", "Export screenshot PNG (M4b)"),
-                        ("Ctrl+Z / Ctrl+Shift+Z", "Undo / Redo layer edits (M4a)"),
+                        ("Ctrl+O", "Open file(s) or workspace"),
+                        ("Ctrl+S", "Save workspace (.d3dv.json)"),
+                        ("Ctrl+Shift+S", "Export screenshot PNG"),
+                        ("Ctrl+Z / Ctrl+Shift+Z", "Undo / Redo layer edits"),
                         ("F", "Zoom to fit"),
                         ("Shift+drag", "Zoom box"),
                         ("Alt+← / Alt+→", "View history Back / Forward"),
                         ("L", "Toggle Layers / Variables panel"),
                         ("P", "Toggle Inspector / Statistics panel"),
                         ("Tab", "Canvas-only mode"),
-                        ("Esc", "Close dialog / clear / cancel"),
+                        ("Esc", "Close dialog / clear selection / cancel"),
                         ("F1", "Show this shortcut sheet"),
                         ("F3", "Toggle Perf HUD"),
                     ] {

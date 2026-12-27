@@ -1,0 +1,504 @@
+//! Multi-file GIS workspace manager (`task114` / `task119`):
+//! - Canonical-path source deduplication (`Mesh` + `.pli`)
+//! - Shared `d3d_core::Workspace` metadata-only undo/redo snapshots (zero Mesh/GPU clones)
+//! - Single workspace CRS check (clear refusal for mismatched CRS in Phase 1)
+//! - Atomic `.d3dv.json` load/save with missing-source detection (`Locate…`)
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use d3d_core::geo::{ScalarLocation, edge_lengths, face_areas};
+use d3d_core::pli::PliFile;
+use d3d_core::query::MeshQueryIndex;
+use d3d_core::stats::MeshStats;
+use d3d_core::{
+    Crs, DatasetInfo, LayerKind, LayerSpec, Mesh, SCHEMA_VERSION, StyleSpec, Workspace,
+};
+use d3d_render::{Colormap, smart_default_range};
+
+pub const MAX_UNDO_DEPTH: usize = 64;
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
+pub enum SourceData {
+    Mesh {
+        mesh: Box<Mesh>,
+        info: Box<Option<DatasetInfo>>,
+        node_z_f32: Option<Vec<f32>>,
+        face_area_f32: Option<Vec<f32>>,
+        edge_len_f32: Option<Vec<f32>>,
+        stats: Box<Option<MeshStats>>,
+        query: Option<std::sync::Arc<MeshQueryIndex>>,
+    },
+    Polyline {
+        #[allow(dead_code)]
+        pli: PliFile,
+        #[allow(dead_code)]
+        is_geographic: bool,
+    },
+}
+
+pub struct SourceEntry {
+    #[allow(dead_code)]
+    pub canonical_key: String,
+    #[allow(dead_code)]
+    pub path: PathBuf,
+    pub display_name: String,
+    #[allow(dead_code)]
+    pub crs: Crs,
+    pub load_ms: f64,
+    pub data: SourceData,
+}
+
+impl SourceEntry {
+    pub fn scalar_f32(&mut self, name: &str) -> Option<(ScalarLocation, Vec<f32>, &'static str)> {
+        let SourceData::Mesh {
+            mesh,
+            node_z_f32,
+            face_area_f32,
+            edge_len_f32,
+            ..
+        } = &mut self.data
+        else {
+            return None;
+        };
+        match name {
+            "z" | "mesh2d_node_z" => {
+                let vals = node_z_f32.clone()?;
+                Some((ScalarLocation::Node, vals, "m"))
+            }
+            "area" | "face_area" => {
+                if face_area_f32.is_none()
+                    && let Ok(v) = face_areas(mesh, None)
+                {
+                    *face_area_f32 = Some(v.into_iter().map(|x| x as f32).collect());
+                }
+                Some((ScalarLocation::Face, face_area_f32.clone()?, "m2"))
+            }
+            "edge_length" | "length" => {
+                if edge_len_f32.is_none()
+                    && let Ok(v) = edge_lengths(mesh, None)
+                {
+                    *edge_len_f32 = Some(v.into_iter().map(|x| x as f32).collect());
+                }
+                Some((ScalarLocation::Edge, edge_len_f32.clone()?, "m"))
+            }
+            _ => None,
+        }
+    }
+}
+
+pub fn canonical_key(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string()
+}
+
+pub fn check_crs_compatible(workspace_crs: Option<&Crs>, incoming: &Crs) -> Result<(), String> {
+    let Some(ws_crs) = workspace_crs else {
+        return Ok(());
+    };
+    if matches!(ws_crs, Crs::Unknown) || matches!(incoming, Crs::Unknown) {
+        return Ok(());
+    }
+    let same_kind = ws_crs.is_geographic() == incoming.is_geographic();
+    let same_epsg = match (ws_crs.epsg(), incoming.epsg()) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    if same_kind && same_epsg {
+        Ok(())
+    } else {
+        Err(format!(
+            "CRS mismatch: workspace uses {}, but file uses {}. Phase 1 supports one CRS per workspace (reprojection arrives in Phase 2).",
+            ws_crs.label(),
+            incoming.label()
+        ))
+    }
+}
+
+pub struct WorkspaceState {
+    pub workspace: Workspace,
+    pub sources: HashMap<String, SourceEntry>,
+    pub active_layer_id: Option<String>,
+    pub workspace_crs: Option<Crs>,
+    pub workspace_path: Option<PathBuf>,
+    pub collapsed_groups: HashMap<String, bool>,
+    pub show_all_vars: bool,
+    pub missing_sources: Vec<String>,
+    undo_stack: Vec<Workspace>,
+    redo_stack: Vec<Workspace>,
+    next_layer_seq: u64,
+}
+
+impl Default for WorkspaceState {
+    fn default() -> Self {
+        Self {
+            workspace: Workspace::default(),
+            sources: HashMap::new(),
+            active_layer_id: None,
+            workspace_crs: None,
+            workspace_path: None,
+            collapsed_groups: HashMap::new(),
+            show_all_vars: false,
+            missing_sources: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            next_layer_seq: 1,
+        }
+    }
+}
+
+impl WorkspaceState {
+    /// Captures a **metadata-only** undo snapshot (`Workspace::clone` — no Mesh/GPU buffers).
+    pub fn snapshot(&mut self) {
+        self.undo_stack.push(self.workspace.clone());
+        if self.undo_stack.len() > MAX_UNDO_DEPTH {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.redo_stack.push(self.workspace.clone());
+        self.workspace = prev;
+        if let Some(active) = &self.active_layer_id
+            && self.workspace.layer(active).is_none()
+        {
+            self.active_layer_id = self.workspace.layers.last().map(|l| l.id.clone());
+        }
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        self.undo_stack.push(self.workspace.clone());
+        self.workspace = next;
+        true
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn next_layer_id(&mut self, prefix: &str) -> String {
+        loop {
+            let id = format!("{prefix}-{}", self.next_layer_seq);
+            self.next_layer_seq += 1;
+            if self.workspace.layer(&id).is_none() {
+                return id;
+            }
+        }
+    }
+
+    pub fn active_layer(&self) -> Option<&LayerSpec> {
+        let id = self.active_layer_id.as_deref()?;
+        self.workspace.layer(id)
+    }
+
+    pub fn active_layer_mut(&mut self) -> Option<&mut LayerSpec> {
+        let id = self.active_layer_id.clone()?;
+        self.workspace.layer_mut(&id)
+    }
+
+    /// Creates a default `MeshFill` (bathymetry `z` p2–p98 if present) layer for a loaded source.
+    pub fn add_default_mesh_layer(&mut self, source_key: &str) -> Option<String> {
+        let (display, has_z, smart_range) = {
+            let entry = self.sources.get(source_key)?;
+            let SourceData::Mesh { node_z_f32, .. } = &entry.data else {
+                return None;
+            };
+            let range = node_z_f32
+                .as_deref()
+                .map(|vals| smart_default_range(vals, Colormap::Bathymetry));
+            (entry.display_name.clone(), node_z_f32.is_some(), range)
+        };
+        self.snapshot();
+        let id = self.next_layer_id("mesh");
+        let (scalar, name, colormap, rmin, rmax) = if has_z {
+            let (lo, hi) = smart_range.unwrap_or((-10.0, 2.0));
+            (
+                Some("z".to_string()),
+                format!("{display} — z"),
+                "bathymetry".to_string(),
+                Some(lo),
+                Some(hi),
+            )
+        } else {
+            (None, format!("{display} — mesh"), String::new(), None, None)
+        };
+        let layer = LayerSpec {
+            id: id.clone(),
+            name,
+            source: source_key.to_string(),
+            kind: LayerKind::MeshFill,
+            visible: true,
+            style: StyleSpec {
+                colormap,
+                range_min: rmin,
+                range_max: rmax,
+                opacity: 1.0,
+                edge_width: 1.0,
+                point_size: 2.0,
+                ..Default::default()
+            },
+            scalar,
+            time_axis: None,
+        };
+        let _ = self.workspace.add_layer(layer);
+        self.active_layer_id = Some(id.clone());
+        Some(id)
+    }
+
+    pub fn add_polyline_layer(&mut self, source_key: &str) -> Option<String> {
+        let display = self.sources.get(source_key)?.display_name.clone();
+        self.snapshot();
+        let id = self.next_layer_id("pli");
+        let layer = LayerSpec {
+            id: id.clone(),
+            name: format!("{display} (boundary)"),
+            source: source_key.to_string(),
+            kind: LayerKind::Polyline,
+            visible: true,
+            style: StyleSpec {
+                opacity: 0.95,
+                edge_width: 1.5,
+                ..Default::default()
+            },
+            scalar: None,
+            time_axis: None,
+        };
+        let _ = self.workspace.add_layer(layer);
+        self.active_layer_id = Some(id.clone());
+        Some(id)
+    }
+
+    pub fn add_derived_layer(&mut self, source_key: &str, scalar_name: &str) -> Option<String> {
+        let (kind, cm, label) = match scalar_name {
+            "z" | "mesh2d_node_z" => (LayerKind::MeshFill, "bathymetry", "z (node)"),
+            "area" => (LayerKind::MeshFill, "viridis", "area (face)"),
+            "edge_length" => (LayerKind::MeshEdges, "turbo", "edge_length (edge)"),
+            _ => return None,
+        };
+        let range = self
+            .sources
+            .get_mut(source_key)?
+            .scalar_f32(scalar_name)
+            .map(|(_, vals, _)| {
+                smart_default_range(&vals, Colormap::parse(cm).unwrap_or_default())
+            });
+        let display = self.sources.get(source_key)?.display_name.clone();
+        self.snapshot();
+        let id = self.next_layer_id("lyr");
+        let (rmin, rmax) = range
+            .map(|(a, b)| (Some(a), Some(b)))
+            .unwrap_or((None, None));
+        let layer = LayerSpec {
+            id: id.clone(),
+            name: format!("{display} — {label}"),
+            source: source_key.to_string(),
+            kind,
+            visible: true,
+            style: StyleSpec {
+                colormap: cm.to_string(),
+                range_min: rmin,
+                range_max: rmax,
+                opacity: 1.0,
+                edge_width: 1.2,
+                point_size: 2.5,
+                ..Default::default()
+            },
+            scalar: Some(scalar_name.to_string()),
+            time_axis: None,
+        };
+        let _ = self.workspace.add_layer(layer);
+        self.active_layer_id = Some(id.clone());
+        Some(id)
+    }
+
+    pub fn duplicate_layer(&mut self, layer_id: &str) -> Option<String> {
+        let mut copy = self.workspace.layer(layer_id)?.clone();
+        self.snapshot();
+        let new_id = self.next_layer_id("dup");
+        copy.id = new_id.clone();
+        copy.name = format!("{} (copy)", copy.name);
+        let _ = self.workspace.add_layer(copy);
+        self.active_layer_id = Some(new_id.clone());
+        Some(new_id)
+    }
+
+    /// Groups layer ids by canonical source path in display order (top-down in UI).
+    pub fn file_groups(&self) -> Vec<(String, Vec<String>)> {
+        let mut order: Vec<String> = Vec::new();
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        for l in self.workspace.layers.iter().rev() {
+            if !map.contains_key(&l.source) {
+                order.push(l.source.clone());
+            }
+            map.entry(l.source.clone()).or_default().push(l.id.clone());
+        }
+        order
+            .into_iter()
+            .map(|src| {
+                let ids = map.remove(&src).unwrap_or_default();
+                (src, ids)
+            })
+            .collect()
+    }
+
+    /// Saves workspace atomically using the exact shared `d3d_core::Workspace` schema.
+    pub fn save_workspace(&self, path: &Path) -> Result<(), String> {
+        let mut ws = self.workspace.clone();
+        ws.schema_version = SCHEMA_VERSION;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let tmp = path.with_extension("d3dv.json.tmp");
+        let text = serde_json::to_string_pretty(&ws).map_err(|e| e.to_string())?;
+        std::fs::write(&tmp, text.as_bytes()).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Loads & validates `.d3dv.json` (shared schema with `d3d-cli workspace`).
+    /// Returns `(workspace, missing_source_paths)`.
+    pub fn read_workspace_file(path: &Path) -> Result<(Workspace, Vec<String>), String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+        let ws: Workspace =
+            serde_json::from_str(&text).map_err(|e| format!("corrupt workspace JSON: {e}"))?;
+        let issues = ws.validate();
+        if !issues.is_empty() {
+            let msg = issues
+                .iter()
+                .map(|i| format!("{}: {}", i.kind, i.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!("invalid workspace: {msg}"));
+        }
+        let mut missing = Vec::new();
+        for l in &ws.layers {
+            let p = resolve_source_path(path, &l.source);
+            if !p.exists() && !missing.contains(&l.source) {
+                missing.push(l.source.clone());
+            }
+        }
+        Ok((ws, missing))
+    }
+
+    /// Relinks a missing source path across all layers referencing `old_source`.
+    pub fn relink_source(&mut self, old_source: &str, new_path: &Path) {
+        let new_key = canonical_key(new_path);
+        self.snapshot();
+        for l in &mut self.workspace.layers {
+            if l.source == old_source {
+                l.source = new_key.clone();
+            }
+        }
+        self.missing_sources.retain(|s| s != old_source);
+    }
+}
+
+pub fn resolve_source_path(workspace_path: &Path, source: &str) -> PathBuf {
+    let p = PathBuf::from(source);
+    if p.is_absolute() {
+        p
+    } else if let Some(parent) = workspace_path.parent() {
+        parent.join(p)
+    } else {
+        p
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn tmp_ws_path(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("d3d-ws-test-{tag}-{nanos}.d3dv.json"))
+    }
+
+    #[test]
+    fn crs_compatibility_refuses_mismatch() {
+        let wgs = Crs::Geographic {
+            epsg: Some(4326),
+            wkt: None,
+        };
+        let utm = Crs::Projected {
+            epsg: Some(32646),
+            units: "m".into(),
+        };
+        assert!(check_crs_compatible(Some(&wgs), &wgs).is_ok());
+        assert!(check_crs_compatible(Some(&wgs), &utm).is_err());
+        assert!(check_crs_compatible(None, &utm).is_ok());
+    }
+
+    #[test]
+    fn metadata_undo_redo_is_independent() {
+        let mut st = WorkspaceState::default();
+        st.snapshot();
+        st.workspace
+            .add_layer(LayerSpec {
+                id: "l1".into(),
+                name: "Layer 1".into(),
+                source: "a.nc".into(),
+                kind: LayerKind::MeshFill,
+                visible: true,
+                style: StyleSpec {
+                    opacity: 1.0,
+                    ..Default::default()
+                },
+                scalar: Some("z".into()),
+                time_axis: None,
+            })
+            .unwrap();
+        assert_eq!(st.workspace.layers.len(), 1);
+        assert!(st.undo());
+        assert!(st.workspace.layers.is_empty());
+        assert!(st.redo());
+        assert_eq!(st.workspace.layers.len(), 1);
+    }
+
+    #[test]
+    fn workspace_round_trips_cli_schema_and_detects_missing() {
+        let p = tmp_ws_path("rt");
+        let mut st = WorkspaceState::default();
+        st.workspace
+            .add_layer(LayerSpec {
+                id: "bathy".into(),
+                name: "Bathymetry".into(),
+                source: "/definitely/missing/grid_net.nc".into(),
+                kind: LayerKind::MeshFill,
+                visible: true,
+                style: StyleSpec {
+                    colormap: "bathymetry".into(),
+                    opacity: 1.0,
+                    ..Default::default()
+                },
+                scalar: Some("z".into()),
+                time_axis: None,
+            })
+            .unwrap();
+        st.save_workspace(&p).unwrap();
+        let (loaded, missing) = WorkspaceState::read_workspace_file(&p).unwrap();
+        assert_eq!(loaded.schema_version, SCHEMA_VERSION);
+        assert_eq!(loaded.layers[0].id, "bathy");
+        assert_eq!(loaded.layers[0].scalar.as_deref(), Some("z"));
+        assert_eq!(missing.len(), 1);
+        let _ = std::fs::remove_file(&p);
+    }
+}
