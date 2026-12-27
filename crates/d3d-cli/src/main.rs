@@ -1552,13 +1552,23 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
         .is_some_and(|e| e.eq_ignore_ascii_case("json"));
     let (mesh, layer): (Mesh, Option<LayerSpec>) = if is_workspace {
         let ws = workspace_read(&spec.input)?;
+        let wanted: Option<Vec<String>> = spec
+            .layers
+            .as_ref()
+            .map(|s| s.split(',').map(|v| v.trim().to_string()).collect());
         let layer = ws
             .layers
             .iter()
-            .find(|l| l.visible && !l.source.is_empty())
+            .find(|l| {
+                l.visible
+                    && !l.source.is_empty()
+                    && wanted
+                        .as_ref()
+                        .is_none_or(|ids| ids.iter().any(|id| id == &l.id))
+            })
             .cloned()
             .ok_or_else(|| {
-                D3dError::Validation("workspace has no visible layer with a source".into())
+                D3dError::Validation("workspace has no matching visible layer with a source".into())
             })?;
         let src = resolve_workspace_source(&spec.input, &layer.source);
         let mesh = read_ugrid(&src, &read_opts(cli))?;
