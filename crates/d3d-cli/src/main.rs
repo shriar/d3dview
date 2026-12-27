@@ -1,14 +1,29 @@
-//! `d3d-cli` — headless, agent-friendly CLI skeleton (M0).
-//! No GUI dependencies: `cargo tree -p d3d-cli` must stay free of egui/eframe/winit/rfd.
+//! `d3d-cli` — headless, agent-friendly CLI (M4c / task121).
+//! Zero GUI dependencies: `cargo tree -p d3d-cli` must stay free of egui/eframe/winit/rfd.
 
+use std::collections::HashMap;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode as ProcExitCode;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
+use d3d_core::geo::{derive_scalars, quantile_stats_slice};
 use d3d_core::logging;
+use d3d_core::mesh::{Mesh, VariableClass};
 use d3d_core::netcdf_probe::probe_netcdf;
-use d3d_core::{D3dError, ExitCode, SCHEMA_VERSION};
-use d3d_render::{AdapterOptions, GpuContext, describe_adapters};
+use d3d_core::query::{MeshQueryIndex, NodeQuery};
+use d3d_core::types::{
+    D3dError, ExitCode, LayerKind, LayerSpec, OverlayConfig, Quality, SCHEMA_VERSION, Stretch,
+    StyleSpec, Workspace,
+};
+use d3d_core::ugrid::{inspect_dataset, read_node_bbox, read_ugrid, read_variable_f64};
+use d3d_core::{CancelToken, ReadOptions};
+use d3d_render::{
+    AdapterOptions, Camera2D, DEFAULT_TARGET_FACES, GpuContext, LayerDrawOptions, QualityGovernor,
+    SceneRenderer, TileAabb, build_tiles, describe_adapters, write_png,
+};
 use serde_json::{Value, json};
 
 #[derive(Parser, Debug)]
@@ -24,17 +39,23 @@ struct Cli {
     /// Suppress non-error stderr output
     #[arg(long, global = true)]
     quiet: bool,
-    /// GPU backend: auto|vulkan|gl|dx12|cpu
+    /// GPU backend: auto|vulkan|gl|dx12|cpu (comma-separated lists allowed)
     #[arg(long, global = true)]
     backend: Option<String>,
-    /// Adapter name substring or index
+    /// Adapter name substring or numeric index
     #[arg(long, global = true)]
     adapter: Option<String>,
-    /// Timeout in seconds (reserved; exit code 8 on timeout)
+    /// Timeout in seconds (exit code 8 on timeout/cancel)
     #[arg(long, global = true)]
     timeout: Option<u64>,
+    /// Omit the non-deterministic `timing` object from inspect output
+    #[arg(long, global = true)]
+    no_timing: bool,
+    /// Print the machine-readable command/schema description and exit
+    #[arg(long, global = true)]
+    describe: bool,
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand, Debug)]
@@ -43,14 +64,181 @@ enum Commands {
     Adapters,
     /// Report versions, adapters, optional ffmpeg and log/config paths
     SelfCheck,
-    /// Probe a NetCDF file (netCDF3 or netCDF4/HDF5) metadata
+    /// Probe raw NetCDF metadata (NETCDF3 + NETCDF4)
     Probe {
         file: PathBuf,
         #[arg(long)]
         all_vars: bool,
     },
+    /// Inspect a UGRID NetCDF grid: classification, counts, CRS, bbox, fill values, time axis
+    Inspect {
+        file: PathBuf,
+        /// Include Aux/Index/GridMapping variables in the variable list
+        #[arg(long)]
+        all_vars: bool,
+    },
+    /// Statistics for z / area / edge_length / a scalar column
+    Stats {
+        file: PathBuf,
+        #[arg(long, default_value = "z")]
+        var: String,
+        #[arg(long)]
+        percentiles: bool,
+    },
+    /// Mesh validation report (isolated nodes, degenerate faces, NaN z, unknown CRS)
+    Validate {
+        file: PathBuf,
+        /// Exit with code 7 when any validation issue is found
+        #[arg(long)]
+        strict: bool,
+    },
+    /// CPU spatial queries: point → face, face/node lookup, nearest node, batch points
+    Query {
+        file: PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        lon: Option<f64>,
+        #[arg(long, allow_hyphen_values = true)]
+        lat: Option<f64>,
+        #[arg(long)]
+        face: Option<usize>,
+        #[arg(long)]
+        node: Option<usize>,
+        /// Points as JSON array, CSV file, or `lon,lat;lon,lat`
+        #[arg(long)]
+        points: Option<String>,
+    },
+    /// Render a grid or workspace to PNG (deterministic, headless)
+    Render {
+        /// Grid NetCDF file or .d3dv.json workspace
+        input: PathBuf,
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long)]
+        width: Option<u32>,
+        #[arg(long)]
+        height: Option<u32>,
+        /// Bounding box x0,y0,x1,y1 in mesh CRS coordinates
+        #[arg(long, allow_hyphen_values = true)]
+        bbox: Option<String>,
+        #[arg(long)]
+        fit: bool,
+        #[arg(long)]
+        layers: Option<String>,
+        #[arg(long)]
+        colormap: Option<String>,
+        #[arg(long, allow_hyphen_values = true)]
+        range: Option<String>,
+        #[arg(long)]
+        auto_percentile: Option<String>,
+        #[arg(long)]
+        stretch: Option<String>,
+        #[arg(long)]
+        colorbar: bool,
+        #[arg(long)]
+        scale_bar: bool,
+        #[arg(long)]
+        graticule: bool,
+        #[arg(long)]
+        edges: Option<String>,
+        #[arg(long)]
+        nodes: Option<String>,
+        #[arg(long)]
+        theme: Option<String>,
+        #[arg(long)]
+        quality: Option<String>,
+        #[arg(long)]
+        time: Option<String>,
+        #[arg(long)]
+        save_workspace: Option<PathBuf>,
+    },
+    /// Build/inspect .d3dv.json workspaces that the GUI can open
+    Workspace {
+        #[command(subcommand)]
+        cmd: WorkspaceCmd,
+    },
+    /// Run many operations while loading each file only once (JSON script or `-` stdin)
+    Batch { script: String },
     /// Print the machine-readable command description
     Describe,
+}
+
+#[derive(Subcommand, Debug)]
+enum WorkspaceCmd {
+    /// Create an empty workspace file
+    Create {
+        path: PathBuf,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Append a layer (mesh_fill, mesh_edges, mesh_nodes, polyline)
+    AddLayer {
+        workspace: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long)]
+        source: String,
+        #[arg(long, default_value = "mesh_fill")]
+        kind: String,
+        #[arg(long)]
+        scalar: Option<String>,
+        /// Add the layer hidden (visible=false)
+        #[arg(long)]
+        hidden: bool,
+    },
+    /// Edit a layer's style (all fields optional)
+    SetStyle {
+        workspace: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        colormap: Option<String>,
+        #[arg(long, allow_hyphen_values = true)]
+        range_min: Option<f64>,
+        #[arg(long, allow_hyphen_values = true)]
+        range_max: Option<f64>,
+        #[arg(long)]
+        stretch: Option<String>,
+        #[arg(long)]
+        reverse: Option<bool>,
+        #[arg(long)]
+        opacity: Option<f32>,
+        #[arg(long)]
+        edge_width: Option<f32>,
+        #[arg(long)]
+        point_size: Option<f32>,
+        #[arg(long)]
+        scalar: Option<String>,
+    },
+    /// Remove a layer by id
+    RemoveLayer {
+        workspace: PathBuf,
+        #[arg(long)]
+        id: String,
+    },
+    /// List layers
+    List { workspace: PathBuf },
+    /// Validate workspace structure
+    Validate { workspace: PathBuf },
+    /// Workspace summary + layer source existence
+    Inspect { workspace: PathBuf },
+}
+
+enum Outcome {
+    Ok(Value),
+    Fail { value: Value, code: ExitCode },
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let cand = dir.join(name);
+        if is_executable(&cand) {
+            return Some(cand);
+        }
+    }
+    None
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -69,17 +257,6 @@ fn is_executable(path: &Path) -> bool {
     {
         true
     }
-}
-
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path) {
-        let cand = dir.join(name);
-        if is_executable(&cand) {
-            return Some(cand);
-        }
-    }
-    None
 }
 
 fn print_json(v: &Value) {
@@ -106,6 +283,18 @@ fn adapter_opts(cli: &Cli) -> AdapterOptions {
             .as_deref()
             .is_some_and(|b| b.eq_ignore_ascii_case("cpu") || b.eq_ignore_ascii_case("software")),
     }
+}
+
+fn read_opts(cli: &Cli) -> ReadOptions {
+    let token = CancelToken::new();
+    if let Some(secs) = cli.timeout {
+        let t = token.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(secs));
+            t.cancel();
+        });
+    }
+    ReadOptions::new().with_cancel(token)
 }
 
 fn cmd_adapters(cli: &Cli) -> Result<Value, D3dError> {
@@ -143,11 +332,9 @@ fn cmd_self_check(cli: &Cli) -> Result<Value, D3dError> {
         "netcdf_c_linked": true,
         "log_dir": logging::log_dir().display().to_string(),
         "config_dir": logging::config_dir().display().to_string(),
-        "backends": {
-            "requested": cli.backend,
-            "adapter_hint": cli.adapter,
-        },
+        "backends": { "requested": cli.backend, "adapter_hint": cli.adapter },
         "timeout_secs": cli.timeout,
+        "renderer": "d3d-render wgpu (headless)",
     }))
 }
 
@@ -169,28 +356,1455 @@ fn cmd_probe(_cli: &Cli, file: &Path, all_vars: bool) -> Result<Value, D3dError>
     }))
 }
 
-fn run(cli: &Cli) -> Result<Value, D3dError> {
-    match &cli.command {
-        Commands::Adapters => cmd_adapters(cli),
-        Commands::SelfCheck => cmd_self_check(cli),
-        Commands::Probe { file, all_vars } => cmd_probe(cli, file, *all_vars),
-        Commands::Describe => Ok(json!({
+fn dim_len(info: &d3d_core::DatasetInfo, name: &str) -> Option<usize> {
+    info.dimensions
+        .iter()
+        .find(|d| d.name == name)
+        .map(|d| d.len)
+}
+
+fn var_dim0(info: &d3d_core::DatasetInfo, var: &str) -> Option<usize> {
+    let v = info.variables.iter().find(|v| v.name == var)?;
+    let d0 = v.dimensions.first()?;
+    dim_len(info, d0)
+}
+
+fn parse_fill_value(attrs: &std::collections::BTreeMap<String, String>) -> Option<Value> {
+    let raw = attrs.get("_FillValue")?;
+    if let Ok(i) = raw.trim().parse::<i64>() {
+        Some(json!(i))
+    } else if let Ok(f) = raw.trim().parse::<f64>() {
+        if f.is_nan() {
+            Some(Value::String("NaN".into()))
+        } else {
+            Some(json!(f))
+        }
+    } else {
+        Some(Value::String(raw.clone()))
+    }
+}
+
+fn cmd_inspect(cli: &Cli, file: &Path, all_vars: bool) -> Result<Value, D3dError> {
+    let t0 = Instant::now();
+    let info = inspect_dataset(file)?;
+    let (node_count, bbox) = read_node_bbox(file)?;
+    let face_count = var_dim0(&info, &info.face_nodes_variable);
+    let edge_count = info
+        .edge_nodes_variable
+        .as_deref()
+        .and_then(|v| var_dim0(&info, v));
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut hidden = serde_json::Map::new();
+    for (cls, label) in [
+        (VariableClass::Aux, "aux"),
+        (VariableClass::Index, "index"),
+        (VariableClass::GridMapping, "grid_mapping"),
+    ] {
+        let n = info
+            .variables
+            .iter()
+            .filter(|v| v.classification == cls)
+            .count();
+        hidden.insert(label.to_string(), json!(n));
+    }
+    let mut vars: Vec<Value> = Vec::new();
+    for v in &info.variables {
+        if !all_vars && v.classification != VariableClass::Data {
+            continue;
+        }
+        vars.push(serde_json::to_value(v).map_err(|e| D3dError::Other(e.to_string()))?);
+    }
+    let mut fill_values = serde_json::Map::new();
+    for v in &info.variables {
+        if let Some(f) = parse_fill_value(&v.attributes) {
+            fill_values.insert(v.name.clone(), f);
+        }
+    }
+    let time_axis = info.variables.iter().find(|v| v.name == "time").map(|v| {
+        json!({
+            "variable": "time",
+            "units": v.attributes.get("units"),
+            "calendar": v.attributes.get("calendar"),
+            "length": v.dimensions.first().and_then(|d| dim_len(&info, d)),
+        })
+    });
+    let mut out = json!({
+        "schema_version": SCHEMA_VERSION,
+        "ok": true,
+        "command": "inspect",
+        "file": file.display().to_string(),
+        "container": info.container,
+        "counts": { "nodes": node_count, "faces": face_count, "edges": edge_count },
+        "crs": info.crs,
+        "bbox": bbox,
+        "bbox_order": ["min_x", "max_x", "min_y", "max_y"],
+        "fill_values": Value::Object(fill_values),
+        "time_axis": time_axis,
+        "mesh_variable": info.mesh_variable,
+        "node_x_variable": info.node_x_variable,
+        "node_y_variable": info.node_y_variable,
+        "face_nodes_variable": info.face_nodes_variable,
+        "edge_nodes_variable": info.edge_nodes_variable,
+        "node_z_variable": info.node_z_variable,
+        "data_variables": info.data_variables(),
+        "hidden_variables": Value::Object(hidden),
+        "variables": vars,
+    });
+    if !cli.no_timing {
+        out["timing"] = json!({ "load_ms": load_ms });
+    }
+    Ok(out)
+}
+
+fn stats_json(
+    file: &Path,
+    var: &str,
+    location: &str,
+    values: &[f64],
+    missing: usize,
+    cli: &Cli,
+    extra: Option<(&str, String)>,
+) -> Value {
+    let s = quantile_stats_slice(values);
+    let mut out = json!({
+        "schema_version": SCHEMA_VERSION,
+        "ok": true,
+        "command": "stats",
+        "file": file.display().to_string(),
+        "var": var,
+        "location": location,
+        "count": s.count,
+        "missing": missing,
+        "min": s.min,
+        "p5": s.p5,
+        "mean": s.mean,
+        "median": s.median,
+        "p90": s.p90,
+        "p95": s.p95,
+        "max": s.max,
+    });
+    if !cli.no_timing
+        && let Some((k, v)) = extra
+    {
+        out[k] = Value::String(v);
+    }
+    out
+}
+
+fn stats_from_mesh(cli: &Cli, mesh: &Mesh, file: &Path, var: &str) -> Result<Value, D3dError> {
+    match var {
+        "z" => {
+            let z = mesh.node_z.as_ref().ok_or_else(|| {
+                D3dError::UnsupportedFormat("grid has no node z variable (`z` unavailable)".into())
+            })?;
+            let finite: Vec<f64> = z.iter().copied().filter(|v| v.is_finite()).collect();
+            Ok(stats_json(
+                file,
+                "z",
+                "node",
+                &finite,
+                mesh.node_z_missing,
+                cli,
+                None,
+            ))
+        }
+        "area" | "face_area" => {
+            let d = derive_scalars(mesh, None)?;
+            Ok(stats_json(
+                file,
+                "area",
+                "face",
+                &d.face_area.values,
+                0,
+                cli,
+                None,
+            ))
+        }
+        "edge_length" => {
+            let d = derive_scalars(mesh, None)?;
+            Ok(stats_json(
+                file,
+                "edge_length",
+                "edge",
+                &d.edge_length.values,
+                0,
+                cli,
+                None,
+            ))
+        }
+        other => {
+            let vals = read_variable_f64(file, other)?;
+            let location = if vals.len() == mesh.node_count() {
+                "node"
+            } else if vals.len() == mesh.face_count() {
+                "face"
+            } else if vals.len() == mesh.edge_count() {
+                "edge"
+            } else {
+                return Err(D3dError::UnsupportedFormat(format!(
+                    "scalar column `{other}` length {} matches no node/face/edge count",
+                    vals.len()
+                )));
+            };
+            let missing = vals.iter().filter(|v| !v.is_finite()).count();
+            let finite: Vec<f64> = vals.into_iter().filter(|v| v.is_finite()).collect();
+            Ok(stats_json(
+                file, other, location, &finite, missing, cli, None,
+            ))
+        }
+    }
+}
+
+fn cmd_stats(cli: &Cli, file: &Path, var: &str) -> Result<Value, D3dError> {
+    // area/edge_length need mesh anyway; reading the mesh once is simplest and uniform.
+    let t0 = Instant::now();
+    let mesh = read_ugrid(file, &read_opts(cli))?;
+    let mut out = stats_from_mesh(cli, &mesh, file, var)?;
+    if !cli.no_timing {
+        out["timing"] = json!({ "load_ms": t0.elapsed().as_secs_f64() * 1000.0 });
+    }
+    Ok(out)
+}
+
+fn validate_report(mesh: &Mesh, file: &Path) -> Value {
+    let n_nodes = mesh.node_count();
+    let mut used = vec![false; n_nodes];
+    for &n in &mesh.face_nodes {
+        if let Some(u) = used.get_mut(n as usize) {
+            *u = true;
+        }
+    }
+    let isolated_nodes = used.iter().filter(|u| !**u).count();
+
+    let mut degenerate_faces = 0usize;
+    for f in 0..mesh.face_count() {
+        let corners = mesh.face(f);
+        let mut bad = corners.len() < 3;
+        for i in 0..corners.len() {
+            if corners[i] == corners[(i + 1) % corners.len()] {
+                bad = true;
+            }
+        }
+        if !bad {
+            // planar zero-area check
+            let mut sum = 0.0;
+            for i in 0..corners.len() {
+                let a = mesh.node_xy[corners[i] as usize];
+                let b = mesh.node_xy[corners[(i + 1) % corners.len()] as usize];
+                sum += a[0] * b[1] - b[0] * a[1];
+            }
+            if (sum * 0.5).abs() < 1e-18 {
+                bad = true;
+            }
+        }
+        if bad {
+            degenerate_faces += 1;
+        }
+    }
+    let mut self_loops = 0usize;
+    for &[a, b] in &mesh.edges {
+        if a == b {
+            self_loops += 1;
+        }
+    }
+    let mut issues: Vec<Value> = Vec::new();
+    let mut push = |kind: &str, severity: &str, count: usize, message: &str| {
+        if count > 0 {
+            issues.push(
+                json!({ "kind": kind, "severity": severity, "count": count, "message": message }),
+            );
+        }
+    };
+    push(
+        "isolated_nodes",
+        "warning",
+        isolated_nodes,
+        "nodes not referenced by any face",
+    );
+    push(
+        "degenerate_faces",
+        "error",
+        degenerate_faces,
+        "faces with duplicate corners or zero planar area",
+    );
+    push(
+        "missing_node_z",
+        "warning",
+        mesh.node_z_missing,
+        "node z values that are NaN/fill",
+    );
+    if matches!(mesh.crs, d3d_core::Crs::Unknown) {
+        push(
+            "unknown_crs",
+            "warning",
+            1,
+            "CRS could not be determined from attributes/units",
+        );
+    }
+    push(
+        "edge_self_loops",
+        "error",
+        self_loops,
+        "edges connecting a node to itself",
+    );
+    if mesh.face_count() == 0 {
+        push("no_faces", "error", 1, "mesh has no faces");
+    }
+    let valid = issues.is_empty();
+    json!({
+        "file": file.display().to_string(),
+        "valid": valid,
+        "counts": { "nodes": n_nodes, "faces": mesh.face_count(), "edges": mesh.edge_count() },
+        "issues": issues,
+        "summary": {
+            "isolated_nodes": isolated_nodes,
+            "degenerate_faces": degenerate_faces,
+            "missing_node_z": mesh.node_z_missing,
+            "edge_self_loops": self_loops,
+            "crs": mesh.crs,
+        }
+    })
+}
+
+fn cmd_validate(cli: &Cli, file: &Path, strict: bool) -> Result<Outcome, D3dError> {
+    let mesh = read_ugrid(file, &read_opts(cli))?;
+    let report = validate_report(&mesh, file);
+    let valid = report["valid"].as_bool().unwrap_or(false);
+    if strict && !valid {
+        let value = json!({
             "schema_version": SCHEMA_VERSION,
-            "ok": true,
-            "command": "describe",
-            "name": "d3d-cli",
-            "version": env!("CARGO_PKG_VERSION"),
-            "global_flags": ["--json", "--quiet", "--backend", "--adapter", "--timeout"],
-            "exit_codes": {
-                "0": "ok", "1": "IO/runtime", "2": "bad args",
-                "3": "missing mesh topology/unsupported format", "4": "CRS mismatch",
-                "5": "missing file/corrupt workspace", "6": "no suitable adapter/GPU",
-                "7": "validation failed", "8": "timeout/cancelled"
-            },
-            "commands_m0": ["adapters", "self-check", "probe", "describe"],
-            "reserved_phase1_commands": ["inspect", "stats", "validate", "query", "render", "workspace", "batch"],
-            "reserved_phase2_commands": ["times", "render --time", "animate"]
-        })),
+            "ok": false,
+            "command": "validate",
+            "error": { "code": ExitCode::ValidationFailed.as_i32(), "kind": "ValidationFailed", "message": "validation issues found (strict mode)" },
+            "report": report,
+        });
+        return Ok(Outcome::Fail {
+            value,
+            code: ExitCode::ValidationFailed,
+        });
+    }
+    Ok(Outcome::Ok(json!({
+        "schema_version": SCHEMA_VERSION,
+        "ok": true,
+        "command": "validate",
+        "strict": strict,
+        "report": report,
+    })))
+}
+
+fn parse_points(arg: &str) -> Result<Vec<(f64, f64)>, D3dError> {
+    let trimmed = arg.trim();
+    let text: String;
+    let content: &str = if trimmed.starts_with('[') {
+        trimmed
+    } else if Path::new(trimmed).exists() {
+        text = std::fs::read_to_string(trimmed)
+            .map_err(|e| D3dError::BadArgs(format!("cannot read points file: {e}")))?;
+        text.trim()
+    } else {
+        // inline "lon,lat;lon,lat"
+        let mut pts = Vec::new();
+        for pair in trimmed.split(';').filter(|s| !s.trim().is_empty()) {
+            let t: Vec<&str> = pair.split(',').collect();
+            if t.len() != 2 {
+                return Err(D3dError::BadArgs(format!("invalid point `{pair}`")));
+            }
+            let x: f64 = t[0]
+                .trim()
+                .parse()
+                .map_err(|_| D3dError::BadArgs(format!("invalid lon `{}`", t[0])))?;
+            let y: f64 = t[1]
+                .trim()
+                .parse()
+                .map_err(|_| D3dError::BadArgs(format!("invalid lat `{}`", t[1])))?;
+            pts.push((x, y));
+        }
+        return Ok(pts);
+    };
+    if content.starts_with('[') {
+        let vals: Vec<Value> = serde_json::from_str(content)
+            .map_err(|e| D3dError::BadArgs(format!("invalid points JSON: {e}")))?;
+        let mut pts = Vec::new();
+        for v in vals {
+            match v {
+                Value::Array(a) if a.len() >= 2 => {
+                    let x = a[0]
+                        .as_f64()
+                        .ok_or_else(|| D3dError::BadArgs("point x not a number".into()))?;
+                    let y = a[1]
+                        .as_f64()
+                        .ok_or_else(|| D3dError::BadArgs("point y not a number".into()))?;
+                    pts.push((x, y));
+                }
+                Value::Object(o) => {
+                    let x = o
+                        .get("lon")
+                        .or_else(|| o.get("x"))
+                        .and_then(|v| v.as_f64())
+                        .ok_or_else(|| D3dError::BadArgs("point object needs lon/x".into()))?;
+                    let y = o
+                        .get("lat")
+                        .or_else(|| o.get("y"))
+                        .and_then(|v| v.as_f64())
+                        .ok_or_else(|| D3dError::BadArgs("point object needs lat/y".into()))?;
+                    pts.push((x, y));
+                }
+                _ => return Err(D3dError::BadArgs("bad point entry".into())),
+            }
+        }
+        Ok(pts)
+    } else {
+        // CSV: lon,lat per line (optional header line)
+        let mut pts = Vec::new();
+        for (i, line) in content.lines().enumerate() {
+            let l = line.trim();
+            if l.is_empty() || l.starts_with('#') {
+                continue;
+            }
+            let parts: Vec<&str> = l
+                .split([',', ' ', '\t', ';'])
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            match (parts[0].parse::<f64>(), parts[1].parse::<f64>()) {
+                (Ok(x), Ok(y)) => pts.push((x, y)),
+                _ if i == 0 => continue, // header row
+                _ => {
+                    return Err(D3dError::BadArgs(format!("invalid CSV point line: `{l}`")));
+                }
+            }
+        }
+        Ok(pts)
+    }
+}
+
+fn point_result(mesh: &Mesh, index: &MeshQueryIndex, x: f64, y: f64) -> Value {
+    let face = index.face_at(mesh, x, y);
+    let face_info = face.map(|f| index.face_info(mesh, f));
+    let nearest = index.nearest_node(mesh, x, y);
+    let nearest_info = nearest.map(|(n, dist)| {
+        let nq: NodeQuery = index.node_info(mesh, n);
+        json!({ "node_id": nq.node_id, "distance": dist, "z": nq.z, "x": nq.x, "y": nq.y })
+    });
+    json!({
+        "x": x,
+        "y": y,
+        "hit": face_info.is_some(),
+        "face": face_info,
+        "nearest_node": nearest_info,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_query(
+    mesh: &Mesh,
+    index: &MeshQueryIndex,
+    lon: Option<f64>,
+    lat: Option<f64>,
+    face: Option<usize>,
+    node: Option<usize>,
+    points: Option<&str>,
+) -> Result<Value, D3dError> {
+    if let Some(pts_arg) = points {
+        let pts = parse_points(pts_arg)?;
+        let results: Vec<Value> = pts
+            .iter()
+            .map(|&(x, y)| {
+                let mut v = point_result(mesh, index, x, y);
+                v["input"] = json!([x, y]);
+                v
+            })
+            .collect();
+        return Ok(json!({ "mode": "points", "count": results.len(), "results": results }));
+    }
+    match (lon, lat, face, node) {
+        (Some(x), Some(y), None, None) => {
+            Ok(json!({ "mode": "point", "result": point_result(mesh, index, x, y) }))
+        }
+        (None, None, Some(f), None) => {
+            if f >= mesh.face_count() {
+                return Err(D3dError::Validation(format!(
+                    "face {f} out of range (0..{})",
+                    mesh.face_count()
+                )));
+            }
+            Ok(json!({ "mode": "face", "face": index.face_info(mesh, f) }))
+        }
+        (None, None, None, Some(n)) => {
+            if n >= mesh.node_count() {
+                return Err(D3dError::Validation(format!(
+                    "node {n} out of range (0..{})",
+                    mesh.node_count()
+                )));
+            }
+            Ok(json!({ "mode": "node", "node": index.node_info(mesh, n) }))
+        }
+        _ => Err(D3dError::BadArgs(
+            "query needs exactly one of: --lon X --lat Y | --face ID | --node ID | --points ..."
+                .into(),
+        )),
+    }
+}
+
+fn cmd_query(
+    cli: &Cli,
+    file: &Path,
+    lon: Option<f64>,
+    lat: Option<f64>,
+    face: Option<usize>,
+    node: Option<usize>,
+    points: Option<&str>,
+) -> Result<Value, D3dError> {
+    let mesh = read_ugrid(file, &read_opts(cli))?;
+    let index = MeshQueryIndex::build(&mesh);
+    let body = execute_query(&mesh, &index, lon, lat, face, node, points)?;
+    let mut out = json!({
+        "schema_version": SCHEMA_VERSION,
+        "ok": true,
+        "command": "query",
+        "file": file.display().to_string(),
+        "crs": mesh.crs,
+    });
+    if let Value::Object(m) = body {
+        for (k, v) in m {
+            out[k] = v;
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Workspace commands (.d3dv.json shared schema from d3d-core)
+// ---------------------------------------------------------------------------
+
+fn workspace_read(path: &Path) -> Result<Workspace, D3dError> {
+    if !path.exists() {
+        return Err(D3dError::Corrupt(format!(
+            "workspace file not found: {}",
+            path.display()
+        )));
+    }
+    let text = std::fs::read_to_string(path)?;
+    let ws: Workspace = serde_json::from_str(&text)
+        .map_err(|e| D3dError::Corrupt(format!("corrupt workspace JSON: {e}")))?;
+    if ws.schema_version != SCHEMA_VERSION {
+        return Err(D3dError::Corrupt(format!(
+            "unsupported workspace schema_version {} (expected {SCHEMA_VERSION})",
+            ws.schema_version
+        )));
+    }
+    Ok(ws)
+}
+
+fn workspace_write(path: &Path, ws: &Workspace) -> Result<(), D3dError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = serde_json::to_string_pretty(ws).map_err(|e| D3dError::Other(e.to_string()))?;
+    let tmp = path.with_file_name(format!(
+        ".{}.tmp-{}",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("workspace"),
+        std::process::id()
+    ));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn parse_kind(s: &str) -> Result<LayerKind, D3dError> {
+    match s {
+        "mesh_fill" | "meshfill" => Ok(LayerKind::MeshFill),
+        "mesh_edges" | "meshedges" => Ok(LayerKind::MeshEdges),
+        "mesh_nodes" | "meshnodes" => Ok(LayerKind::MeshNodes),
+        "polyline" | "pli" => Ok(LayerKind::Polyline),
+        other => Err(D3dError::BadArgs(format!(
+            "unknown layer kind `{other}` (mesh_fill|mesh_edges|mesh_nodes|polyline)"
+        ))),
+    }
+}
+
+fn parse_stretch(s: &str) -> Result<Stretch, D3dError> {
+    match s {
+        "linear" => Ok(Stretch::Linear),
+        "symlog" => Ok(Stretch::Symlog),
+        "power" => Ok(Stretch::Power),
+        other => Err(D3dError::BadArgs(format!(
+            "unknown stretch `{other}` (linear|symlog|power)"
+        ))),
+    }
+}
+
+fn cmd_workspace(_cli: &Cli, cmd: &WorkspaceCmd) -> Result<Value, D3dError> {
+    match cmd {
+        WorkspaceCmd::Create { path, force } => {
+            if path.exists() && !*force {
+                return Err(D3dError::Other(format!(
+                    "workspace already exists: {} (use --force to overwrite)",
+                    path.display()
+                )));
+            }
+            let ws = Workspace::default();
+            workspace_write(path, &ws)?;
+            Ok(json!({
+                "schema_version": SCHEMA_VERSION, "ok": true, "command": "workspace create",
+                "workspace": path.display().to_string(), "layers": 0,
+            }))
+        }
+        WorkspaceCmd::AddLayer {
+            workspace,
+            id,
+            name,
+            source,
+            kind,
+            scalar,
+            hidden,
+        } => {
+            let mut ws = workspace_read(workspace)?;
+            if ws.layers.iter().any(|l| &l.id == id) {
+                return Err(D3dError::Validation(format!(
+                    "layer id `{id}` already exists"
+                )));
+            }
+            let kind = parse_kind(kind)?;
+            let layer = LayerSpec {
+                id: id.clone(),
+                name: if name.is_empty() {
+                    id.clone()
+                } else {
+                    name.clone()
+                },
+                source: source.clone(),
+                kind,
+                visible: !hidden,
+                style: d3d_core::types::StyleSpec {
+                    opacity: 1.0,
+                    ..Default::default()
+                },
+                scalar: scalar.clone(),
+                time_axis: None,
+            };
+            let value = serde_json::to_value(&layer).map_err(|e| D3dError::Other(e.to_string()))?;
+            ws.layers.push(layer);
+            workspace_write(workspace, &ws)?;
+            Ok(json!({
+                "schema_version": SCHEMA_VERSION, "ok": true, "command": "workspace add-layer",
+                "workspace": workspace.display().to_string(), "layer": value,
+            }))
+        }
+        WorkspaceCmd::SetStyle {
+            workspace,
+            id,
+            colormap,
+            range_min,
+            range_max,
+            stretch,
+            reverse,
+            opacity,
+            edge_width,
+            point_size,
+            scalar,
+        } => {
+            let mut ws = workspace_read(workspace)?;
+            let layer = ws
+                .layers
+                .iter_mut()
+                .find(|l| &l.id == id)
+                .ok_or_else(|| D3dError::Validation(format!("layer id `{id}` not found")))?;
+            if let Some(v) = colormap {
+                layer.style.colormap = v.clone();
+            }
+            if let Some(v) = range_min {
+                layer.style.range_min = Some(*v);
+            }
+            if let Some(v) = range_max {
+                layer.style.range_max = Some(*v);
+            }
+            if let Some(v) = stretch {
+                layer.style.stretch = parse_stretch(v)?;
+            }
+            if let Some(v) = reverse {
+                layer.style.reverse = *v;
+            }
+            if let Some(v) = opacity {
+                layer.style.opacity = *v;
+            }
+            if let Some(v) = edge_width {
+                layer.style.edge_width = *v;
+            }
+            if let Some(v) = point_size {
+                layer.style.point_size = *v;
+            }
+            if let Some(v) = scalar {
+                layer.scalar = Some(v.clone());
+            }
+            let value =
+                serde_json::to_value(&*layer).map_err(|e| D3dError::Other(e.to_string()))?;
+            workspace_write(workspace, &ws)?;
+            Ok(json!({
+                "schema_version": SCHEMA_VERSION, "ok": true, "command": "workspace set-style",
+                "workspace": workspace.display().to_string(), "layer": value,
+            }))
+        }
+        WorkspaceCmd::RemoveLayer { workspace, id } => {
+            let mut ws = workspace_read(workspace)?;
+            let before = ws.layers.len();
+            ws.layers.retain(|l| &l.id != id);
+            if ws.layers.len() == before {
+                return Err(D3dError::Validation(format!("layer id `{id}` not found")));
+            }
+            workspace_write(workspace, &ws)?;
+            Ok(json!({
+                "schema_version": SCHEMA_VERSION, "ok": true, "command": "workspace remove-layer",
+                "workspace": workspace.display().to_string(), "removed": id, "remaining": ws.layers.len(),
+            }))
+        }
+        WorkspaceCmd::List { workspace } => {
+            let ws = workspace_read(workspace)?;
+            Ok(json!({
+                "schema_version": SCHEMA_VERSION, "ok": true, "command": "workspace list",
+                "workspace": workspace.display().to_string(),
+                "layers": serde_json::to_value(&ws.layers).map_err(|e| D3dError::Other(e.to_string()))?,
+            }))
+        }
+        WorkspaceCmd::Validate { workspace } => {
+            let mut issues: Vec<Value> = Vec::new();
+            let ws = match workspace_read(workspace) {
+                Ok(ws) => ws,
+                Err(e) => {
+                    return Ok(json!({
+                        "schema_version": SCHEMA_VERSION, "ok": true, "command": "workspace validate",
+                        "workspace": workspace.display().to_string(), "valid": false,
+                        "issues": [ { "kind": "corrupt_or_missing", "message": e.to_string() } ],
+                    }));
+                }
+            };
+            let mut ids = std::collections::HashSet::new();
+            for l in &ws.layers {
+                if !ids.insert(l.id.clone()) {
+                    issues.push(json!({ "kind": "duplicate_id", "layer": l.id }));
+                }
+                if l.id.trim().is_empty() {
+                    issues.push(json!({ "kind": "empty_id" }));
+                }
+                if l.source.trim().is_empty() {
+                    issues.push(json!({ "kind": "empty_source", "layer": l.id }));
+                } else {
+                    let src = Path::new(&l.source);
+                    let rel = workspace
+                        .parent()
+                        .map(|p| p.join(src))
+                        .unwrap_or_else(|| src.to_path_buf());
+                    if !src.exists() && !rel.exists() {
+                        issues.push(
+                            json!({ "kind": "missing_source", "layer": l.id, "source": l.source }),
+                        );
+                    }
+                }
+                if l.style.opacity < 0.0 || l.style.opacity > 1.0 {
+                    issues.push(json!({ "kind": "opacity_out_of_range", "layer": l.id }));
+                }
+            }
+            Ok(json!({
+                "schema_version": SCHEMA_VERSION, "ok": true, "command": "workspace validate",
+                "workspace": workspace.display().to_string(),
+                "valid": issues.is_empty(),
+                "schema_version_ok": ws.schema_version == SCHEMA_VERSION,
+                "layer_count": ws.layers.len(),
+                "issues": issues,
+            }))
+        }
+        WorkspaceCmd::Inspect { workspace } => {
+            let ws = workspace_read(workspace)?;
+            let layers: Vec<Value> = ws
+                .layers
+                .iter()
+                .map(|l| {
+                    let src = Path::new(&l.source);
+                    let rel = workspace
+                        .parent()
+                        .map(|p| p.join(src))
+                        .unwrap_or_else(|| src.to_path_buf());
+                    json!({
+                        "id": l.id, "name": l.name, "source": l.source, "kind": l.kind,
+                        "visible": l.visible, "scalar": l.scalar,
+                        "source_exists": src.exists() || rel.exists(),
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "schema_version": SCHEMA_VERSION, "ok": true, "command": "workspace inspect",
+                "workspace": workspace.display().to_string(),
+                "schema_version_value": ws.schema_version,
+                "layer_count": ws.layers.len(),
+                "layers": layers,
+                "view": ws.view,
+                "overlays": ws.overlays,
+            }))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Batch: load each file once, run many operations
+// ---------------------------------------------------------------------------
+
+struct Cache {
+    meshes: HashMap<PathBuf, Arc<Mesh>>,
+    indices: HashMap<PathBuf, Arc<MeshQueryIndex>>,
+    infos: HashMap<PathBuf, d3d_core::DatasetInfo>,
+}
+
+impl Cache {
+    fn new() -> Self {
+        Self {
+            meshes: HashMap::new(),
+            indices: HashMap::new(),
+            infos: HashMap::new(),
+        }
+    }
+    fn info(&mut self, path: &Path) -> Result<&d3d_core::DatasetInfo, D3dError> {
+        let key = path.to_path_buf();
+        if !self.infos.contains_key(&key) {
+            let info = inspect_dataset(path)?;
+            self.infos.insert(key.clone(), info);
+        }
+        Ok(self.infos.get(&key).unwrap())
+    }
+    fn mesh(&mut self, path: &Path, cli: &Cli) -> Result<Arc<Mesh>, D3dError> {
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if let Some(m) = self.meshes.get(&key) {
+            return Ok(m.clone());
+        }
+        let mesh = Arc::new(read_ugrid(path, &read_opts(cli))?);
+        let index = Arc::new(MeshQueryIndex::build(&mesh));
+        self.indices.insert(key.clone(), index);
+        self.meshes.insert(key.clone(), mesh.clone());
+        Ok(mesh)
+    }
+    fn index(
+        &mut self,
+        path: &Path,
+        cli: &Cli,
+    ) -> Result<(Arc<Mesh>, Arc<MeshQueryIndex>), D3dError> {
+        let mesh = self.mesh(path, cli)?;
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let idx = self
+            .indices
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| D3dError::Other("spatial index missing after load".into()))?;
+        Ok((mesh, idx))
+    }
+}
+
+fn batch_inspect(
+    cache: &mut Cache,
+    cli: &Cli,
+    file: &Path,
+    all_vars: bool,
+) -> Result<Value, D3dError> {
+    let t0 = Instant::now();
+    let info = cache.info(file)?.clone();
+    let (node_count, bbox) = read_node_bbox(file)?;
+    let face_count = var_dim0(&info, &info.face_nodes_variable);
+    let edge_count = info
+        .edge_nodes_variable
+        .as_deref()
+        .and_then(|v| var_dim0(&info, v));
+    let mut vars: Vec<Value> = Vec::new();
+    for v in &info.variables {
+        if !all_vars && v.classification != VariableClass::Data {
+            continue;
+        }
+        vars.push(serde_json::to_value(v).map_err(|e| D3dError::Other(e.to_string()))?);
+    }
+    let mut out = json!({
+        "op": "inspect",
+        "ok": true,
+        "file": file.display().to_string(),
+        "container": info.container,
+        "counts": { "nodes": node_count, "faces": face_count, "edges": edge_count },
+        "crs": info.crs,
+        "bbox": bbox,
+        "data_variables": info.data_variables(),
+        "variables": vars,
+    });
+    if !cli.no_timing {
+        out["timing"] = json!({ "load_ms": t0.elapsed().as_secs_f64() * 1000.0 });
+    }
+    Ok(out)
+}
+
+fn cmd_batch(cli: &Cli, script: &str) -> Result<Value, D3dError> {
+    let text = if script == "-" {
+        let mut s = String::new();
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .map_err(|e| D3dError::BadArgs(format!("cannot read stdin: {e}")))?;
+        s
+    } else {
+        std::fs::read_to_string(script)
+            .map_err(|e| D3dError::Corrupt(format!("cannot read batch script `{script}`: {e}")))?
+    };
+    let parsed: Value = serde_json::from_str(&text)
+        .map_err(|e| D3dError::BadArgs(format!("invalid batch JSON: {e}")))?;
+    let ops = if let Some(arr) = parsed.as_array() {
+        arr.clone()
+    } else if let Some(arr) = parsed.get("ops").and_then(|v| v.as_array()) {
+        arr.clone()
+    } else {
+        return Err(D3dError::BadArgs(
+            "batch script must be a JSON array of ops or {\"ops\":[...]}".into(),
+        ));
+    };
+    let mut cache = Cache::new();
+    let mut results = Vec::with_capacity(ops.len());
+    for (i, op) in ops.iter().enumerate() {
+        let kind = op
+            .get("op")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| D3dError::BadArgs(format!("batch op #{i} missing `op`")))?;
+        let file_opt = op
+            .get("file")
+            .or_else(|| op.get("input"))
+            .and_then(|v| v.as_str())
+            .map(PathBuf::from);
+        if kind != "render" && file_opt.is_none() {
+            return Err(D3dError::BadArgs(format!("batch op #{i} missing `file`")));
+        }
+        if !cli.quiet {
+            let shown = file_opt
+                .as_ref()
+                .map(|f| f.display().to_string())
+                .unwrap_or_default();
+            eprintln!("batch: [{}/{}] {} {}", i + 1, ops.len(), kind, shown);
+        }
+        let file = file_opt.unwrap_or_default();
+        let value = match kind {
+            "inspect" => {
+                let all_vars = op
+                    .get("all_vars")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                batch_inspect(&mut cache, cli, &file, all_vars)?
+            }
+            "stats" => {
+                let var = op.get("var").and_then(|v| v.as_str()).unwrap_or("z");
+                let mesh = cache.mesh(&file, cli)?;
+                let mut v = stats_from_mesh(cli, &mesh, &file, var)?;
+                v["op"] = json!("stats");
+                v
+            }
+            "validate" => {
+                let mesh = cache.mesh(&file, cli)?;
+                let mut report = validate_report(&mesh, &file);
+                report["op"] = json!("validate");
+                report["ok"] = json!(true);
+                report
+            }
+            "query" => {
+                let (mesh, index) = cache.index(&file, cli)?;
+                let body = execute_query(
+                    &mesh,
+                    &index,
+                    op.get("lon").and_then(|v| v.as_f64()),
+                    op.get("lat").and_then(|v| v.as_f64()),
+                    op.get("face").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    op.get("node").and_then(|v| v.as_u64()).map(|v| v as usize),
+                    op.get("points").and_then(|v| v.as_str()),
+                )?;
+                let mut v = json!({ "op": "query", "ok": true, "file": file.display().to_string(), "crs": mesh.crs });
+                if let Value::Object(m) = body {
+                    for (k, val) in m {
+                        v[k] = val;
+                    }
+                }
+                v
+            }
+            "render" => {
+                let spec = render_spec_from_json(op)?;
+                let mut v = render_spec_execute(cli, &spec)?;
+                v["op"] = json!("render");
+                v
+            }
+            other => {
+                return Err(D3dError::BadArgs(format!(
+                    "batch op #{i}: unknown op `{other}`"
+                )));
+            }
+        };
+        results.push(value);
+    }
+    Ok(Value::Array(results))
+}
+
+fn map_render_err(e: d3d_render::RenderError) -> D3dError {
+    match e {
+        d3d_render::RenderError::NoAdapter(m) => D3dError::NoAdapter(m),
+        d3d_render::RenderError::Io(io) => D3dError::Io(io),
+        other => D3dError::Other(other.to_string()),
+    }
+}
+
+fn parse_quality(s: &str) -> Result<Quality, D3dError> {
+    match s.to_ascii_lowercase().as_str() {
+        "auto" => Ok(Quality::Auto),
+        "high" => Ok(Quality::High),
+        "balanced" => Ok(Quality::Balanced),
+        "fast" => Ok(Quality::Fast),
+        other => Err(D3dError::BadArgs(format!(
+            "unknown quality `{other}` (auto|high|balanced|fast)"
+        ))),
+    }
+}
+
+fn parse_on_off(s: &str, what: &str) -> Result<String, D3dError> {
+    let v = s.to_ascii_lowercase();
+    match v.as_str() {
+        "auto" | "on" | "off" => Ok(v),
+        other => Err(D3dError::BadArgs(format!(
+            "unknown {what} mode `{other}` (auto|on|off)"
+        ))),
+    }
+}
+
+fn fnv1a64_hex(data: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+#[derive(Default)]
+struct RenderSpec {
+    input: PathBuf,
+    out: PathBuf,
+    width: Option<u32>,
+    height: Option<u32>,
+    bbox: Option<String>,
+    layers: Option<String>,
+    colormap: Option<String>,
+    range: Option<String>,
+    auto_percentile: Option<String>,
+    stretch: Option<String>,
+    colorbar: bool,
+    scale_bar: bool,
+    graticule: bool,
+    edges: Option<String>,
+    nodes: Option<String>,
+    theme: Option<String>,
+    quality: Option<String>,
+    time: Option<String>,
+    save_workspace: Option<PathBuf>,
+}
+
+fn render_spec_from_cmd(cli: &Cli) -> Option<RenderSpec> {
+    if let Some(Commands::Render {
+        input,
+        out,
+        width,
+        height,
+        bbox,
+        fit: _,
+        layers,
+        colormap,
+        range,
+        auto_percentile,
+        stretch,
+        colorbar,
+        scale_bar,
+        graticule,
+        edges,
+        nodes,
+        theme,
+        quality,
+        time,
+        save_workspace,
+    }) = cli.command.as_ref()
+    {
+        Some(RenderSpec {
+            input: input.clone(),
+            out: out.clone(),
+            width: *width,
+            height: *height,
+            bbox: bbox.clone(),
+            layers: layers.clone(),
+            colormap: colormap.clone(),
+            range: range.clone(),
+            auto_percentile: auto_percentile.clone(),
+            stretch: stretch.clone(),
+            colorbar: *colorbar,
+            scale_bar: *scale_bar,
+            graticule: *graticule,
+            edges: edges.clone(),
+            nodes: nodes.clone(),
+            theme: theme.clone(),
+            quality: quality.clone(),
+            time: time.clone(),
+            save_workspace: save_workspace.clone(),
+        })
+    } else {
+        None
+    }
+}
+
+fn render_spec_from_json(v: &Value) -> Result<RenderSpec, D3dError> {
+    let input = v
+        .get("input")
+        .or_else(|| v.get("file"))
+        .and_then(|x| x.as_str())
+        .map(PathBuf::from)
+        .ok_or_else(|| D3dError::BadArgs("batch render op missing `input`/`file`".into()))?;
+    let out = v
+        .get("out")
+        .and_then(|x| x.as_str())
+        .map(PathBuf::from)
+        .ok_or_else(|| D3dError::BadArgs("batch render op missing `out`".into()))?;
+    Ok(RenderSpec {
+        input,
+        out,
+        width: v.get("width").and_then(|x| x.as_u64()).map(|x| x as u32),
+        height: v.get("height").and_then(|x| x.as_u64()).map(|x| x as u32),
+        bbox: v.get("bbox").and_then(|x| x.as_str()).map(String::from),
+        layers: v.get("layers").and_then(|x| x.as_str()).map(String::from),
+        colormap: v.get("colormap").and_then(|x| x.as_str()).map(String::from),
+        range: v.get("range").and_then(|x| x.as_str()).map(String::from),
+        auto_percentile: v
+            .get("auto_percentile")
+            .and_then(|x| x.as_str())
+            .map(String::from),
+        stretch: v.get("stretch").and_then(|x| x.as_str()).map(String::from),
+        colorbar: v.get("colorbar").and_then(|x| x.as_bool()).unwrap_or(false),
+        scale_bar: v
+            .get("scale_bar")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        graticule: v
+            .get("graticule")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false),
+        edges: v.get("edges").and_then(|x| x.as_str()).map(String::from),
+        nodes: v.get("nodes").and_then(|x| x.as_str()).map(String::from),
+        theme: v.get("theme").and_then(|x| x.as_str()).map(String::from),
+        quality: v.get("quality").and_then(|x| x.as_str()).map(String::from),
+        time: v.get("time").and_then(|x| x.as_str()).map(String::from),
+        save_workspace: v
+            .get("save_workspace")
+            .and_then(|x| x.as_str())
+            .map(PathBuf::from),
+    })
+}
+
+fn resolve_workspace_source(ws_path: &Path, source: &str) -> PathBuf {
+    let p = PathBuf::from(source);
+    if p.is_absolute() || p.exists() {
+        p
+    } else if let Some(parent) = ws_path.parent() {
+        parent.join(source)
+    } else {
+        p
+    }
+}
+
+fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> {
+    if spec.time.is_some() {
+        return Err(D3dError::UnsupportedFormat(
+            "time slicing (`--time`) is a Phase 2 feature (task117)".into(),
+        ));
+    }
+    if let Some(edges) = &spec.edges {
+        parse_on_off(edges, "edges")?;
+    }
+    if let Some(nodes) = &spec.nodes {
+        parse_on_off(nodes, "nodes")?;
+    }
+    let quality_mode = parse_quality(spec.quality.as_deref().unwrap_or("auto"))?;
+    let t0 = Instant::now();
+
+    let is_workspace = spec
+        .input
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    let (mesh, layer): (Mesh, Option<LayerSpec>) = if is_workspace {
+        let ws = workspace_read(&spec.input)?;
+        let layer = ws
+            .layers
+            .iter()
+            .find(|l| l.visible && !l.source.is_empty())
+            .cloned()
+            .ok_or_else(|| {
+                D3dError::Validation("workspace has no visible layer with a source".into())
+            })?;
+        let src = resolve_workspace_source(&spec.input, &layer.source);
+        let mesh = read_ugrid(&src, &read_opts(cli))?;
+        (mesh, Some(layer))
+    } else {
+        (read_ugrid(&spec.input, &read_opts(cli))?, None)
+    };
+    let _ = &layer;
+
+    let opts = adapter_opts(cli);
+    let ctx = GpuContext::new(&opts).map_err(map_render_err)?;
+    let mut renderer = SceneRenderer::new(&ctx.device);
+    let cpu = build_tiles(&mesh, DEFAULT_TARGET_FACES);
+    let mut gpu = renderer.create_mesh_resource(&ctx.device, &ctx.queue, cpu);
+    gpu.upload_all(&renderer, &ctx.device);
+
+    let (w, h) = (spec.width.unwrap_or(1280), spec.height.unwrap_or(800));
+    let bounds: TileAabb = if let Some(bb) = &spec.bbox {
+        let nums: Vec<f64> = bb
+            .split(',')
+            .map(|t| t.trim().parse::<f64>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| D3dError::BadArgs("--bbox needs 4 numbers x0,y0,x1,y1".into()))?;
+        if nums.len() != 4 {
+            return Err(D3dError::BadArgs(
+                "--bbox needs 4 numbers x0,y0,x1,y1".into(),
+            ));
+        }
+        let (a, b) = if mesh.crs.is_geographic() {
+            let a = d3d_core::geo::web_mercator_xy(nums[0], nums[1]);
+            let b = d3d_core::geo::web_mercator_xy(nums[2], nums[3]);
+            (a, b)
+        } else {
+            ([nums[0], nums[1]], [nums[2], nums[3]])
+        };
+        TileAabb {
+            min_x: a[0].min(b[0]),
+            max_x: a[0].max(b[0]),
+            min_y: a[1].min(b[1]),
+            max_y: a[1].max(b[1]),
+        }
+    } else {
+        gpu.bounds
+    };
+    let camera = Camera2D::fit_bounds(bounds, w as f64, h as f64, 0.04);
+    let decision = QualityGovernor::default().decide(quality_mode);
+    let mut lo = LayerDrawOptions::default();
+    if let Some(mode) = &spec.edges {
+        match mode.as_str() {
+            "off" => lo.draw_edges = false,
+            "on" => {
+                lo.draw_edges = true;
+                lo.force_edges = true;
+            }
+            _ => {}
+        }
+    }
+    if let Some(mode) = &spec.nodes {
+        match mode.as_str() {
+            "off" => lo.draw_nodes = false,
+            "on" => {
+                lo.draw_nodes = true;
+                lo.force_nodes = true;
+            }
+            _ => {}
+        }
+    }
+    let mut overlays = OverlayConfig {
+        colorbar: spec.colorbar,
+        scale_bar: spec.scale_bar,
+        graticule: spec.graticule,
+        title: None,
+        timestamp: None,
+        nan_swatch: false,
+    };
+    if is_workspace && let Ok(ws) = workspace_read(&spec.input) {
+        overlays.colorbar |= ws.overlays.colorbar;
+        overlays.scale_bar |= ws.overlays.scale_bar;
+        overlays.graticule |= ws.overlays.graticule;
+        if overlays.title.is_none() {
+            overlays.title = ws.overlays.title.clone();
+        }
+        if overlays.timestamp.is_none() {
+            overlays.timestamp = ws.overlays.timestamp.clone();
+        }
+    }
+    let clear = wgpu::Color {
+        r: 0.045,
+        g: 0.055,
+        b: 0.075,
+        a: 1.0,
+    };
+    let (rgba, stats) = renderer
+        .render_to_image(
+            &ctx.device,
+            &ctx.queue,
+            &gpu,
+            &camera,
+            &lo,
+            decision,
+            &overlays,
+            (w, h),
+            clear,
+        )
+        .map_err(map_render_err)?;
+    let png = write_png(w, h, &rgba).map_err(map_render_err)?;
+    if let Some(parent) = spec.out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&spec.out, &png)?;
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if let Some(ws_path) = &spec.save_workspace {
+        let ws = Workspace {
+            overlays: overlays.clone(),
+            layers: vec![LayerSpec {
+                id: "grid".into(),
+                name: spec
+                    .input
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("grid")
+                    .to_string(),
+                source: spec.input.display().to_string(),
+                kind: LayerKind::MeshFill,
+                visible: true,
+                style: StyleSpec {
+                    opacity: 1.0,
+                    ..Default::default()
+                },
+                scalar: Some("z".into()),
+                time_axis: None,
+            }],
+            ..Default::default()
+        };
+        workspace_write(ws_path, &ws)?;
+    }
+
+    let mut out = json!({
+        "schema_version": SCHEMA_VERSION,
+        "ok": true,
+        "command": "render",
+        "input": spec.input.display().to_string(),
+        "out": spec.out.display().to_string(),
+        "width": w,
+        "height": h,
+        "png_bytes": png.len(),
+        "pixel_hash": fnv1a64_hex(&rgba),
+        "pixel_hash_kind": "fnv1a64",
+        "adapter": { "name": ctx.report.name, "backend": ctx.report.backend, "device_type": ctx.report.device_type },
+        "stats": {
+            "visible_tiles": stats.visible_tiles,
+            "total_tiles": stats.total_tiles,
+            "uploaded_tiles": stats.uploaded_tiles,
+            "triangles_submitted": stats.triangles_submitted,
+            "lines_submitted": stats.lines_submitted,
+            "used_preview": stats.used_preview,
+            "drew_edges": stats.drew_edges,
+            "drew_nodes": stats.drew_nodes,
+            "sample_count": stats.sample_count,
+            "gpu_bytes": stats.gpu_bytes,
+        },
+        "style": {
+            "colormap": spec.colormap,
+            "range": spec.range,
+            "auto_percentile": spec.auto_percentile,
+            "stretch": spec.stretch,
+            "theme": spec.theme,
+            "layers": spec.layers,
+            "note": "M2 flat fill; colormap/LUT coloring arrives in task113 (M3)",
+        },
+    });
+    if !cli.no_timing {
+        out["timing"] = json!({ "load_ms": load_ms });
+    }
+    Ok(out)
+}
+
+fn cmd_render(cli: &Cli) -> Result<Value, D3dError> {
+    let spec = render_spec_from_cmd(cli)
+        .ok_or_else(|| D3dError::BadArgs("internal: render spec missing".into()))?;
+    render_spec_execute(cli, &spec)
+}
+
+fn describe_value() -> Value {
+    json!({
+        "schema_version": SCHEMA_VERSION,
+        "ok": true,
+        "command": "describe",
+        "name": "d3d-cli",
+        "version": env!("CARGO_PKG_VERSION"),
+        "global_flags": ["--json", "--quiet", "--backend", "--adapter", "--timeout", "--no-timing", "--describe"],
+        "exit_codes": {
+            "0": "ok", "1": "IO/runtime", "2": "bad args",
+            "3": "missing mesh topology/unsupported format", "4": "CRS mismatch",
+            "5": "missing file/corrupt workspace", "6": "no suitable adapter/GPU",
+            "7": "validation failed", "8": "timeout/cancelled"
+        },
+        "contract": {
+            "stdout": "single JSON object with --json; logs/progress only stderr/file",
+            "workspace_schema_version": SCHEMA_VERSION,
+            "workspace_file": ".d3dv.json (shared d3d-core serde schema; atomic writes)",
+            "batch_script": "JSON array of {op,file,...} or {\"ops\":[...]}; ops: inspect|stats|validate|query|render; files loaded once",
+            "points_input": "JSON array [[lon,lat],...] | CSV file | lon,lat;lon,lat",
+            "index_base": "face/node ids are 0-based",
+        },
+        "commands": {
+            "inspect": {"args": ["file", "--all-vars"], "output": "classification, counts, crs, bbox, fill_values, time_axis, data_variables, timing.load_ms"},
+            "stats": {"args": ["file", "--var z|area|edge_length|<column>", "--percentiles"], "output": "count, missing, min, p5, mean, median, p90, p95, max"},
+            "validate": {"args": ["file", "--strict"], "output": "report.valid, report.issues; --strict exits 7 when invalid"},
+            "query": {"args": ["file", "--lon X --lat Y | --face ID | --node ID | --points ..."], "output": "hit, face{face_id,nodes,centroid,z,area_m2}, nearest_node; CPU only (no GPU)"},
+            "render": {"args": ["input", "-o out.png", "--width/--height", "--bbox|--fit", "--colormap", "--range|--auto-percentile", "--stretch", "--colorbar", "--scale-bar", "--graticule", "--edges", "--nodes", "--theme", "--quality", "--time", "--save-workspace"], "output": "png + pixel hash (after M2 wiring)"},
+            "workspace": {"subcommands": ["create", "add-layer", "set-style", "remove-layer", "list", "validate", "inspect"], "kinds": ["mesh_fill", "mesh_edges", "mesh_nodes", "polyline"], "stretches": ["linear", "symlog", "power"]},
+            "batch": {"args": ["script.json|-"], "output": "JSON array of per-op results; each file loaded once"},
+            "adapters": {"output": "list of wgpu adapters (device_type Cpu = software fallback)"},
+            "self-check": {"output": "version, adapters, selected adapter, ffmpeg, netcdf_c_linked, log/config paths"},
+            "probe": {"args": ["file", "--all-vars"], "output": "raw netCDF dims/vars/attrs + container"},
+        }
+    })
+}
+
+fn dispatch(cli: &Cli) -> Result<Outcome, D3dError> {
+    if cli.describe || cli.command.is_none() {
+        return Ok(Outcome::Ok(describe_value()));
+    }
+    match cli.command.as_ref().unwrap() {
+        Commands::Adapters => cmd_adapters(cli).map(Outcome::Ok),
+        Commands::SelfCheck => cmd_self_check(cli).map(Outcome::Ok),
+        Commands::Probe { file, all_vars } => cmd_probe(cli, file, *all_vars).map(Outcome::Ok),
+        Commands::Inspect { file, all_vars } => cmd_inspect(cli, file, *all_vars).map(Outcome::Ok),
+        Commands::Stats { file, var, .. } => cmd_stats(cli, file, var).map(Outcome::Ok),
+        Commands::Validate { file, strict } => cmd_validate(cli, file, *strict),
+        Commands::Query {
+            file,
+            lon,
+            lat,
+            face,
+            node,
+            points,
+        } => cmd_query(cli, file, *lon, *lat, *face, *node, points.as_deref()).map(Outcome::Ok),
+        Commands::Render { .. } => cmd_render(cli).map(Outcome::Ok),
+        Commands::Workspace { cmd } => cmd_workspace(cli, cmd).map(Outcome::Ok),
+        Commands::Batch { script } => cmd_batch(cli, script).map(Outcome::Ok),
+        Commands::Describe => Ok(Outcome::Ok(describe_value())),
+    }
+}
+
+fn print_plain(cli: &Cli, value: &Value) {
+    if cli.json {
+        print_json(value);
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(value).unwrap_or_default()
+        );
     }
 }
 
@@ -218,36 +1832,14 @@ fn main() -> ProcExitCode {
             return ProcExitCode::from(ExitCode::BadArgs.as_i32() as u8);
         }
     };
-    match run(&cli) {
-        Ok(value) => {
-            if cli.json {
-                print_json(&value);
-            } else {
-                match &cli.command {
-                    Commands::Adapters => {
-                        if let Some(arr) = value.get("adapters").and_then(|v| v.as_array()) {
-                            if arr.is_empty() {
-                                println!("no adapters found");
-                            }
-                            for a in arr {
-                                println!(
-                                    "{} [{} / {}] driver={} {}",
-                                    a["name"].as_str().unwrap_or("?"),
-                                    a["backend"].as_str().unwrap_or("?"),
-                                    a["device_type"].as_str().unwrap_or("?"),
-                                    a["driver"].as_str().unwrap_or("?"),
-                                    a["driver_info"].as_str().unwrap_or("")
-                                );
-                            }
-                        }
-                    }
-                    _ => println!(
-                        "{}",
-                        serde_json::to_string_pretty(&value).unwrap_or_default()
-                    ),
-                }
-            }
+    match dispatch(&cli) {
+        Ok(Outcome::Ok(v)) => {
+            print_plain(&cli, &v);
             ProcExitCode::from(ExitCode::Ok.as_i32() as u8)
+        }
+        Ok(Outcome::Fail { value, code }) => {
+            print_plain(&cli, &value);
+            ProcExitCode::from(code.as_i32() as u8)
         }
         Err(err) => {
             let code = err.exit_code();

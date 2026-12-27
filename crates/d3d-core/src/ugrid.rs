@@ -584,6 +584,79 @@ pub fn inspect_dataset(path: &Path) -> Result<DatasetInfo, D3dError> {
     })
 }
 
+/// Reads an arbitrary numeric variable as f64, converting fill/non-finite values to NaN.
+pub fn read_variable_f64(path: &Path, name: &str) -> Result<Vec<f64>, D3dError> {
+    if !path.exists() {
+        return Err(D3dError::Corrupt(format!(
+            "file not found: {}",
+            path.display()
+        )));
+    }
+    let file = netcdf::open(path)?;
+    let v = read_var_f64(&file, name)?;
+    if v.dims.len() > 1 {
+        return Err(D3dError::UnsupportedFormat(format!(
+            "variable `{name}` is not a 1-D scalar column (dims {:?})",
+            v.dims
+        )));
+    }
+    let fill = attr_f64(&v.attrs, "_FillValue");
+    Ok(v.values
+        .into_iter()
+        .map(|raw| {
+            if raw.is_finite() && !is_fill(raw, fill) {
+                raw
+            } else {
+                f64::NAN
+            }
+        })
+        .collect())
+}
+
+/// Metadata-only discovery of node counts + bbox (reads only node x/y arrays).
+pub fn read_node_bbox(path: &Path) -> Result<(usize, Bbox), D3dError> {
+    if !path.exists() {
+        return Err(D3dError::Corrupt(format!(
+            "file not found: {}",
+            path.display()
+        )));
+    }
+    let file = netcdf::open(path)?;
+    let d = discover(&file)?;
+    let nx = read_var_f64(&file, &d.node_x)?;
+    let ny = read_var_f64(&file, &d.node_y)?;
+    if nx.values.len() != ny.values.len() || nx.values.is_empty() {
+        return Err(D3dError::Corrupt("node coordinates invalid".into()));
+    }
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    );
+    for i in 0..nx.values.len() {
+        let (x, y) = (nx.values[i], ny.values[i]);
+        if !x.is_finite() || !y.is_finite() {
+            return Err(D3dError::Corrupt(format!(
+                "node {i} has non-finite coordinate"
+            )));
+        }
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    Ok((
+        nx.values.len(),
+        Bbox {
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

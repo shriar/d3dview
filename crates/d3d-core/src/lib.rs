@@ -5,6 +5,7 @@ pub mod mesh;
 pub mod netcdf_probe;
 pub mod pli;
 pub mod progress;
+pub mod query;
 pub mod spike_grid;
 pub mod types;
 pub mod ugrid;

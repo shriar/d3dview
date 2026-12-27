@@ -1,0 +1,528 @@
+//! M4c agent-contract tests for `d3d-cli` (JSON stdout, exit codes, workspace, batch).
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_d3d-cli")
+}
+
+fn run(args: &[&str]) -> Output {
+    Command::new(bin())
+        .args(args)
+        .output()
+        .expect("run d3d-cli")
+}
+
+fn json_out(out: &Output) -> Value {
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!(
+            "stdout is not one JSON object: {e}\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    })
+}
+
+fn code(out: &Output) -> i32 {
+    out.status.code().unwrap_or(-1)
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("d3d-cli-test-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn thesis_grid(name: &str) -> Option<PathBuf> {
+    let root = std::env::var("D3D_THESIS_DATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from("/mnt/Job/Extra/002 - Research - focus/003 - MSc_Thesis")
+        });
+    let p = match name {
+        "test" => root.join("023 - Grid/test_grid_output/test_water_grid_net.nc"),
+        "v4" => root.join("013 - Grid_auto_builder/Whole_BoB_v4_grid_output/Whole_BoB_v4_net.nc"),
+        "v5" => root.join("013 - Grid_auto_builder/Whole_BoB_v5_grid_output/Whole_BoB_v5_net.nc"),
+        "notmesh" => root.join("015 - Tidal Model/code/gtsm_bob_subset.nc"),
+        _ => return None,
+    };
+    p.exists().then_some(p)
+}
+
+#[test]
+fn describe_flag_and_subcommand_contract() {
+    let out = run(&["--describe", "--json"]);
+    assert_eq!(code(&out), 0);
+    let v = json_out(&out);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["schema_version"], 1);
+    assert!(v["commands"]["inspect"].is_object());
+    assert!(v["contract"]["batch_script"].is_string());
+
+    let out2 = run(&["describe", "--json"]);
+    assert_eq!(code(&out2), 0);
+    assert_eq!(json_out(&out2)["name"], "d3d-cli");
+}
+
+#[test]
+fn bad_args_json_exit_2_and_missing_file_exit_5() {
+    let out = run(&["--json", "--bogus-flag"]);
+    assert_eq!(
+        code(&out),
+        2,
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = json_out(&out);
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["code"], 2);
+
+    let out = run(&["--json", "inspect", "/tmp/d3d-does-not-exist-xyz.nc"]);
+    assert_eq!(code(&out), 5);
+    let v = json_out(&out);
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["code"], 5);
+}
+
+#[test]
+fn workspace_lifecycle_commands() {
+    let dir = temp_dir("ws");
+    let ws = dir.join("demo.d3dv.json");
+    let ws_s = ws.to_str().unwrap();
+    let src = dir.join("grid.nc");
+    std::fs::write(&src, b"placeholder").unwrap();
+    let src_s = src.to_str().unwrap();
+
+    let out = run(&["--json", "workspace", "create", ws_s]);
+    assert_eq!(code(&out), 0);
+    assert_eq!(json_out(&out)["ok"], true);
+    // existing workspace without --force fails
+    let out = run(&["--json", "workspace", "create", ws_s]);
+    assert_ne!(code(&out), 0);
+
+    let out = run(&[
+        "--json",
+        "workspace",
+        "add-layer",
+        ws_s,
+        "--id",
+        "fill",
+        "--name",
+        "Bathymetry",
+        "--source",
+        src_s,
+        "--kind",
+        "mesh_fill",
+        "--scalar",
+        "z",
+    ]);
+    assert_eq!(
+        code(&out),
+        0,
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = json_out(&out);
+    assert_eq!(v["layer"]["id"], "fill");
+    assert_eq!(v["layer"]["scalar"], "z");
+    assert_eq!(v["layer"]["visible"], true);
+
+    // duplicate id rejected
+    let out = run(&[
+        "--json",
+        "workspace",
+        "add-layer",
+        ws_s,
+        "--id",
+        "fill",
+        "--source",
+        src_s,
+        "--kind",
+        "mesh_fill",
+    ]);
+    assert_ne!(code(&out), 0);
+
+    let out = run(&[
+        "--json",
+        "workspace",
+        "add-layer",
+        ws_s,
+        "--id",
+        "edges",
+        "--source",
+        src_s,
+        "--kind",
+        "mesh_edges",
+        "--hidden",
+    ]);
+    assert_eq!(code(&out), 0);
+    assert_eq!(json_out(&out)["layer"]["visible"], false);
+
+    let out = run(&[
+        "--json",
+        "workspace",
+        "set-style",
+        ws_s,
+        "--id",
+        "fill",
+        "--colormap",
+        "viridis",
+        "--range-min",
+        "-30",
+        "--range-max",
+        "10",
+        "--stretch",
+        "symlog",
+        "--reverse",
+        "true",
+        "--opacity",
+        "0.8",
+    ]);
+    assert_eq!(
+        code(&out),
+        0,
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = json_out(&out);
+    assert_eq!(v["layer"]["style"]["colormap"], "viridis");
+    assert_eq!(v["layer"]["style"]["stretch"], "symlog");
+    assert_eq!(v["layer"]["style"]["reverse"], true);
+    assert_eq!(v["layer"]["style"]["range_min"], -30.0);
+
+    let out = run(&["--json", "workspace", "list", ws_s]);
+    assert_eq!(json_out(&out)["layers"].as_array().unwrap().len(), 2);
+
+    let out = run(&["--json", "workspace", "validate", ws_s]);
+    assert_eq!(code(&out), 0);
+    assert_eq!(json_out(&out)["valid"], true);
+
+    let out = run(&["--json", "workspace", "remove-layer", ws_s, "--id", "edges"]);
+    assert_eq!(code(&out), 0);
+    assert_eq!(json_out(&out)["remaining"], 1);
+    let out = run(&["--json", "workspace", "remove-layer", ws_s, "--id", "nope"]);
+    assert_eq!(code(&out), 7);
+
+    // corrupt workspace -> exit 5 on read/list
+    std::fs::write(&ws, b"{not json").unwrap();
+    let out = run(&["--json", "workspace", "list", ws_s]);
+    assert_eq!(code(&out), 5);
+    assert_eq!(json_out(&out)["error"]["code"], 5);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn real_grid_commands_and_batch() {
+    let Some(grid) = thesis_grid("v4") else {
+        eprintln!("skipping real-grid CLI test: thesis data missing");
+        return;
+    };
+    let g = grid.to_str().unwrap();
+
+    let out = run(&["--json", "--no-timing", "inspect", g]);
+    assert_eq!(
+        code(&out),
+        0,
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = json_out(&out);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["container"], "NETCDF4/HDF5");
+    assert_eq!(v["counts"]["nodes"], 73371);
+    assert_eq!(v["counts"]["faces"], 74308);
+    assert_eq!(v["counts"]["edges"], 147681);
+    assert_eq!(v["crs"]["kind"], "geographic");
+    assert_eq!(v["crs"]["epsg"], 4326);
+    assert!(v.get("timing").is_none());
+    assert_eq!(v["time_axis"], Value::Null);
+    let names: Vec<&str> = v["variables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["name"].as_str().unwrap())
+        .collect();
+    assert!(names.contains(&"mesh2d_node_z"));
+    assert!(
+        !names.contains(&"mesh2d_crs"),
+        "non-data vars hidden unless --all-vars"
+    );
+    let out_all = run(&["--json", "inspect", g, "--all-vars"]);
+    let v_all = json_out(&out_all);
+    let all_names: Vec<&str> = v_all["variables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["name"].as_str().unwrap())
+        .collect();
+    assert!(all_names.contains(&"mesh2d_crs"));
+
+    let out = run(&["--json", "stats", g, "--var", "z"]);
+    assert_eq!(code(&out), 0);
+    let v = json_out(&out);
+    assert_eq!(v["var"], "z");
+    assert_eq!(v["location"], "node");
+    assert!((v["min"].as_f64().unwrap() - (-3956.824793885813)).abs() < 1e-6);
+    assert_eq!(v["missing"], 0);
+
+    let out = run(&["--json", "validate", g]);
+    assert_eq!(code(&out), 0);
+    let v = json_out(&out);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["report"]["valid"], true);
+    assert_eq!(v["report"]["counts"]["faces"], 74308);
+
+    // query by lon/lat inside BoB grid domain (v4 covers 79–99E, 9.8–23N)
+    let out = run(&["--json", "query", g, "--lon", "90.0", "--lat", "21.0"]);
+    assert_eq!(
+        code(&out),
+        0,
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = json_out(&out);
+    assert_eq!(v["mode"], "point");
+    assert_eq!(v["result"]["hit"], true);
+    assert!(v["result"]["face"]["face_id"].is_u64());
+    assert!(v["result"]["nearest_node"]["node_id"].is_u64());
+    let face_id = v["result"]["face"]["face_id"].as_u64().unwrap();
+    let out = run(&["--json", "query", g, "--face", &face_id.to_string()]);
+    assert_eq!(json_out(&out)["face"]["face_id"], face_id);
+    let out = run(&["--json", "query", g, "--node", "0"]);
+    assert_eq!(json_out(&out)["node"]["node_id"], 0);
+
+    // points via inline JSON
+    let out = run(&[
+        "--json",
+        "query",
+        g,
+        "--points",
+        "[[90.0,21.0],[90.1,21.1]]",
+    ]);
+    assert_eq!(code(&out), 0);
+    let v = json_out(&out);
+    assert_eq!(v["count"], 2);
+    assert_eq!(v["results"].as_array().unwrap().len(), 2);
+
+    // batch: inspect + stats + query + validate; single JSON array
+    let dir = temp_dir("batch");
+    let script = dir.join("script.json");
+    std::fs::write(
+        &script,
+        serde_json::to_string(&serde_json::json!([
+            {"op": "inspect", "file": g},
+            {"op": "stats", "file": g, "var": "area"},
+            {"op": "query", "file": g, "lon": 90.0, "lat": 21.0},
+            {"op": "validate", "file": g}
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let out = run(&["--json", "batch", script.to_str().unwrap()]);
+    assert_eq!(
+        code(&out),
+        0,
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let arr = json_out(&out);
+    let arr = arr.as_array().expect("batch returns JSON array");
+    assert_eq!(arr.len(), 4);
+    assert_eq!(arr[1]["op"], "stats");
+    assert_eq!(arr[1]["location"], "face");
+    assert_eq!(arr[2]["op"], "query");
+    assert_eq!(arr[3]["op"], "validate");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unsupported_file_exit_3() {
+    let Some(notmesh) = thesis_grid("notmesh") else {
+        return;
+    };
+    let out = run(&["--json", "inspect", notmesh.to_str().unwrap()]);
+    assert_eq!(
+        code(&out),
+        3,
+        "got {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let v = json_out(&out);
+    assert_eq!(v["error"]["code"], 3);
+    let out = run(&["--json", "validate", notmesh.to_str().unwrap()]);
+    assert_eq!(code(&out), 3);
+}
+
+#[test]
+fn strict_validate_exit_7_when_issues() {
+    let Some(grid) = thesis_grid("v5") else {
+        return;
+    };
+    // v5 has mesh2d_node_z entirely fill -> missing_node_z warning -> strict exit 7
+    let out = run(&["--json", "validate", grid.to_str().unwrap(), "--strict"]);
+    assert_eq!(
+        code(&out),
+        7,
+        "stdout={}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let v = json_out(&out);
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["code"], 7);
+    assert_eq!(v["report"]["valid"], false);
+    let kinds: Vec<&str> = v["report"]["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["kind"].as_str().unwrap())
+        .collect();
+    assert!(kinds.contains(&"missing_node_z"));
+}
+
+#[test]
+fn render_command_deterministic_and_workspace_batch() {
+    let Some(grid) = thesis_grid("v4") else {
+        eprintln!("skipping render CLI test: thesis data missing");
+        return;
+    };
+    let dir = temp_dir("render");
+    let out1 = dir.join("a.png");
+    let out2 = dir.join("b.png");
+    let out3 = dir.join("batch.png");
+    let base_args = [
+        "--json",
+        "--no-timing",
+        "--backend",
+        "cpu",
+        "render",
+        grid.to_str().unwrap(),
+        "--width",
+        "400",
+        "--height",
+        "300",
+        "--colorbar",
+    ];
+    let run_out = |out: &PathBuf| {
+        let mut args: Vec<&str> = base_args.to_vec();
+        let out_s = out.to_str().unwrap().to_string();
+        args.push("-o");
+        args.push(Box::leak(out_s.into_boxed_str()));
+        run(&args)
+    };
+    let o1 = run_out(&out1);
+    assert_eq!(
+        code(&o1),
+        0,
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&o1.stdout),
+        String::from_utf8_lossy(&o1.stderr)
+    );
+    let v1 = json_out(&o1);
+    assert_eq!(v1["ok"], true);
+    assert_eq!(v1["width"], 400);
+    assert_eq!(v1["height"], 300);
+    assert_eq!(v1["pixel_hash_kind"], "fnv1a64");
+    let o2 = run_out(&out2);
+    assert_eq!(code(&o2), 0);
+    let v2 = json_out(&o2);
+    assert_eq!(
+        v1["pixel_hash"], v2["pixel_hash"],
+        "same args+adapter -> identical pixels"
+    );
+    assert_eq!(
+        std::fs::read(&out1).unwrap(),
+        std::fs::read(&out2).unwrap(),
+        "identical PNG bytes"
+    );
+
+    // workspace roundtrip: create .d3dv.json, add layer, render through workspace
+    let ws = dir.join("ws.d3dv.json");
+    let ws_s = ws.to_str().unwrap();
+    assert_eq!(code(&run(&["--json", "workspace", "create", ws_s])), 0);
+    let add = run(&[
+        "--json",
+        "workspace",
+        "add-layer",
+        ws_s,
+        "--id",
+        "grid",
+        "--source",
+        grid.to_str().unwrap(),
+        "--kind",
+        "mesh_fill",
+        "--scalar",
+        "z",
+    ]);
+    assert_eq!(code(&add), 0);
+    let o_ws = run(&[
+        "--json",
+        "--no-timing",
+        "--backend",
+        "cpu",
+        "render",
+        ws_s,
+        "-o",
+        out1.to_str().unwrap(),
+        "--width",
+        "400",
+        "--height",
+        "300",
+        "--colorbar",
+    ]);
+    assert_eq!(
+        code(&o_ws),
+        0,
+        "stdout={}",
+        String::from_utf8_lossy(&o_ws.stdout)
+    );
+    assert_eq!(json_out(&o_ws)["ok"], true);
+
+    // batch render op
+    let script = dir.join("batch.json");
+    std::fs::write(
+        &script,
+        serde_json::to_string(&serde_json::json!([
+            {"op":"render","input":grid.to_str().unwrap(),"out":out3.to_str().unwrap(),"width":400,"height":300}
+        ])).unwrap(),
+    )
+    .unwrap();
+    let ob = run(&[
+        "--json",
+        "--no-timing",
+        "--backend",
+        "cpu",
+        "batch",
+        script.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        code(&ob),
+        0,
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&ob.stdout),
+        String::from_utf8_lossy(&ob.stderr)
+    );
+    let arr = json_out(&ob);
+    assert_eq!(arr[0]["op"], "render");
+    assert_eq!(arr[0]["ok"], true);
+    assert!(out3.exists());
+
+    // --time is Phase 2 -> exit 3 with friendly unsupported error
+    let ot = run(&[
+        "--json",
+        "--no-timing",
+        "--backend",
+        "cpu",
+        "render",
+        grid.to_str().unwrap(),
+        "-o",
+        out2.to_str().unwrap(),
+        "--time",
+        "0",
+    ]);
+    assert_eq!(code(&ot), 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}

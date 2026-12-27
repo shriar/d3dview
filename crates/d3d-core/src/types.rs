@@ -38,6 +38,8 @@ pub enum D3dError {
     MissingMeshTopology(String),
     #[error("unknown CRS: {0}")]
     CrsUnknown(String),
+    #[error("bad arguments: {0}")]
+    BadArgs(String),
     #[error("corrupt file: {0}")]
     Corrupt(String),
     #[error("CRS mismatch: {0}")]
@@ -55,6 +57,7 @@ pub enum D3dError {
 impl D3dError {
     pub fn exit_code(&self) -> ExitCode {
         match self {
+            D3dError::BadArgs(_) => ExitCode::BadArgs,
             D3dError::Io(_) | D3dError::Other(_) => ExitCode::Runtime,
             D3dError::Netcdf(_) => ExitCode::MissingOrCorrupt,
             D3dError::UnsupportedFormat(_)
@@ -152,6 +155,9 @@ pub struct LayerSpec {
     pub visible: bool,
     #[serde(default)]
     pub style: StyleSpec,
+    /// Optional scalar variable / derived name (`z`, `area`, `edge_length`, or a column name).
+    #[serde(default)]
+    pub scalar: Option<String>,
     /// `#[serde(default)]` keeps older/newer `.d3dv.json` files forward compatible.
     #[serde(default)]
     pub time_axis: Option<TimeAxis>,

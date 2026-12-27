@@ -61,6 +61,52 @@ fn cancelled(cancel: Option<&CancelToken>) -> bool {
     cancel.is_some_and(|c| c.is_cancelled())
 }
 
+fn face_area_inner(geodesic: &Geodesic, geographic: bool, mesh: &Mesh, corners: &[u32]) -> f64 {
+    if geographic {
+        let mut pa = PolygonArea::new(geodesic, Winding::CounterClockwise);
+        for &node in corners {
+            let p = mesh.node_xy[node as usize];
+            // geographiclib takes (lat, lon)
+            pa.add_point(p[1], p[0]);
+        }
+        let (_perimeter, area, _num) = pa.compute(false);
+        area.abs()
+    } else {
+        let mut sum = 0.0;
+        for i in 0..corners.len() {
+            let a = mesh.node_xy[corners[i] as usize];
+            let b = mesh.node_xy[corners[(i + 1) % corners.len()] as usize];
+            sum += a[0] * b[1] - b[0] * a[1];
+        }
+        (sum * 0.5).abs()
+    }
+}
+
+/// Area of one face in m² (geodesic WGS84 when geographic, planar otherwise).
+pub fn face_area(mesh: &Mesh, face: usize) -> f64 {
+    let geodesic = Geodesic::wgs84();
+    face_area_inner(&geodesic, mesh.crs.is_geographic(), mesh, mesh.face(face))
+}
+
+fn edge_length_inner(geodesic: &Geodesic, geographic: bool, pa: [f64; 2], pb: [f64; 2]) -> f64 {
+    if geographic {
+        geodesic.inverse(pa[1], pa[0], pb[1], pb[0])
+    } else {
+        ((pb[0] - pa[0]).powi(2) + (pb[1] - pa[1]).powi(2)).sqrt()
+    }
+}
+
+/// Length of the edge between two nodes in metres.
+pub fn edge_length_between(mesh: &Mesh, a: u32, b: u32) -> f64 {
+    let geodesic = Geodesic::wgs84();
+    edge_length_inner(
+        &geodesic,
+        mesh.crs.is_geographic(),
+        mesh.node_xy[a as usize],
+        mesh.node_xy[b as usize],
+    )
+}
+
 /// Geodesic (WGS84) or planar polygon area per face, in square metres.
 pub fn face_areas(mesh: &Mesh, cancel: Option<&CancelToken>) -> Result<Vec<f64>, D3dError> {
     let n = mesh.face_count();
@@ -72,25 +118,7 @@ pub fn face_areas(mesh: &Mesh, cancel: Option<&CancelToken>) -> Result<Vec<f64>,
             if cancelled(cancel) {
                 return Err(D3dError::Timeout("face area cancelled".into()));
             }
-            let corners = mesh.face(f);
-            if geographic {
-                let mut pa = PolygonArea::new(&geodesic, Winding::CounterClockwise);
-                for &node in corners {
-                    let p = mesh.node_xy[node as usize];
-                    // geographiclib takes (lat, lon)
-                    pa.add_point(p[1], p[0]);
-                }
-                let (_perimeter, area, _num) = pa.compute(false);
-                Ok(area.abs())
-            } else {
-                let mut sum = 0.0;
-                for i in 0..corners.len() {
-                    let a = mesh.node_xy[corners[i] as usize];
-                    let b = mesh.node_xy[corners[(i + 1) % corners.len()] as usize];
-                    sum += a[0] * b[1] - b[0] * a[1];
-                }
-                Ok((sum * 0.5).abs())
-            }
+            Ok(face_area_inner(&geodesic, geographic, mesh, mesh.face(f)))
         })
         .collect()
 }
@@ -105,13 +133,12 @@ pub fn edge_lengths(mesh: &Mesh, cancel: Option<&CancelToken>) -> Result<Vec<f64
             if cancelled(cancel) {
                 return Err(D3dError::Timeout("edge length cancelled".into()));
             }
-            let pa = mesh.node_xy[a as usize];
-            let pb = mesh.node_xy[b as usize];
-            if geographic {
-                Ok(geodesic.inverse(pa[1], pa[0], pb[1], pb[0]))
-            } else {
-                Ok(((pb[0] - pa[0]).powi(2) + (pb[1] - pa[1]).powi(2)).sqrt())
-            }
+            Ok(edge_length_inner(
+                &geodesic,
+                geographic,
+                mesh.node_xy[a as usize],
+                mesh.node_xy[b as usize],
+            ))
         })
         .collect()
 }
