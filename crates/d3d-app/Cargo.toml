@@ -1,0 +1,18 @@
+[package]
+name = "d3d-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "d3dview"
+path = "src/main.rs"
+
+[dependencies]
+bytemuck.workspace = true
+d3d-core = { path = "../d3d-core" }
+d3d-render = { path = "../d3d-render" }
+eframe.workspace = true
+egui.workspace = true
+tracing.workspace = true
+wgpu.workspace = true

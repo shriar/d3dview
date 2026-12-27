@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/d3d-core",
+    "crates/d3d-render",
+    "crates/d3d-cli",
+    "crates/d3d-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
+directories = "6"
+eframe = { version = "0.38.1" }
+egui = "0.38.1"
+fontdue = "0.9"
+netcdf = "0.12"
+png = "0.17"
+pollster = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wgpu = "30.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,37 @@
+//! `d3d-render`: window-free, egui-free wgpu renderer + renderer-owned overlay text.
+//!
+//! This crate must never depend on egui/eframe/winit/rfd/wayland/x11 (CI `cargo tree` guard).
+//! It is used by the GUI (`d3d-app`) and the headless CLI (`d3d-cli`) so both produce
+//! pixel-identical output.
+
+pub mod adapter;
+pub mod perf;
+pub mod target;
+pub mod text;
+
+pub use adapter::{
+    AdapterOptions, AdapterReport, GpuContext, adapter_report, describe_adapters, list_adapters,
+    parse_backend, select_adapter,
+};
+pub use perf::{PerfResult, run_perf_spike};
+pub use target::{
+    OffscreenTarget, TARGET_FORMAT, readback_rgba, render_only, render_to_png, render_to_rgba,
+    write_png,
+};
+pub use text::{TextRenderer, rasterize_text};
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum RenderError {
+    #[error("no suitable GPU adapter: {0}")]
+    NoAdapter(String),
+    #[error("wgpu request failed: {0}")]
+    Request(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("PNG encode error: {0}")]
+    Png(String),
+    #[error("render error: {0}")]
+    Other(String),
+}

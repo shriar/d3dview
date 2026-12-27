@@ -1,0 +1,264 @@
+//! Shared, GUI-free, wgpu-free data types used by the GUI and the headless CLI.
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub const SCHEMA_VERSION: u32 = 1;
+
+/// Process exit codes shared by CLI and library errors (M4c agent contract).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum ExitCode {
+    Ok = 0,
+    Runtime = 1,
+    BadArgs = 2,
+    UnsupportedFormat = 3,
+    CrsMismatch = 4,
+    MissingOrCorrupt = 5,
+    NoAdapter = 6,
+    ValidationFailed = 7,
+    Timeout = 8,
+}
+
+impl ExitCode {
+    pub fn as_i32(self) -> i32 {
+        self as i32
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum D3dError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("netCDF error: {0}")]
+    Netcdf(String),
+    #[error("missing mesh topology or unsupported format: {0}")]
+    UnsupportedFormat(String),
+    #[error("corrupt file: {0}")]
+    Corrupt(String),
+    #[error("CRS mismatch: {0}")]
+    CrsMismatch(String),
+    #[error("validation failed: {0}")]
+    Validation(String),
+    #[error("no suitable GPU adapter: {0}")]
+    NoAdapter(String),
+    #[error("timeout/cancelled: {0}")]
+    Timeout(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl D3dError {
+    pub fn exit_code(&self) -> ExitCode {
+        match self {
+            D3dError::Io(_) | D3dError::Other(_) => ExitCode::Runtime,
+            D3dError::Netcdf(_) => ExitCode::MissingOrCorrupt,
+            D3dError::UnsupportedFormat(_) => ExitCode::UnsupportedFormat,
+            D3dError::Corrupt(_) => ExitCode::MissingOrCorrupt,
+            D3dError::CrsMismatch(_) => ExitCode::CrsMismatch,
+            D3dError::Validation(_) => ExitCode::ValidationFailed,
+            D3dError::NoAdapter(_) => ExitCode::NoAdapter,
+            D3dError::Timeout(_) => ExitCode::Timeout,
+        }
+    }
+}
+
+impl From<netcdf::Error> for D3dError {
+    fn from(e: netcdf::Error) -> Self {
+        D3dError::Netcdf(e.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Stretch {
+    #[default]
+    Linear,
+    Symlog,
+    Power,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Quality {
+    #[default]
+    Auto,
+    High,
+    Balanced,
+    Fast,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerKind {
+    #[default]
+    MeshFill,
+    MeshEdges,
+    MeshNodes,
+    Polyline,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct StyleSpec {
+    #[serde(default)]
+    pub colormap: String,
+    #[serde(default)]
+    pub range_min: Option<f64>,
+    #[serde(default)]
+    pub range_max: Option<f64>,
+    #[serde(default)]
+    pub stretch: Stretch,
+    #[serde(default)]
+    pub reverse: bool,
+    #[serde(default)]
+    pub opacity: f32,
+    #[serde(default)]
+    pub edge_width: f32,
+    #[serde(default)]
+    pub point_size: f32,
+}
+
+/// Reserved time-axis metadata (raw CF `units` / `calendar`); always `None` for Phase 1 static grids.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TimeAxis {
+    #[serde(default)]
+    pub values: Vec<f64>,
+    #[serde(default)]
+    pub units: String,
+    #[serde(default)]
+    pub calendar: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayerSpec {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub kind: LayerKind,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default)]
+    pub style: StyleSpec,
+    /// `#[serde(default)]` keeps older/newer `.d3dv.json` files forward compatible.
+    #[serde(default)]
+    pub time_axis: Option<TimeAxis>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ViewState {
+    pub center_x: f64,
+    pub center_y: f64,
+    pub pixels_per_meter: f64,
+}
+
+impl Default for ViewState {
+    fn default() -> Self {
+        Self {
+            center_x: 0.0,
+            center_y: 0.0,
+            pixels_per_meter: 1.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct OverlayConfig {
+    #[serde(default)]
+    pub colorbar: bool,
+    #[serde(default)]
+    pub scale_bar: bool,
+    #[serde(default)]
+    pub graticule: bool,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub timestamp: Option<String>,
+    #[serde(default)]
+    pub nan_swatch: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderRequest {
+    #[serde(default)]
+    pub layers: Vec<LayerSpec>,
+    #[serde(default)]
+    pub view: ViewState,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub quality: Quality,
+    #[serde(default)]
+    pub overlays: OverlayConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Workspace {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub layers: Vec<LayerSpec>,
+    #[serde(default)]
+    pub view: ViewState,
+    #[serde(default)]
+    pub overlays: OverlayConfig,
+}
+
+fn default_schema_version() -> u32 {
+    SCHEMA_VERSION
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            layers: Vec::new(),
+            view: ViewState::default(),
+            overlays: OverlayConfig::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_time_axis_is_serde_default_optional() {
+        let json = r#"{
+            "id": "l1",
+            "name": "Bathymetry",
+            "source": "grid.nc",
+            "kind": "mesh_fill",
+            "visible": true
+        }"#;
+        let layer: LayerSpec = serde_json::from_str(json).expect("layer without time_axis parses");
+        assert!(layer.time_axis.is_none());
+    }
+
+    #[test]
+    fn workspace_schema_version_defaults() {
+        let ws: Workspace = serde_json::from_str("{}").expect("empty workspace parses");
+        assert_eq!(ws.schema_version, SCHEMA_VERSION);
+        assert!(ws.layers.is_empty());
+    }
+
+    #[test]
+    fn error_exit_codes_match_contract() {
+        assert_eq!(
+            D3dError::UnsupportedFormat("x".into()).exit_code(),
+            ExitCode::UnsupportedFormat
+        );
+        assert_eq!(
+            D3dError::NoAdapter("x".into()).exit_code(),
+            ExitCode::NoAdapter
+        );
+        assert_eq!(D3dError::Timeout("x".into()).exit_code(), ExitCode::Timeout);
+    }
+}

@@ -1,0 +1,27 @@
+[package]
+name = "d3d-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytemuck.workspace = true
+d3d-core = { path = "../d3d-core" }
+fontdue.workspace = true
+png.workspace = true
+pollster.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+wgpu.workspace = true
+
+[[example]]
+name = "perf_spike"
+path = "examples/perf_spike.rs"
+
+[[example]]
+name = "headless_text"
+path = "examples/headless_text.rs"
+
+[dev-dependencies]
+serde_json.workspace = true
