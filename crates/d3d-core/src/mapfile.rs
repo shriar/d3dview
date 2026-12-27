@@ -400,7 +400,17 @@ pub fn list_time_variables_raw(path: &Path) -> Result<Vec<String>, D3dError> {
             {
                 continue;
             }
-            if v.name().ends_with("_bnds") || v.name().ends_with("_bounds") {
+            let name_l = v.name().to_ascii_lowercase();
+            if name_l.ends_with("_bnds")
+                || name_l.ends_with("_bounds")
+                || matches!(
+                    name_l.as_str(),
+                    "time" | "time_bnds" | "time_bds" | "time_bounds" | "timestep"
+                )
+                || attrs
+                    .get("standard_name")
+                    .is_some_and(|s| s.eq_ignore_ascii_case("time"))
+            {
                 continue;
             }
             out.push(v.name());
