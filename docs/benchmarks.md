@@ -341,3 +341,32 @@ FPS vsync-paced measurement clarified via X11 `AutoNoVsync` + `D3D_BENCH_CANVAS`
   ≥ 5% bucket (a single transient OS/compositor wake-up is reported in `docs/m5_gate.md`).
 - `Whole_BoB_v5_net.nc` has all-`_FillValue` `mesh2d_node_z`; it is verified as flat/missing data
   (not a performance regression).
+
+---
+
+# Benchmarks — Phase 2 (`task117` time-varying maps, `task120` animation recorder)
+
+Same machine/build as M5 (GTX 1650, release). Synthetic fixture `tiny_map.nc` (9 nodes, 4 faces,
+10 hourly steps); real `FlowFM_his.nc` (145 steps, 45 time-varying station variables).
+Metadata-only commands include process startup; animation includes mesh read/tiling + GPU setup.
+
+| Command | Workload | Wall (median) | Notes |
+|---|---|---:|---|
+| `times` | `tiny_map.nc` | **26 ms** | 10 ISO timestamps + variables, no GPU |
+| `times` | real `FlowFM_his.nc` | **22 ms** | 145 steps + 45 vars, no mesh required |
+| `render --time 5` | `tiny_map.nc`, 640×480 GPU | **323 ms** | slice + locked p2–p98 range + colorbar |
+| `animate` PNG sequence | 4 frames, 640×480, stride 3 | **338 ms** | deterministic bytes/hash |
+| `animate` MP4 (H.264) | 4 frames, 640×480, stride 3 | **477 ms** | same frame hash as PNG/WebM/GIF |
+| `animate` 4K PNG frame | 3840×2160, 1 frame | ~0.2 s/frame | 316 KB PNG, crisp burnt-in title/colorbar/timestamp |
+
+Notes:
+- CLI animation uses `d3d_core::encoder`: raw RGBA frames hashed (FNV-1a 64) and streamed to
+  ffmpeg (MP4 `libx264` yuv420p BT.709 faststart, WebM VP9, GIF two-pass palettegen/paletteuse)
+  or written as PNG sequence; missing ffmpeg falls back to PNG sequence with `used_fallback:true`.
+- Locked global p2–p98 range is computed once across up to 16 sampled timesteps so colours never
+  flicker during playback; `--auto-percentile` opts out to per-slice ranges.
+- GUI time-axis playback uses the same mapfile/slice API with an LRU slice cache (24 slices) and
+  directional prefetch; geometry is uploaded once, slices only update decoupled scalar buffers.
+- Real 2D UGRID `*_map.nc` files were not present in the thesis data; synthetic NETCDF4 +
+  NETCDF3_CLASSIC fixtures exercise the same code paths (the real `*_his.nc` file validates CF
+  time parsing/station listing). GUI `*_his.nc` station plots are a documented Phase 2 limit.
