@@ -1880,6 +1880,10 @@ impl D3dApp {
     }
 
     fn poll_async_hover_pick(&mut self, ctx: &egui::Context) {
+        // Scripted benchmarks own the picking ring (tick_bench submits/polls its own picks).
+        if self.bench.is_some() {
+            return;
+        }
         if self.ws.workspace.layers.is_empty() {
             return;
         }
