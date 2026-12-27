@@ -327,8 +327,9 @@ def main() -> int:
         # ------------------------------------------------------------------ GUI cold start + load timings
         section(f"GUI cold start + 99 MB load timing (window {args.size})")
         grid = GRIDS["test_water"]
-        # cold start: fresh profile, no file, measure spawn → first "d3dview ready" log line
+        # cold start: fresh profile, no file; startup_ms = process start → app ready/first frame
         cold_ms = None
+        cold_wall_ms = None
         for attempt in range(2):
             cfg = tmp / f"cold-cfg-{attempt}"
             data = tmp / f"cold-data-{attempt}"
@@ -337,37 +338,11 @@ def main() -> int:
                 "XDG_DATA_HOME": str(data),
                 "D3D_SMOKE_SECS": "1",
             })
-            t_start = _dt.datetime.now(_dt.timezone.utc)
-            p = subprocess.Popen([str(gui)], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            log_file = data / "d3dview/logs/d3dview.log"
-            ready_at = None
-            deadline = time.time() + 10
-            while time.time() < deadline:
-                if log_file.exists():
-                    try:
-                        txt = log_file.read_text(errors="replace")
-                    except OSError:
-                        txt = ""
-                    for line in txt.splitlines():
-                        if "d3dview ready on" in line:
-                            ts = line.split()[0].rstrip("Z")
-                            try:
-                                dt = _dt.datetime.fromisoformat(ts).replace(tzinfo=_dt.timezone.utc)
-                                ready_at = dt
-                            except Exception:
-                                pass
-                            break
-                    if ready_at:
-                        break
-                if p.poll() is not None:
-                    break
-                time.sleep(0.002)
-            try:
-                p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                p.kill()
-            if ready_at:
-                cold_ms = (ready_at - t_start).total_seconds() * 1000.0
+            r = run_measured([str(gui)], env=env, timeout=20)
+            sm = re.search(r"startup_ms=([\d.]+)", r["err"])
+            if sm:
+                cold_ms = float(sm.group(1))
+                cold_wall_ms = r["wall_ms"]
                 break
         load = None
         load_rss = 0.0
@@ -382,20 +357,27 @@ def main() -> int:
             })
             r = run_measured([str(gui), str(grid)], env=env, timeout=40)
             load = parse_load_timing(r["err"])
+            if load:
+                sm = re.search(r"startup_ms=([\d.]+)", r["err"])
+                if sm:
+                    load["startup_ms"] = float(sm.group(1))
             load_rss = max(load_rss, r["rss_mb"])
             if r["rc"] != 0:
                 failures.append(f"GUI load smoke failed rc={r['rc']}: {r['err'][-300:]}")
         lt_rows = []
         if cold_ms is not None:
-            lt_rows.append(["cold start (spawn → app ready)", f"{cold_ms:.0f} ms"])
+            lt_rows.append(["cold start (startup_ms, process start → app ready)", f"{cold_ms:.0f} ms"])
+            if cold_wall_ms is not None:
+                lt_rows.append(["cold start wall (spawn → process exit incl. 1 s smoke)", f"{cold_wall_ms:.0f} ms"])
             if cold_ms > 500:
                 failures.append(f"cold start {cold_ms:.0f} ms > 500 ms")
         else:
-            lt_rows.append(["cold start", "could not measure (log timestamp parse)"])
-            notes.append("Cold start not measured automatically; check GUI logs manually.")
+            lt_rows.append(["cold start", "could not measure (startup_ms missing)"])
+            notes.append("Cold start not measured automatically; check GUI stderr manually.")
         if load:
             lt_rows += [
                 ["GUI peak RSS (99 MB grid, VmHWM)", f"{load_rss:.0f} MB"],
+                ["startup_ms (app ready, stderr)", f"{load.get('startup_ms', '?')} ms"],
                 ["99 MB read_ugrid (background)", f"{load.get('read_ms', '?')} ms"],
                 ["build_tiles (parallel)", f"{load.get('tiles_ms', '?')} ms ({load.get('tiles', '?')} tiles)"],
                 ["first GPU upload slice", f"{load.get('first_upload_ms', '?')} ms"],
@@ -527,7 +509,7 @@ def main() -> int:
                     b = parse_bench(r["err"])
                     if r["rc"] != 0 or not b:
                         failures.append(f"bench {label} {scen} failed rc={r['rc']}: {r['err'][-300:]}")
-                        body.append([scen, desc, "FAILED", "", "", "", "", ""])
+                        body.append([scen, desc, "", "FAILED", "", "", "", "", "", ""])
                         continue
                     is_gtx = hint is None
                     avg = b.get("avg_frame_ms", 999.0)
@@ -539,9 +521,11 @@ def main() -> int:
                     body.append([
                         scen,
                         desc,
+                        f"{b.get('layers', '?')}",
                         f"{avg:.2f}",
                         f"{p95:.2f}",
                         f"{b.get('fps', 0.0):.0f}",
+                        f"{b.get('ui_exec_ms_avg', 0.0):.2f}",
                         f"{uimax:.2f}",
                         f"{offavg:.2f}",
                         f"{size}",
@@ -556,7 +540,7 @@ def main() -> int:
                         if size not in (args.size,):
                             notes.append(f"{label} {scen}: reported window/canvas size {size} != requested {args.size} (Wayland clamp?)")
                 table(
-                    ["Scenario", "Description", "avg ms", "p95 ms", "fps", "UI max ms", "offscr avg ms", "size"],
+                    ["Scenario", "Description", "layers", "avg ms", "p95 ms", "fps", "UI avg ms", "UI max ms", "offscr avg ms", "size"],
                     body,
                 )
                 if hint is None:

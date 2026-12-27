@@ -101,6 +101,16 @@ impl CanvasHost {
         self.meshes.contains_key(key)
     }
 
+    pub fn is_mesh_uploaded(&self, key: &str) -> bool {
+        self.meshes
+            .get(key)
+            .is_some_and(|c| c.gpu.is_fully_uploaded())
+    }
+
+    pub fn all_uploaded(&self) -> bool {
+        self.meshes.values().all(|c| c.gpu.is_fully_uploaded())
+    }
+
     pub fn mesh_bounds(&self, key: &str) -> Option<d3d_render::TileAabb> {
         self.meshes
             .get(key)

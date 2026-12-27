@@ -1,6 +1,8 @@
 //! Renderer-owned overlay text (no egui): fontdue rasterisation of the shared Inter TTF
 //! bytes into RGBA, drawn as textured quads by a small wgpu pipeline.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
@@ -112,16 +114,31 @@ pub fn load_inter_font() -> Arc<Font> {
     )
 }
 
-/// Renderer-owned text renderer. The font is parsed once from `d3d_core::INTER_REGULAR`
-/// (shared bytes with `d3d-app`'s egui fonts — no duplicate font binary).
-///
-/// M0 spike note: `draw_text` currently creates a small texture + vertex buffer per call;
-/// this is throwaway spike code and will become a cached glyph atlas / label cache in M2.
+#[derive(Hash, PartialEq, Eq)]
+struct LabelKey {
+    text: String,
+    px_tenths: u32,
+    color: [u8; 3],
+}
+
+struct CachedLabel {
+    width: u32,
+    height: u32,
+    _texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+}
+
+const MAX_CACHED_LABELS: usize = 256;
+
+/// Renderer-owned text renderer with a bounded label cache (zero fontdue rasterization or
+/// texture/bind-group allocation on repeated overlay labels during pan/zoom).
+/// Font bytes come once from `d3d_core::INTER_REGULAR` (shared with `d3d-app`'s egui fonts).
 pub struct TextRenderer {
     pub font: Arc<Font>,
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    cache: RefCell<HashMap<LabelKey, CachedLabel>>,
 }
 
 impl TextRenderer {
@@ -243,6 +260,7 @@ impl TextRenderer {
             pipeline,
             bind_group_layout,
             sampler,
+            cache: RefCell::new(HashMap::new()),
         }
     }
 
@@ -265,59 +283,88 @@ impl TextRenderer {
         if text.is_empty() {
             return;
         }
-        let raster = rasterize_text(&self.font, text, px_size, color);
-        let (w, h) = (raster.width, raster.height);
-        if w == 0 || h == 0 {
-            return;
+        let px_tenths = (px_size.max(1.0) * 10.0).round() as u32;
+        let key = LabelKey {
+            text: text.to_string(),
+            px_tenths,
+            color,
+        };
+        let mut cache = self.cache.borrow_mut();
+        if !cache.contains_key(&key) {
+            if cache.len() >= MAX_CACHED_LABELS {
+                cache.clear();
+            }
+            let raster = rasterize_text(&self.font, text, px_tenths as f32 * 0.1, color);
+            let (w, h) = (raster.width, raster.height);
+            if w == 0 || h == 0 {
+                return;
+            }
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("d3d-text-texture"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &raster.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("d3d-text-bg"),
+                layout: &self.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                ],
+            });
+            cache.insert(
+                LabelKey {
+                    text: text.to_string(),
+                    px_tenths,
+                    color,
+                },
+                CachedLabel {
+                    width: w,
+                    height: h,
+                    _texture: texture,
+                    bind_group,
+                },
+            );
         }
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("d3d-text-texture"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &raster.rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w * 4),
-                rows_per_image: Some(h),
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("d3d-text-bg"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-            ],
-        });
+        let Some(entry) = cache.get(&key) else {
+            return;
+        };
+        let (w, h) = (entry.width, entry.height);
         let vw = viewport_w.max(1) as f32;
         let vh = viewport_h.max(1) as f32;
         let left = x_px / vw * 2.0 - 1.0;
@@ -356,7 +403,7 @@ impl TextRenderer {
             usage: wgpu::BufferUsages::VERTEX,
         });
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_bind_group(0, &entry.bind_group, &[]);
         pass.set_vertex_buffer(0, vb.slice(..));
         pass.draw(0..6, 0..1);
     }

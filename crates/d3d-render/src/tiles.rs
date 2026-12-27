@@ -2,9 +2,86 @@
 //! stats, and premultiplied-alpha mipmapped overview preview raster.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use d3d_core::Mesh;
-use d3d_core::geo::display_xy;
+use d3d_core::geo::web_mercator_xy;
+use rayon::prelude::*;
+
+/// Minimal open-addressing `u32 -> u32` hash map with Fibonacci multiplicative hashing.
+/// Avoids SipHash overhead during per-tile vertex interning while staying single-threaded
+/// inside each tile worker (100% deterministic local vertex indices).
+struct FastU32Map {
+    keys: Vec<u32>,
+    vals: Vec<u32>,
+    mask: usize,
+    len: usize,
+}
+
+impl FastU32Map {
+    fn with_capacity(expected: usize) -> Self {
+        let cap = (expected * 2).max(16).next_power_of_two();
+        Self {
+            keys: vec![u32::MAX; cap],
+            vals: vec![0; cap],
+            mask: cap - 1,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn hash(k: u32) -> usize {
+        k.wrapping_mul(0x9E37_79B1) as usize
+    }
+
+    #[inline]
+    fn get(&self, k: u32) -> Option<u32> {
+        let mut idx = Self::hash(k) & self.mask;
+        loop {
+            let cur = self.keys[idx];
+            if cur == k {
+                return Some(self.vals[idx]);
+            }
+            if cur == u32::MAX {
+                return None;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, k: u32, v: u32) {
+        if (self.len + 1) * 4 >= self.keys.len() * 3 {
+            self.grow();
+        }
+        let mut idx = Self::hash(k) & self.mask;
+        loop {
+            let cur = self.keys[idx];
+            if cur == u32::MAX || cur == k {
+                if cur == u32::MAX {
+                    self.len += 1;
+                }
+                self.keys[idx] = k;
+                self.vals[idx] = v;
+                return;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = self.keys.len() * 2;
+        let old_keys = std::mem::replace(&mut self.keys, vec![u32::MAX; new_cap]);
+        let old_vals = std::mem::replace(&mut self.vals, vec![0; new_cap]);
+        self.mask = new_cap - 1;
+        self.len = 0;
+        for (k, v) in old_keys.into_iter().zip(old_vals) {
+            if k != u32::MAX {
+                self.insert(k, v);
+            }
+        }
+    }
+}
 
 pub const DEFAULT_TARGET_FACES: usize = 12_000;
 pub const PREVIEW_MAX_DIM: usize = 1024;
@@ -301,72 +378,47 @@ pub fn build_preview_raster(
         )
     };
     let n_px = (w as usize) * (h as usize);
-    let mut coverage = vec![0u32; n_px];
-    let mut scalar_sum = vec![0.0f64; n_px];
-    let mut scalar_cnt = vec![0u32; n_px];
     let sx = (w as f64 - 1.0) / bw;
     let sy = (h as f64 - 1.0) / bh;
-    for f in 0..mesh.face_count() {
-        let corners = mesh.face(f);
-        if corners.is_empty() {
-            continue;
-        }
-        let mut fmin_x = f64::INFINITY;
-        let mut fmax_x = f64::NEG_INFINITY;
-        let mut fmin_y = f64::INFINITY;
-        let mut fmax_y = f64::NEG_INFINITY;
-        let mut fz_sum = 0.0f64;
-        let mut fz_cnt = 0u32;
-        for &n in corners {
-            let p = disp_xy[n as usize];
-            fmin_x = fmin_x.min(p[0]);
-            fmax_x = fmax_x.max(p[0]);
-            fmin_y = fmin_y.min(p[1]);
-            fmax_y = fmax_y.max(p[1]);
-            if let Some(nz) = &mesh.node_z {
-                let z = nz[n as usize];
-                if z.is_finite() {
-                    fz_sum += z;
-                    fz_cnt += 1;
-                }
-            }
-        }
-        let fz_mean = if fz_cnt > 0 {
-            Some(fz_sum / fz_cnt as f64)
-        } else {
-            None
-        };
-        let x0 =
-            (((fmin_x - bounds.min_x) * sx).floor() as isize).clamp(0, w as isize - 1) as usize;
-        let x1 = (((fmax_x - bounds.min_x) * sx).ceil() as isize).clamp(0, w as isize - 1) as usize;
-        // Texture row 0 is top (max_y)
-        let y0 =
-            (((bounds.max_y - fmax_y) * sy).floor() as isize).clamp(0, h as isize - 1) as usize;
-        let y1 = (((bounds.max_y - fmin_y) * sy).ceil() as isize).clamp(0, h as isize - 1) as usize;
-        // Cap splat size so a single huge offshore cell stays fast.
-        if (x1 - x0) <= 64 && (y1 - y0) <= 64 {
-            for y in y0..=y1 {
-                let row = y * w as usize;
-                for x in x0..=x1 {
-                    let idx = row + x;
-                    coverage[idx] = coverage[idx].saturating_add(1);
-                    if let Some(z) = fz_mean {
-                        scalar_sum[idx] += z;
-                        scalar_cnt[idx] = scalar_cnt[idx].saturating_add(1);
+    let wu = w as usize;
+    let hu = h as usize;
+    let n_faces = mesh.face_count();
+    let chunk_size = (n_faces / rayon::current_num_threads().max(1)).clamp(4_096, 65_536);
+    let (coverage, scalar_sum, scalar_cnt) = if n_faces < 32_768 {
+        let mut cov = vec![0u32; n_px];
+        let mut sum = vec![0.0f64; n_px];
+        let mut cnt = vec![0u32; n_px];
+        splat_faces_into(
+            mesh, disp_xy, bounds, sx, sy, wu, hu, 0, n_faces, &mut cov, &mut sum, &mut cnt,
+        );
+        (cov, sum, cnt)
+    } else {
+        let starts: Vec<usize> = (0..n_faces).step_by(chunk_size).collect();
+        starts
+            .into_par_iter()
+            .fold(
+                || (vec![0u32; n_px], vec![0.0f64; n_px], vec![0u32; n_px]),
+                |(mut cov, mut sum, mut cnt), start| {
+                    let end = (start + chunk_size).min(n_faces);
+                    splat_faces_into(
+                        mesh, disp_xy, bounds, sx, sy, wu, hu, start, end, &mut cov, &mut sum,
+                        &mut cnt,
+                    );
+                    (cov, sum, cnt)
+                },
+            )
+            .reduce(
+                || (vec![0u32; n_px], vec![0.0f64; n_px], vec![0u32; n_px]),
+                |(mut c1, mut s1, mut n1), (c2, s2, n2)| {
+                    for i in 0..n_px {
+                        c1[i] = c1[i].saturating_add(c2[i]);
+                        s1[i] += s2[i];
+                        n1[i] = n1[i].saturating_add(n2[i]);
                     }
-                }
-            }
-        } else {
-            let cx = ((x0 + x1) / 2).min(w as usize - 1);
-            let cy = ((y0 + y1) / 2).min(h as usize - 1);
-            let idx = cy * w as usize + cx;
-            coverage[idx] = coverage[idx].saturating_add(1);
-            if let Some(z) = fz_mean {
-                scalar_sum[idx] += z;
-                scalar_cnt[idx] = scalar_cnt[idx].saturating_add(1);
-            }
-        }
-    }
+                    (c1, s1, n1)
+                },
+            )
+    };
     let mut mean_scalar = vec![f32::NAN; n_px];
     for i in 0..n_px {
         if scalar_cnt[i] > 0 {
@@ -391,6 +443,83 @@ pub fn build_preview_raster(
         mips,
         mean_scalar,
         coverage,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn splat_faces_into(
+    mesh: &Mesh,
+    disp_xy: &[[f64; 2]],
+    bounds: TileAabb,
+    sx: f64,
+    sy: f64,
+    w: usize,
+    h: usize,
+    start: usize,
+    end: usize,
+    coverage: &mut [u32],
+    scalar_sum: &mut [f64],
+    scalar_cnt: &mut [u32],
+) {
+    let nz_opt = mesh.node_z.as_deref();
+    for f in start..end {
+        let corners = mesh.face(f);
+        if corners.is_empty() {
+            continue;
+        }
+        let mut fmin_x = f64::INFINITY;
+        let mut fmax_x = f64::NEG_INFINITY;
+        let mut fmin_y = f64::INFINITY;
+        let mut fmax_y = f64::NEG_INFINITY;
+        let mut fz_sum = 0.0f64;
+        let mut fz_cnt = 0u32;
+        for &n in corners {
+            let p = disp_xy[n as usize];
+            fmin_x = fmin_x.min(p[0]);
+            fmax_x = fmax_x.max(p[0]);
+            fmin_y = fmin_y.min(p[1]);
+            fmax_y = fmax_y.max(p[1]);
+            if let Some(nz) = nz_opt {
+                let z = nz[n as usize];
+                if z.is_finite() {
+                    fz_sum += z;
+                    fz_cnt += 1;
+                }
+            }
+        }
+        let fz_mean = if fz_cnt > 0 {
+            Some(fz_sum / fz_cnt as f64)
+        } else {
+            None
+        };
+        let x0 =
+            (((fmin_x - bounds.min_x) * sx).floor() as isize).clamp(0, w as isize - 1) as usize;
+        let x1 = (((fmax_x - bounds.min_x) * sx).ceil() as isize).clamp(0, w as isize - 1) as usize;
+        let y0 =
+            (((bounds.max_y - fmax_y) * sy).floor() as isize).clamp(0, h as isize - 1) as usize;
+        let y1 = (((bounds.max_y - fmin_y) * sy).ceil() as isize).clamp(0, h as isize - 1) as usize;
+        if (x1 - x0) <= 64 && (y1 - y0) <= 64 {
+            for y in y0..=y1 {
+                let row = y * w;
+                for x in x0..=x1 {
+                    let idx = row + x;
+                    coverage[idx] = coverage[idx].saturating_add(1);
+                    if let Some(z) = fz_mean {
+                        scalar_sum[idx] += z;
+                        scalar_cnt[idx] = scalar_cnt[idx].saturating_add(1);
+                    }
+                }
+            }
+        } else {
+            let cx = ((x0 + x1) / 2).min(w - 1);
+            let cy = ((y0 + y1) / 2).min(h - 1);
+            let idx = cy * w + cx;
+            coverage[idx] = coverage[idx].saturating_add(1);
+            if let Some(z) = fz_mean {
+                scalar_sum[idx] += z;
+                scalar_cnt[idx] = scalar_cnt[idx].saturating_add(1);
+            }
+        }
     }
 }
 
@@ -435,13 +564,27 @@ pub fn build_premultiplied_mips(w: u32, h: u32, level0: Vec<u8>) -> Vec<(u32, u3
 
 /// Converts a `Mesh` into sparse occupancy tiles (zero empty tiles), per-tile LOD metrics,
 /// a flat culling BVH, and a premultiplied-alpha mipmapped overview raster.
+/// Parallelized with `rayon` while preserving **100% deterministic** tile order and indices.
 pub fn build_tiles(mesh: &Mesh, target_faces: usize) -> MeshCpuTiles {
+    let t_total = Instant::now();
     let target_faces = target_faces.max(256);
-    let disp_xy = display_xy(mesh);
-    let mut bounds = TileAabb::empty();
-    for p in &disp_xy {
-        bounds.include(p[0], p[1]);
-    }
+
+    let t0 = Instant::now();
+    let disp_xy: Vec<[f64; 2]> = if mesh.crs.is_geographic() {
+        mesh.node_xy
+            .par_iter()
+            .map(|p| web_mercator_xy(p[0], p[1]))
+            .collect()
+    } else {
+        mesh.node_xy.clone()
+    };
+    let mut bounds = disp_xy
+        .par_iter()
+        .fold(TileAabb::empty, |mut b, p| {
+            b.include(p[0], p[1]);
+            b
+        })
+        .reduce(TileAabb::empty, TileAabb::union);
     if !bounds.is_valid() {
         bounds = TileAabb {
             min_x: 0.0,
@@ -450,21 +593,25 @@ pub fn build_tiles(mesh: &Mesh, target_faces: usize) -> MeshCpuTiles {
             max_y: 1.0,
         };
     }
+    let disp_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
+    let t1 = Instant::now();
     let n_faces = mesh.face_count();
-    let mut centroids = Vec::with_capacity(n_faces);
-    for f in 0..n_faces {
-        let corners = mesh.face(f);
-        let mut sx = 0.0;
-        let mut sy = 0.0;
-        for &n in corners {
-            let p = disp_xy[n as usize];
-            sx += p[0];
-            sy += p[1];
-        }
-        let inv = 1.0 / corners.len().max(1) as f64;
-        centroids.push([sx * inv, sy * inv]);
-    }
+    let centroids: Vec<[f64; 2]> = (0..n_faces)
+        .into_par_iter()
+        .map(|f| {
+            let corners = mesh.face(f);
+            let mut sx = 0.0;
+            let mut sy = 0.0;
+            for &n in corners {
+                let p = disp_xy[n as usize];
+                sx += p[0];
+                sy += p[1];
+            }
+            let inv = 1.0 / corners.len().max(1) as f64;
+            [sx * inv, sy * inv]
+        })
+        .collect();
 
     // Spatial hash bucketing (64×64 grid drops empty cells immediately on sparse river meshes).
     const GRID: f64 = 64.0;
@@ -481,9 +628,11 @@ pub fn build_tiles(mesh: &Mesh, target_faces: usize) -> MeshCpuTiles {
         hash.entry((gx, gy)).or_default().push(f);
     }
 
-    // Subdivide any dense buckets; keep non-empty sparse buckets as tight tiles.
-    let mut buckets: Vec<Vec<usize>> = Vec::with_capacity(hash.len());
-    for (_key, faces) in hash {
+    // Sort bucket keys before subdividing so tile generation is strictly deterministic.
+    let mut hash_entries: Vec<((u32, u32), Vec<usize>)> = hash.into_iter().collect();
+    hash_entries.sort_unstable_by_key(|(k, _)| *k);
+    let mut buckets: Vec<Vec<usize>> = Vec::with_capacity(hash_entries.len());
+    for (_key, faces) in hash_entries {
         subdivide_bucket(faces, &centroids, target_faces, 0, &mut buckets);
     }
 
@@ -492,7 +641,7 @@ pub fn build_tiles(mesh: &Mesh, target_faces: usize) -> MeshCpuTiles {
         let c = centroids[b[0]];
         let gx = (((c[0] - bounds.min_x) / bw) * 1024.0).clamp(0.0, 1023.0) as u32;
         let gy = (((c[1] - bounds.min_y) / bh) * 1024.0).clamp(0.0, 1023.0) as u32;
-        (gy / 16, gx / 16, gy, gx)
+        (gy / 16, gx / 16, gy, gx, b[0])
     });
 
     // Coalesce very small neighbouring buckets (avoids thousands of tiny draw calls on sparse rivers).
@@ -507,173 +656,203 @@ pub fn build_tiles(mesh: &Mesh, target_faces: usize) -> MeshCpuTiles {
         }
         merged.push(b);
     }
-
-    // Assign edges to the tile containing their midpoint (using a spatial-hash index of tile centers).
-    let mut tile_bounds: Vec<TileAabb> = Vec::with_capacity(merged.len());
     let tile_face_lists = merged;
-    let mut tile_edge_lists: Vec<Vec<usize>> = vec![Vec::new(); tile_face_lists.len()];
-    for faces in &tile_face_lists {
-        let mut tb = TileAabb::empty();
-        for &f in faces {
-            for &n in mesh.face(f) {
-                let p = disp_xy[n as usize];
-                tb.include(p[0], p[1]);
-            }
-        }
-        tile_bounds.push(tb);
-    }
-    let bvh = TileBvh::build(&tile_bounds);
-    let mut query_hits = Vec::with_capacity(16);
-    for (ei, &[a, b]) in mesh.edges.iter().enumerate() {
-        let pa = disp_xy[a as usize];
-        let pb = disp_xy[b as usize];
-        let mx = (pa[0] + pb[0]) * 0.5;
-        let my = (pa[1] + pb[1]) * 0.5;
-        let pt = TileAabb {
-            min_x: mx,
-            min_y: my,
-            max_x: mx,
-            max_y: my,
-        };
-        bvh.query_visible(&pt, &mut query_hits);
-        let chosen = if let Some(&first) = query_hits.first() {
-            if query_hits.len() == 1 {
-                first
-            } else {
-                // Pick tile whose centre is closest to edge midpoint.
-                *query_hits
-                    .iter()
-                    .min_by(|&&t1, &&t2| {
-                        let c1 = tile_bounds[t1].center();
-                        let c2 = tile_bounds[t2].center();
-                        let d1 = (c1[0] - mx).powi(2) + (c1[1] - my).powi(2);
-                        let d2 = (c2[0] - mx).powi(2) + (c2[1] - my).powi(2);
-                        d1.partial_cmp(&d2).unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                    .unwrap_or(&first)
-            }
-        } else if !tile_bounds.is_empty() {
-            // Fallback: nearest tile centre (rare edge outside face AABBs)
-            (0..tile_bounds.len())
-                .min_by(|&t1, &t2| {
-                    let c1 = tile_bounds[t1].center();
-                    let c2 = tile_bounds[t2].center();
-                    let d1 = (c1[0] - mx).powi(2) + (c1[1] - my).powi(2);
-                    let d2 = (c2[0] - mx).powi(2) + (c2[1] - my).powi(2);
-                    d1.partial_cmp(&d2).unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .unwrap_or(0)
-        } else {
-            continue;
-        };
-        tile_edge_lists[chosen].push(ei);
-    }
+    let bucket_ms = t1.elapsed().as_secs_f64() * 1000.0;
 
-    // Build per-tile compact vertex/index buffers + edge/node LOD stats.
-    let mut tiles = Vec::with_capacity(tile_face_lists.len());
-    let mut all_edge_lens: Vec<f64> = Vec::with_capacity(mesh.edge_count().min(200_000));
-    let mut node_map: HashMap<u32, u32> = HashMap::new();
-    let mut final_bounds: Vec<TileAabb> = Vec::with_capacity(tile_face_lists.len());
-
-    for (ti, faces) in tile_face_lists.into_iter().enumerate() {
-        let edges = std::mem::take(&mut tile_edge_lists[ti]);
-        let mut tb = tile_bounds[ti];
-        for &ei in &edges {
-            let [a, b] = mesh.edges[ei];
-            tb.include(disp_xy[a as usize][0], disp_xy[a as usize][1]);
-            tb.include(disp_xy[b as usize][0], disp_xy[b as usize][1]);
-        }
-        let origin = tb.center();
-        node_map.clear();
-        let mut positions: Vec<[f32; 2]> = Vec::new();
-        let mut local_to_node: Vec<u32> = Vec::new();
-        let local_pos = |global: u32| -> [f32; 2] {
-            let p = disp_xy[global as usize];
-            [(p[0] - origin[0]) as f32, (p[1] - origin[1]) as f32]
-        };
-        let mut intern = |global: u32| -> u32 {
-            if let Some(&local) = node_map.get(&global) {
-                return local;
-            }
-            let local = positions.len() as u32;
-            positions.push(local_pos(global));
-            local_to_node.push(global);
-            node_map.insert(global, local);
-            local
-        };
-
-        let mut tri_indices = Vec::with_capacity(faces.len() * 6);
-        let mut face_corner_positions: Vec<[f32; 2]> = Vec::with_capacity(faces.len() * 6);
-        let mut tri_face_ids: Vec<u32> = Vec::with_capacity(faces.len() * 2);
-        for &f in &faces {
-            let corners = mesh.face(f);
-            if corners.len() < 3 {
-                continue;
-            }
-            let c0 = intern(corners[0]);
-            for k in 1..(corners.len() - 1) {
-                let c1 = intern(corners[k]);
-                let c2 = intern(corners[k + 1]);
-                tri_indices.extend_from_slice(&[c0, c1, c2]);
-                face_corner_positions.push(local_pos(corners[0]));
-                face_corner_positions.push(local_pos(corners[k]));
-                face_corner_positions.push(local_pos(corners[k + 1]));
-                tri_face_ids.push(f as u32);
-            }
-        }
-
-        let mut edge_indices = Vec::with_capacity(edges.len() * 2);
-        let mut edge_vertex_positions: Vec<[f32; 2]> = Vec::with_capacity(edges.len() * 2);
-        let mut edge_ids: Vec<u32> = Vec::with_capacity(edges.len());
-        let mut tile_edge_lens = Vec::with_capacity(edges.len());
-        for &ei in &edges {
-            let [a, b] = mesh.edges[ei];
-            let la = intern(a);
-            let lb = intern(b);
-            edge_indices.push(la);
-            edge_indices.push(lb);
-            edge_vertex_positions.push(local_pos(a));
-            edge_vertex_positions.push(local_pos(b));
-            edge_ids.push(ei as u32);
-            let pa = disp_xy[a as usize];
-            let pb = disp_xy[b as usize];
-            let len = ((pb[0] - pa[0]).powi(2) + (pb[1] - pa[1]).powi(2)).sqrt();
-            if len.is_finite() && len > 0.0 {
-                tile_edge_lens.push(len);
-                if all_edge_lens.len() < 200_000 {
-                    all_edge_lens.push(len);
+    // Parallel face-only tile bounds + parallel edge-to-tile BVH assignment.
+    let t2 = Instant::now();
+    let tile_bounds: Vec<TileAabb> = tile_face_lists
+        .par_iter()
+        .map(|faces| {
+            let mut tb = TileAabb::empty();
+            for &f in faces {
+                for &n in mesh.face(f) {
+                    let p = disp_xy[n as usize];
+                    tb.include(p[0], p[1]);
                 }
             }
-        }
-        tile_edge_lens.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let edge_len_median_m = percentile_sorted(&tile_edge_lens, 0.50);
-        let edge_len_p90_m = percentile_sorted(&tile_edge_lens, 0.90);
-        let node_spacing_median_m = edge_len_median_m;
-
-        final_bounds.push(tb);
-        tiles.push(TileData {
-            origin,
-            bounds: tb,
-            positions,
-            tri_indices,
-            edge_indices,
-            local_to_node,
-            face_corner_positions,
-            tri_face_ids,
-            edge_vertex_positions,
-            edge_ids,
-            face_count: faces.len(),
-            edge_count: edges.len(),
-            edge_len_median_m,
-            edge_len_p90_m,
-            node_spacing_median_m,
-        });
+            tb
+        })
+        .collect();
+    let bvh = TileBvh::build(&tile_bounds);
+    let edge_owners: Vec<usize> = if !tile_bounds.is_empty() {
+        mesh.edges
+            .par_iter()
+            .map_init(
+                || Vec::with_capacity(16),
+                |query_hits, &[a, b]| {
+                    let pa = disp_xy[a as usize];
+                    let pb = disp_xy[b as usize];
+                    let mx = (pa[0] + pb[0]) * 0.5;
+                    let my = (pa[1] + pb[1]) * 0.5;
+                    let pt = TileAabb {
+                        min_x: mx,
+                        min_y: my,
+                        max_x: mx,
+                        max_y: my,
+                    };
+                    bvh.query_visible(&pt, query_hits);
+                    if let Some(&first) = query_hits.first() {
+                        if query_hits.len() == 1 {
+                            first
+                        } else {
+                            *query_hits
+                                .iter()
+                                .min_by(|&&t1, &&t2| {
+                                    let c1 = tile_bounds[t1].center();
+                                    let c2 = tile_bounds[t2].center();
+                                    let d1 = (c1[0] - mx).powi(2) + (c1[1] - my).powi(2);
+                                    let d2 = (c2[0] - mx).powi(2) + (c2[1] - my).powi(2);
+                                    d1.partial_cmp(&d2).unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .unwrap_or(&first)
+                        }
+                    } else {
+                        (0..tile_bounds.len())
+                            .min_by(|&t1, &t2| {
+                                let c1 = tile_bounds[t1].center();
+                                let c2 = tile_bounds[t2].center();
+                                let d1 = (c1[0] - mx).powi(2) + (c1[1] - my).powi(2);
+                                let d2 = (c2[0] - mx).powi(2) + (c2[1] - my).powi(2);
+                                d1.partial_cmp(&d2).unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                            .unwrap_or(0)
+                    }
+                },
+            )
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut tile_edge_lists: Vec<Vec<usize>> = vec![Vec::new(); tile_face_lists.len()];
+    for (ei, &owner) in edge_owners.iter().enumerate() {
+        tile_edge_lists[owner].push(ei);
     }
+    let edge_ms = t2.elapsed().as_secs_f64() * 1000.0;
 
+    // Build per-tile compact vertex/index buffers + edge/node LOD stats in parallel.
+    let t3 = Instant::now();
+    let packed: Vec<(TileData, TileAabb, Vec<f64>)> = tile_face_lists
+        .into_par_iter()
+        .zip(tile_edge_lists.into_par_iter())
+        .zip(tile_bounds.into_par_iter())
+        .map(|((faces, edges), mut tb)| {
+            for &ei in &edges {
+                let [a, b] = mesh.edges[ei];
+                tb.include(disp_xy[a as usize][0], disp_xy[a as usize][1]);
+                tb.include(disp_xy[b as usize][0], disp_xy[b as usize][1]);
+            }
+            let origin = tb.center();
+            let est_nodes = faces.len() + edges.len() / 2 + 16;
+            let mut node_map = FastU32Map::with_capacity(est_nodes);
+            let mut positions: Vec<[f32; 2]> = Vec::with_capacity(est_nodes);
+            let mut local_to_node: Vec<u32> = Vec::with_capacity(est_nodes);
+            let local_pos = |global: u32| -> [f32; 2] {
+                let p = disp_xy[global as usize];
+                [(p[0] - origin[0]) as f32, (p[1] - origin[1]) as f32]
+            };
+            let mut intern = |global: u32| -> u32 {
+                if let Some(local) = node_map.get(global) {
+                    return local;
+                }
+                let local = positions.len() as u32;
+                positions.push(local_pos(global));
+                local_to_node.push(global);
+                node_map.insert(global, local);
+                local
+            };
+
+            let mut tri_indices = Vec::with_capacity(faces.len() * 6);
+            let mut face_corner_positions: Vec<[f32; 2]> = Vec::with_capacity(faces.len() * 6);
+            let mut tri_face_ids: Vec<u32> = Vec::with_capacity(faces.len() * 2);
+            for &f in &faces {
+                let corners = mesh.face(f);
+                if corners.len() < 3 {
+                    continue;
+                }
+                let c0 = intern(corners[0]);
+                for k in 1..(corners.len() - 1) {
+                    let c1 = intern(corners[k]);
+                    let c2 = intern(corners[k + 1]);
+                    tri_indices.extend_from_slice(&[c0, c1, c2]);
+                    face_corner_positions.push(local_pos(corners[0]));
+                    face_corner_positions.push(local_pos(corners[k]));
+                    face_corner_positions.push(local_pos(corners[k + 1]));
+                    tri_face_ids.push(f as u32);
+                }
+            }
+
+            let mut edge_indices = Vec::with_capacity(edges.len() * 2);
+            let mut edge_vertex_positions: Vec<[f32; 2]> = Vec::with_capacity(edges.len() * 2);
+            let mut edge_ids: Vec<u32> = Vec::with_capacity(edges.len());
+            let mut tile_edge_lens = Vec::with_capacity(edges.len());
+            for &ei in &edges {
+                let [a, b] = mesh.edges[ei];
+                let la = intern(a);
+                let lb = intern(b);
+                edge_indices.push(la);
+                edge_indices.push(lb);
+                edge_vertex_positions.push(local_pos(a));
+                edge_vertex_positions.push(local_pos(b));
+                edge_ids.push(ei as u32);
+                let pa = disp_xy[a as usize];
+                let pb = disp_xy[b as usize];
+                let len = ((pb[0] - pa[0]).powi(2) + (pb[1] - pa[1]).powi(2)).sqrt();
+                if len.is_finite() && len > 0.0 {
+                    tile_edge_lens.push(len);
+                }
+            }
+            tile_edge_lens.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let edge_len_median_m = percentile_sorted(&tile_edge_lens, 0.50);
+            let edge_len_p90_m = percentile_sorted(&tile_edge_lens, 0.90);
+            let node_spacing_median_m = edge_len_median_m;
+
+            let td = TileData {
+                origin,
+                bounds: tb,
+                positions,
+                tri_indices,
+                edge_indices,
+                local_to_node,
+                face_corner_positions,
+                tri_face_ids,
+                edge_vertex_positions,
+                edge_ids,
+                face_count: faces.len(),
+                edge_count: edges.len(),
+                edge_len_median_m,
+                edge_len_p90_m,
+                node_spacing_median_m,
+            };
+            (td, tb, tile_edge_lens)
+        })
+        .collect();
+
+    let mut tiles = Vec::with_capacity(packed.len());
+    let mut final_bounds = Vec::with_capacity(packed.len());
+    let mut all_edge_lens: Vec<f64> = Vec::with_capacity(mesh.edge_count().min(200_000));
+    for (td, tb, elens) in packed {
+        if all_edge_lens.len() < 200_000 {
+            let take = (200_000 - all_edge_lens.len()).min(elens.len());
+            all_edge_lens.extend_from_slice(&elens[..take]);
+        }
+        final_bounds.push(tb);
+        tiles.push(td);
+    }
     all_edge_lens.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let global_median_edge_m = percentile_sorted(&all_edge_lens, 0.50);
     let bvh = TileBvh::build(&final_bounds);
+    let pack_ms = t3.elapsed().as_secs_f64() * 1000.0;
+
+    let t4 = Instant::now();
     let preview = build_preview_raster(mesh, &disp_xy, bounds, [32, 114, 168]);
+    let preview_ms = t4.elapsed().as_secs_f64() * 1000.0;
+    let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+    tracing::info!(
+        "build_tiles: faces={} tiles={} disp={disp_ms:.1}ms bucket={bucket_ms:.1}ms edges={edge_ms:.1}ms pack={pack_ms:.1}ms preview={preview_ms:.1}ms total={total_ms:.1}ms",
+        n_faces,
+        tiles.len(),
+    );
 
     MeshCpuTiles {
         bounds,
@@ -845,5 +1024,22 @@ mod tests {
             &mut hits,
         );
         assert_eq!(hits, vec![1]);
+    }
+
+    #[test]
+    fn build_tiles_is_deterministic_across_runs() {
+        let mesh = synthetic_sparse_grid();
+        let a = build_tiles(&mesh, 256);
+        let b = build_tiles(&mesh, 256);
+        assert_eq!(a.tiles.len(), b.tiles.len());
+        for (ta, tb) in a.tiles.iter().zip(b.tiles.iter()) {
+            assert_eq!(ta.origin, tb.origin);
+            assert_eq!(ta.face_count, tb.face_count);
+            assert_eq!(ta.edge_count, tb.edge_count);
+            assert_eq!(ta.tri_face_ids, tb.tri_face_ids);
+            assert_eq!(ta.edge_ids, tb.edge_ids);
+        }
+        assert_eq!(a.global_median_edge_m, b.global_median_edge_m);
+        assert_eq!(a.preview.mips[0].2, b.preview.mips[0].2);
     }
 }

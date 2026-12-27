@@ -55,6 +55,9 @@ enum LoadEvent {
         node_z_f32: Option<Vec<f32>>,
         cpu: Box<MeshCpuTiles>,
         query: Arc<MeshQueryIndex>,
+        meta_ms: f64,
+        read_ms: f64,
+        tiles_ms: f64,
         elapsed_ms: f64,
         add_default_layer: bool,
     },
@@ -94,6 +97,109 @@ struct SelectedFace {
     #[allow(dead_code)]
     face_id: u32,
     world_poly: Vec<[f64; 2]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BenchScenario {
+    Fit,
+    Pan,
+    Zoom,
+    Pick,
+    Layers5,
+    UploadWhilePan,
+    AbToggle,
+    Idle,
+}
+
+impl BenchScenario {
+    fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pan" => Self::Pan,
+            "zoom" => Self::Zoom,
+            "pick" => Self::Pick,
+            "layers5" => Self::Layers5,
+            "upload_while_pan" => Self::UploadWhilePan,
+            "ab_toggle" => Self::AbToggle,
+            "idle" => Self::Idle,
+            _ => Self::Fit,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Fit => "fit",
+            Self::Pan => "pan",
+            Self::Zoom => "zoom",
+            Self::Pick => "pick",
+            Self::Layers5 => "layers5",
+            Self::UploadWhilePan => "upload_while_pan",
+            Self::AbToggle => "ab_toggle",
+            Self::Idle => "idle",
+        }
+    }
+}
+
+struct PendingLoadTiming {
+    file: String,
+    source_key: String,
+    meta_ms: f64,
+    read_ms: f64,
+    tiles_ms: f64,
+    tiles: usize,
+    upload_started: Instant,
+    first_upload_ms: Option<f64>,
+    total_upload_ms: Option<f64>,
+    first_frame_logged: bool,
+}
+
+struct BenchState {
+    scenario: BenchScenario,
+    target_frames: u32,
+    second_path: Option<PathBuf>,
+    setup_done: bool,
+    warmup_left: u32,
+    last_frame_start: Option<Instant>,
+    frame_times_ms: Vec<f64>,
+    ui_block_ms: Vec<f64>,
+    offscreen_render_ms: Vec<f64>,
+    pick_times_ms: Vec<f64>,
+    pick_pending_since: Option<(u64, Instant)>,
+    next_pick_token: u64,
+    base_cam: Option<Camera2D>,
+    idle_baseline_renders: Option<u64>,
+    done: bool,
+}
+
+impl BenchState {
+    fn from_env() -> Option<Self> {
+        let target_frames: u32 = std::env::var("D3D_BENCH_FRAMES")
+            .ok()
+            .and_then(|v| v.parse().ok())?;
+        let scenario = std::env::var("D3D_BENCH_SCENARIO")
+            .map(|s| BenchScenario::parse(&s))
+            .unwrap_or(BenchScenario::Fit);
+        let second_path = std::env::var("D3D_BENCH_SECOND")
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty());
+        Some(Self {
+            scenario,
+            target_frames: target_frames.max(1),
+            second_path,
+            setup_done: false,
+            warmup_left: 10,
+            last_frame_start: None,
+            frame_times_ms: Vec::with_capacity(target_frames as usize),
+            ui_block_ms: Vec::with_capacity(target_frames as usize),
+            offscreen_render_ms: Vec::with_capacity(target_frames as usize),
+            pick_times_ms: Vec::new(),
+            pick_pending_since: None,
+            next_pick_token: 1_000_000,
+            base_cam: None,
+            idle_baseline_renders: None,
+            done: false,
+        })
+    }
 }
 
 pub struct D3dApp {
@@ -140,10 +246,10 @@ pub struct D3dApp {
     error_dialog: Option<ErrorDialog>,
     smoke_start: Option<Instant>,
     smoke_secs: Option<f32>,
-    bench_frames: Option<u32>,
-    bench_last: Option<Instant>,
-    bench_times: Vec<f64>,
-    bench_done: bool,
+    app_start: Instant,
+    startup_logged: bool,
+    load_timing: Option<PendingLoadTiming>,
+    bench: Option<BenchState>,
 }
 
 impl D3dApp {
@@ -151,6 +257,7 @@ impl D3dApp {
         cc: &eframe::CreationContext<'_>,
         cli_files: Vec<PathBuf>,
         cli_quality: Option<Quality>,
+        process_start: Instant,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         install_fonts(&cc.egui_ctx);
 
@@ -185,9 +292,7 @@ impl D3dApp {
         let smoke_secs = std::env::var("D3D_SMOKE_SECS")
             .ok()
             .and_then(|v| v.parse().ok());
-        let bench_frames = std::env::var("D3D_BENCH_FRAMES")
-            .ok()
-            .and_then(|v| v.parse().ok());
+        let bench = BenchState::from_env();
 
         let mut app = Self {
             report,
@@ -233,10 +338,10 @@ impl D3dApp {
             error_dialog: None,
             smoke_start: Some(Instant::now()),
             smoke_secs,
-            bench_frames,
-            bench_last: None,
-            bench_times: Vec::new(),
-            bench_done: false,
+            app_start: process_start,
+            startup_logged: false,
+            load_timing: None,
+            bench,
         };
 
         for p in cli_files {
@@ -302,6 +407,8 @@ impl D3dApp {
         std::thread::spawn(move || {
             let t0 = Instant::now();
             let info = inspect_dataset(&path_bg).ok();
+            let meta_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let t_read = Instant::now();
             let opts = ReadOptions::new()
                 .with_cancel(cancel_bg)
                 .with_progress(move |ev| {
@@ -312,6 +419,7 @@ impl D3dApp {
                 });
             match read_ugrid(&path_bg, &opts) {
                 Ok(mesh) => {
+                    let read_ms = t_read.elapsed().as_secs_f64() * 1000.0;
                     let _ = tx.send(LoadEvent::Progress {
                         stage: "tiling".into(),
                         fraction: 0.80,
@@ -320,7 +428,9 @@ impl D3dApp {
                         .node_z
                         .as_ref()
                         .map(|z| z.iter().map(|&v| v as f32).collect::<Vec<f32>>());
+                    let t_tiles = Instant::now();
                     let cpu = build_tiles(&mesh, DEFAULT_TARGET_FACES);
+                    let tiles_ms = t_tiles.elapsed().as_secs_f64() * 1000.0;
                     let query = Arc::new(MeshQueryIndex::build(&mesh));
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let _ = tx.send(LoadEvent::MeshDone {
@@ -331,6 +441,9 @@ impl D3dApp {
                         node_z_f32,
                         cpu: Box::new(cpu),
                         query,
+                        meta_ms,
+                        read_ms,
+                        tiles_ms,
                         elapsed_ms,
                         add_default_layer,
                     });
@@ -572,6 +685,9 @@ impl D3dApp {
                         node_z_f32,
                         cpu,
                         query,
+                        meta_ms,
+                        read_ms,
+                        tiles_ms,
                         elapsed_ms,
                         add_default_layer,
                     } => {
@@ -583,6 +699,9 @@ impl D3dApp {
                             node_z_f32,
                             cpu,
                             query,
+                            meta_ms,
+                            read_ms,
+                            tiles_ms,
                             elapsed_ms,
                             add_default_layer,
                         ));
@@ -603,8 +722,20 @@ impl D3dApp {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
 
-        if let Some((key, path, mesh, info, node_z_f32, cpu, query, elapsed_ms, add_default)) =
-            mesh_done
+        if let Some((
+            key,
+            path,
+            mesh,
+            info,
+            node_z_f32,
+            cpu,
+            query,
+            meta_ms,
+            read_ms,
+            tiles_ms,
+            elapsed_ms,
+            add_default,
+        )) = mesh_done
         {
             if let Err(msg) = check_crs_compatible(self.ws.workspace_crs.as_ref(), &mesh.crs) {
                 self.show_error("CRS mismatch", &path.display().to_string(), &msg);
@@ -623,6 +754,18 @@ impl D3dApp {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| key.clone());
             self.canvas.insert_mesh(key.clone(), *cpu);
+            self.load_timing = Some(PendingLoadTiming {
+                file: short.clone(),
+                source_key: key.clone(),
+                meta_ms,
+                read_ms,
+                tiles_ms,
+                tiles,
+                upload_started: Instant::now(),
+                first_upload_ms: None,
+                total_upload_ms: None,
+                first_frame_logged: false,
+            });
             if let Some(vals) = &node_z_f32 {
                 self.canvas
                     .write_scalar_slice(&key, ScalarLocation::Node, vals);
@@ -1677,6 +1820,14 @@ impl eframe::App for D3dApp {
         let (up, more_uploads) = self.canvas.pump_uploads(Duration::from_millis(3));
         if up > 0 {
             self.needs_render = true;
+            if let Some(lt) = &mut self.load_timing {
+                if lt.first_upload_ms.is_none() {
+                    lt.first_upload_ms = Some(lt.upload_started.elapsed().as_secs_f64() * 1000.0);
+                }
+                if self.canvas.is_mesh_uploaded(&lt.source_key) && lt.total_upload_ms.is_none() {
+                    lt.total_upload_ms = Some(lt.upload_started.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
         }
         if more_uploads {
             ctx.request_repaint();
@@ -1877,7 +2028,11 @@ impl eframe::App for D3dApp {
                 if self.canvas.ensure_target(w, h, use_msaa4) {
                     self.needs_render = true;
                 }
-                if self.bench_frames.is_some() && !self.bench_done {
+                if self
+                    .bench
+                    .as_ref()
+                    .is_some_and(|b| !b.done && b.scenario != BenchScenario::Idle && b.setup_done)
+                {
                     self.needs_render = true;
                 }
                 let img = ui.add(
@@ -1934,6 +2089,7 @@ impl eframe::App for D3dApp {
                 nan_swatch: active_style.as_ref().is_some_and(|s| s.show_nan_swatch),
             };
             let hl = self.selected_face.as_ref().map(|s| s.world_poly.as_slice());
+            let t_render = Instant::now();
             self.canvas.render_layers(
                 palette,
                 &self.camera,
@@ -1943,7 +2099,46 @@ impl eframe::App for D3dApp {
                 hl,
                 &draw_list,
             );
+            let render_ms = t_render.elapsed().as_secs_f64() * 1000.0;
+            if let Some(b) = &mut self.bench
+                && b.setup_done
+                && b.warmup_left == 0
+                && !b.done
+            {
+                b.offscreen_render_ms.push(render_ms);
+            }
+            if let Some(lt) = &mut self.load_timing
+                && !lt.first_frame_logged
+                && self.canvas.has_mesh(&lt.source_key)
+                && self.canvas.is_mesh_uploaded(&lt.source_key)
+            {
+                let first_frame_ms = self.app_start.elapsed().as_secs_f64() * 1000.0;
+                let total_up = lt
+                    .total_upload_ms
+                    .unwrap_or_else(|| lt.upload_started.elapsed().as_secs_f64() * 1000.0);
+                let first_up = lt.first_upload_ms.unwrap_or(total_up);
+                eprintln!(
+                    "load_timing: file={} meta_ms={:.1} read_ms={:.1} tiles_ms={:.1} first_upload_ms={:.1} total_upload_ms={:.1} first_frame_ms={:.1} tiles={}",
+                    lt.file,
+                    lt.meta_ms,
+                    lt.read_ms,
+                    lt.tiles_ms,
+                    first_up,
+                    total_up,
+                    first_frame_ms,
+                    lt.tiles
+                );
+                lt.first_frame_logged = true;
+            }
             self.needs_render = false;
+        }
+
+        if !self.startup_logged {
+            eprintln!(
+                "startup_ms={:.1}",
+                self.app_start.elapsed().as_secs_f64() * 1000.0
+            );
+            self.startup_logged = true;
         }
 
         // Inline colorbar range popover when clicked.
@@ -2118,39 +2313,9 @@ impl eframe::App for D3dApp {
         self.handle_actions(&ctx, palette, quality, actions);
         self.save_layout_if_dirty();
 
-        // Optional bench / idle smoke drivers.
-        if let Some(target_frames) = self.bench_frames
-            && !self.bench_done
-        {
-            let now = Instant::now();
-            if let Some(last) = self.bench_last {
-                self.bench_times
-                    .push(now.duration_since(last).as_secs_f64() * 1000.0);
-            }
-            self.bench_last = Some(now);
-            if self.bench_times.len() as u32 >= target_frames {
-                let mut t = self.bench_times.clone();
-                t.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                let avg = t.iter().sum::<f64>() / t.len().max(1) as f64;
-                let p50 = t[t.len() / 2];
-                let p95 = t[((t.len() - 1) as f64 * 0.95).round() as usize];
-                eprintln!(
-                    "bench: frames={} avg_frame_ms={:.2} p50={:.2} p95={:.2} fps={:.1} offscreen_renders={} target_resizes={} style_updates={}",
-                    t.len(),
-                    avg,
-                    p50,
-                    p95,
-                    if avg > 0.0 { 1000.0 / avg } else { 0.0 },
-                    self.canvas.offscreen_renders,
-                    self.canvas.target_resizes,
-                    self.canvas.style_updates()
-                );
-                self.bench_done = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            } else {
-                ctx.request_repaint();
-            }
-        }
+        // Scripted M5 benchmark / idle smoke drivers.
+        let ui_exec_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
+        self.tick_bench(&ctx, frame_start, ui_exec_ms);
         if let (Some(start), Some(secs)) = (self.smoke_start, self.smoke_secs) {
             let elapsed = start.elapsed().as_secs_f32();
             if elapsed >= secs {
@@ -2168,5 +2333,240 @@ impl eframe::App for D3dApp {
 
     fn on_exit(&mut self) {
         self.save_layout_if_dirty();
+    }
+}
+
+impl D3dApp {
+    fn tick_bench(&mut self, ctx: &egui::Context, frame_start: Instant, ui_exec_ms: f64) {
+        let Some(mut b) = self.bench.take() else {
+            return;
+        };
+        if b.done {
+            self.bench = Some(b);
+            return;
+        }
+        // Wait until any initial CLI mesh load + GPU upload completes.
+        let has_primary = !self.ws.sources.is_empty();
+        let ready = if has_primary {
+            self.active_load.is_none() && self.load_queue.is_empty() && self.canvas.all_uploaded()
+        } else {
+            // Allow triangle-less bench if user passed no files.
+            self.active_load.is_none() && self.load_queue.is_empty()
+        };
+        if !b.setup_done {
+            if !ready {
+                ctx.request_repaint();
+                self.bench = Some(b);
+                return;
+            }
+            if b.scenario == BenchScenario::Layers5
+                && let Some(src_key) = self
+                    .ws
+                    .sources
+                    .iter()
+                    .find(|(_, s)| matches!(s.data, SourceData::Mesh { .. }))
+                    .map(|(k, _)| k.clone())
+            {
+                let _ = self.ws.add_derived_layer(&src_key, "area");
+                let _ = self.ws.add_derived_layer(&src_key, "edge_length");
+                let _ = self.ws.add_derived_layer(&src_key, "z");
+                while self.ws.workspace.layers.len() < 5 {
+                    let Some(first_id) = self.ws.workspace.layers.first().map(|l| l.id.clone())
+                    else {
+                        break;
+                    };
+                    if self.ws.duplicate_layer(&first_id).is_none() {
+                        break;
+                    }
+                }
+                self.sync_layer_scalars(&src_key);
+                self.needs_render = true;
+            }
+            if b.scenario == BenchScenario::AbToggle
+                && let Some(p2) = b.second_path.clone()
+                && self.ws.sources.len() < 2
+            {
+                self.enqueue_path(p2);
+                ctx.request_repaint();
+                self.bench = Some(b);
+                return;
+            }
+            b.base_cam = Some(self.camera);
+            b.setup_done = true;
+            ctx.request_repaint();
+            self.bench = Some(b);
+            return;
+        }
+
+        if b.warmup_left > 0 {
+            b.warmup_left -= 1;
+            if b.scenario != BenchScenario::Idle {
+                self.needs_render = true;
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+            self.bench = Some(b);
+            return;
+        }
+
+        if b.idle_baseline_renders.is_none() && b.scenario == BenchScenario::Idle {
+            b.idle_baseline_renders = Some(self.canvas.offscreen_renders);
+        }
+
+        // Kick off 2nd grid load right when measurement begins for upload_while_pan.
+        if b.scenario == BenchScenario::UploadWhilePan
+            && b.frame_times_ms.is_empty()
+            && let Some(p2) = b.second_path.clone()
+        {
+            self.enqueue_path(p2);
+        }
+
+        if let Some(prev) = b.last_frame_start {
+            b.frame_times_ms
+                .push(frame_start.duration_since(prev).as_secs_f64() * 1000.0);
+            b.ui_block_ms.push(ui_exec_ms);
+        }
+        b.last_frame_start = Some(frame_start);
+
+        let fi = b.frame_times_ms.len();
+        let base_cam = b.base_cam.unwrap_or(self.camera);
+        match b.scenario {
+            BenchScenario::Fit => {
+                self.needs_render = true;
+            }
+            BenchScenario::Pan | BenchScenario::UploadWhilePan | BenchScenario::Layers5 => {
+                let t = fi as f64 * 0.12;
+                let span_m = 40.0 / base_cam.pixels_per_meter.max(1e-6);
+                self.camera = Camera2D {
+                    center_x: base_cam.center_x + t.sin() * span_m,
+                    center_y: base_cam.center_y + (t * 0.7).cos() * span_m,
+                    pixels_per_meter: base_cam.pixels_per_meter,
+                };
+                self.needs_render = true;
+            }
+            BenchScenario::Zoom => {
+                let t = fi as f64 * 0.15;
+                let scale = (t.sin() * 1.4).exp();
+                self.camera = Camera2D {
+                    center_x: base_cam.center_x,
+                    center_y: base_cam.center_y,
+                    pixels_per_meter: (base_cam.pixels_per_meter * scale)
+                        .clamp(Camera2D::MIN_PPM, Camera2D::MAX_PPM),
+                };
+                self.needs_render = true;
+            }
+            BenchScenario::Pick => {
+                // Poll any in-flight async hover pick and record end-to-end latency.
+                if self.canvas.has_pending_pick() {
+                    let results = self.canvas.poll_picks();
+                    if let Some((tok, started)) = b.pick_pending_since
+                        && results.iter().any(|r| r.token == tok)
+                    {
+                        b.pick_times_ms
+                            .push(started.elapsed().as_secs_f64() * 1000.0);
+                        b.pick_pending_since = None;
+                    }
+                }
+                if b.pick_pending_since.is_none() {
+                    let vis = self.visible_pick_layers();
+                    if !vis.gpu.is_empty() {
+                        let vw = self.last_canvas_px.0.max(1.0) as u32;
+                        let vh = self.last_canvas_px.1.max(1.0) as u32;
+                        let fx = ((fi as f64 * 0.37).sin() * 0.25 + 0.5).clamp(0.1, 0.9);
+                        let fy = ((fi as f64 * 0.53).cos() * 0.25 + 0.5).clamp(0.1, 0.9);
+                        let px = ((vw as f64 * fx) as u32, (vh as f64 * fy) as u32);
+                        let tok = b.next_pick_token;
+                        b.next_pick_token += 1;
+                        let t_sub = Instant::now();
+                        if self
+                            .canvas
+                            .submit_pick(&self.camera, (vw, vh), px, &vis.gpu, tok)
+                            == d3d_render::PickSubmit::Submitted
+                        {
+                            b.pick_pending_since = Some((tok, t_sub));
+                        }
+                    }
+                }
+                let t = fi as f64 * 0.1;
+                let span_m = 15.0 / base_cam.pixels_per_meter.max(1e-6);
+                self.camera = Camera2D {
+                    center_x: base_cam.center_x + t.sin() * span_m,
+                    center_y: base_cam.center_y + t.cos() * span_m,
+                    pixels_per_meter: base_cam.pixels_per_meter,
+                };
+                self.needs_render = true;
+            }
+            BenchScenario::AbToggle => {
+                if fi > 0 && fi.is_multiple_of(15) && !self.ws.workspace.layers.is_empty() {
+                    let idx = (fi / 15) % self.ws.workspace.layers.len();
+                    let next = !self.ws.workspace.layers[idx].visible;
+                    self.ws.workspace.layers[idx].visible = next;
+                }
+                self.needs_render = true;
+            }
+            BenchScenario::Idle => {
+                // Deliberately do NOT touch camera or set needs_render!
+            }
+        }
+
+        if b.frame_times_ms.len() as u32 >= b.target_frames {
+            let mut ft = b.frame_times_ms.clone();
+            ft.sort_by(|a, c| a.partial_cmp(c).unwrap_or(std::cmp::Ordering::Equal));
+            let avg = ft.iter().sum::<f64>() / ft.len().max(1) as f64;
+            let p50 = ft[ft.len() / 2];
+            let p95 = ft[((ft.len() - 1) as f64 * 0.95).round() as usize];
+            let ui_avg = if b.ui_block_ms.is_empty() {
+                0.0
+            } else {
+                b.ui_block_ms.iter().sum::<f64>() / b.ui_block_ms.len() as f64
+            };
+            let ui_max = b.ui_block_ms.iter().copied().fold(0.0f64, f64::max);
+            let off_avg = if b.offscreen_render_ms.is_empty() {
+                0.0
+            } else {
+                b.offscreen_render_ms.iter().sum::<f64>() / b.offscreen_render_ms.len() as f64
+            };
+            let pick_p95 = if b.pick_times_ms.is_empty() {
+                0.0
+            } else {
+                let mut pt = b.pick_times_ms.clone();
+                pt.sort_by(|a, c| a.partial_cmp(c).unwrap_or(std::cmp::Ordering::Equal));
+                pt[((pt.len() - 1) as f64 * 0.95).round() as usize]
+            };
+            let idle_delta = b
+                .idle_baseline_renders
+                .map(|base| self.canvas.offscreen_renders.saturating_sub(base));
+            eprintln!(
+                "bench: scenario={} adapter=\"{}\" size={}x{} layers={} frames={} avg_frame_ms={:.2} p50={:.2} p95={:.2} fps={:.1} ui_exec_ms_avg={:.2} ui_max_block_ms={:.2} offscreen_render_ms_avg={:.2} pick_ms_p95={:.2} offscreen_renders={} target_resizes={} style_updates={}{}",
+                b.scenario.as_str(),
+                self.report.name,
+                self.last_canvas_px.0.round() as u32,
+                self.last_canvas_px.1.round() as u32,
+                self.ws.workspace.layers.len(),
+                ft.len(),
+                avg,
+                p50,
+                p95,
+                if avg > 0.0 { 1000.0 / avg } else { 0.0 },
+                ui_avg,
+                ui_max,
+                off_avg,
+                pick_p95,
+                self.canvas.offscreen_renders,
+                self.canvas.target_resizes,
+                self.canvas.style_updates(),
+                idle_delta
+                    .map(|d| format!(" idle_delta_renders={d}"))
+                    .unwrap_or_default()
+            );
+            b.done = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        } else if b.scenario == BenchScenario::Idle {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else {
+            ctx.request_repaint();
+        }
+        self.bench = Some(b);
     }
 }

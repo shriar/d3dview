@@ -881,6 +881,8 @@ pub struct PolylineGpuResource {
 
 /// Per-layer GPU uniforms + LUT texture so multiple layers sharing one `MeshGpuResource`
 /// draw in a single render pass with completely independent styles/colormaps/opacities.
+/// Caches the last uploaded LUT key and scalar uniform bytes to skip redundant GPU writes
+/// during pan/zoom.
 pub struct LayerGpuUniforms {
     fill_cam_buf: wgpu::Buffer,
     fill_cam_bg: wgpu::BindGroup,
@@ -891,6 +893,8 @@ pub struct LayerGpuUniforms {
     scalar_buf: wgpu::Buffer,
     lut_tex: wgpu::Texture,
     scalar_bg: wgpu::BindGroup,
+    cached_lut: std::cell::Cell<Option<(Colormap, bool)>>,
+    cached_scalar: std::cell::Cell<Option<[u8; std::mem::size_of::<ScalarUniform>()]>>,
 }
 
 /// One layer draw request passed to `SceneRenderer::render_layers_to_target`.
@@ -1418,6 +1422,8 @@ impl SceneRenderer {
             scalar_buf,
             lut_tex,
             scalar_bg,
+            cached_lut: std::cell::Cell::new(None),
+            cached_scalar: std::cell::Cell::new(None),
         }
     }
 
@@ -1628,26 +1634,30 @@ impl SceneRenderer {
                 } => {
                     is_geo |= mesh.is_geographic;
                     if opts.scalar.active {
-                        let lut = build_lut_rgba(opts.scalar.colormap, opts.scalar.reverse);
-                        queue.write_texture(
-                            wgpu::TexelCopyTextureInfo {
-                                texture: &uniforms.lut_tex,
-                                mip_level: 0,
-                                origin: wgpu::Origin3d::ZERO,
-                                aspect: wgpu::TextureAspect::All,
-                            },
-                            &lut,
-                            wgpu::TexelCopyBufferLayout {
-                                offset: 0,
-                                bytes_per_row: Some((LUT_SIZE * 4) as u32),
-                                rows_per_image: Some(1),
-                            },
-                            wgpu::Extent3d {
-                                width: LUT_SIZE as u32,
-                                height: 1,
-                                depth_or_array_layers: 1,
-                            },
-                        );
+                        let lut_key = (opts.scalar.colormap, opts.scalar.reverse);
+                        if uniforms.cached_lut.get() != Some(lut_key) {
+                            let lut = build_lut_rgba(lut_key.0, lut_key.1);
+                            queue.write_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &uniforms.lut_tex,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                &lut,
+                                wgpu::TexelCopyBufferLayout {
+                                    offset: 0,
+                                    bytes_per_row: Some((LUT_SIZE * 4) as u32),
+                                    rows_per_image: Some(1),
+                                },
+                                wgpu::Extent3d {
+                                    width: LUT_SIZE as u32,
+                                    height: 1,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                            uniforms.cached_lut.set(Some(lut_key));
+                        }
                         let stretch_code = match opts.scalar.stretch {
                             Stretch::Linear => 0u32,
                             Stretch::Symlog => 1u32,
@@ -1655,31 +1665,33 @@ impl SceneRenderer {
                         };
                         let lt =
                             symlog_linthresh(opts.scalar.range_min, opts.scalar.range_max) as f32;
-                        queue.write_buffer(
-                            &uniforms.scalar_buf,
-                            0,
-                            bytemuck::bytes_of(&ScalarUniform {
-                                range: [
-                                    opts.scalar.range_min as f32,
-                                    opts.scalar.range_max as f32,
-                                    lt,
-                                    opts.scalar.opacity.clamp(0.0, 1.0),
-                                ],
-                                flags: [
-                                    stretch_code,
-                                    u32::from(opts.scalar.clip),
-                                    u32::from(opts.scalar.show_nan_swatch),
-                                    0,
-                                ],
-                                nan_color: [
-                                    opts.scalar.nan_color[0],
-                                    opts.scalar.nan_color[1],
-                                    opts.scalar.nan_color[2],
-                                    1.0,
-                                ],
-                            }),
-                        );
-                        self.style_updates += 1;
+                        let u = ScalarUniform {
+                            range: [
+                                opts.scalar.range_min as f32,
+                                opts.scalar.range_max as f32,
+                                lt,
+                                opts.scalar.opacity.clamp(0.0, 1.0),
+                            ],
+                            flags: [
+                                stretch_code,
+                                u32::from(opts.scalar.clip),
+                                u32::from(opts.scalar.show_nan_swatch),
+                                0,
+                            ],
+                            nan_color: [
+                                opts.scalar.nan_color[0],
+                                opts.scalar.nan_color[1],
+                                opts.scalar.nan_color[2],
+                                1.0,
+                            ],
+                        };
+                        let mut raw = [0u8; std::mem::size_of::<ScalarUniform>()];
+                        raw.copy_from_slice(bytemuck::bytes_of(&u));
+                        if uniforms.cached_scalar.get() != Some(raw) {
+                            queue.write_buffer(&uniforms.scalar_buf, 0, &raw);
+                            uniforms.cached_scalar.set(Some(raw));
+                            self.style_updates += 1;
+                        }
                     }
                     queue.write_buffer(
                         &uniforms.fill_cam_buf,
