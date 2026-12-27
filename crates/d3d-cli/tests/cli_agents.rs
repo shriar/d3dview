@@ -1104,3 +1104,187 @@ fn phase2_map_times_and_render_time_fixtures() {
     assert_eq!(code(&bad3), 3, "static grid --time is unsupported (exit 3)");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase2_animate_png_sequence_deterministic_and_ffmpeg() {
+    let p2 = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../d3d-core/tests/fixtures/phase2");
+    let map4 = p2.join("tiny_map.nc");
+    if !map4.exists() {
+        eprintln!("skipping: phase2 fixtures not generated");
+        return;
+    }
+    let dir = temp_dir("animate");
+    let seq_a = dir.join("seq_a");
+    let seq_b = dir.join("seq_b");
+    let common = [
+        "--json",
+        "--no-timing",
+        "--backend",
+        "cpu",
+        "animate",
+        map4.to_str().unwrap(),
+        "--format",
+        "png",
+        "--time-range",
+        "0:4",
+        "--stride",
+        "2",
+        "--width",
+        "160",
+        "--height",
+        "120",
+        "--fps",
+        "5",
+        "--colorbar",
+    ];
+    let oa = run(&[&common[..], &["-o", seq_a.to_str().unwrap()]].concat());
+    let ob = run(&[&common[..], &["-o", seq_b.to_str().unwrap()]].concat());
+    for (label, o) in [("a", &oa), ("b", &ob)] {
+        assert_eq!(
+            code(o),
+            0,
+            "{label}: stdout={} stderr={}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+    let va = json_out(&oa);
+    let vb = json_out(&ob);
+    assert_eq!(va["ok"], true);
+    assert_eq!(va["format"], "png_sequence");
+    assert_eq!(va["frames"], 3);
+    assert_eq!(va["time_indices"], serde_json::json!([0, 2, 4]));
+    assert_eq!(va["first_iso"], "2025-07-15T00:00:00Z");
+    assert_eq!(va["last_iso"], "2025-07-15T04:00:00Z");
+    assert!((va["duration_s"].as_f64().unwrap() - 0.6).abs() < 1e-9);
+    assert_eq!(va["hash"], vb["hash"]);
+    assert_eq!(va["bytes"], vb["bytes"]);
+    let mut fa: Vec<PathBuf> = std::fs::read_dir(&seq_a)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let mut fb: Vec<PathBuf> = std::fs::read_dir(&seq_b)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    fa.sort();
+    fb.sort();
+    assert_eq!(fa.len(), 3);
+    for (a, b) in fa.iter().zip(&fb) {
+        assert_eq!(a.file_name().unwrap(), b.file_name().unwrap());
+        assert_eq!(std::fs::read(a).unwrap(), std::fs::read(b).unwrap());
+    }
+    // progress JSONL on stderr (one line per frame)
+    let prog = run(&[
+        "--json",
+        "--backend",
+        "cpu",
+        "animate",
+        map4.to_str().unwrap(),
+        "-o",
+        dir.join("prog").to_str().unwrap(),
+        "--format",
+        "png",
+        "--time-range",
+        "0:1",
+        "--width",
+        "160",
+        "--height",
+        "120",
+        "--progress-jsonl",
+    ]);
+    assert_eq!(code(&prog), 0);
+    let lines: Vec<Value> = String::from_utf8_lossy(&prog.stderr)
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|v| v["type"] == "progress")
+        .collect();
+    assert_eq!(
+        lines.len(),
+        2,
+        "stderr={}",
+        String::from_utf8_lossy(&prog.stderr)
+    );
+    assert_eq!(lines[0]["frame"], 1);
+    assert_eq!(lines[1]["total"], 2);
+
+    // Missing ffmpeg path -> clean PNG sequence fallback with used_fallback=true
+    let fb_out = dir.join("fallback.mp4");
+    let fb = run(&[
+        "--json",
+        "--backend",
+        "cpu",
+        "animate",
+        map4.to_str().unwrap(),
+        "-o",
+        fb_out.to_str().unwrap(),
+        "--format",
+        "mp4",
+        "--ffmpeg",
+        "/nonexistent/ffmpeg",
+        "--time-range",
+        "0:1",
+        "--width",
+        "160",
+        "--height",
+        "120",
+    ]);
+    assert_eq!(code(&fb), 0, "{}", String::from_utf8_lossy(&fb.stdout));
+    let vfb = json_out(&fb);
+    assert_eq!(vfb["ok"], true);
+    assert_eq!(vfb["used_fallback"], true);
+    assert_eq!(vfb["format"], "png_sequence");
+    assert!(PathBuf::from(vfb["out"].as_str().unwrap()).is_dir());
+
+    // ffmpeg formats (conditional on ffmpeg being available on PATH)
+    let have_ffmpeg = Command::new("ffmpeg").arg("-version").output().is_ok();
+    if have_ffmpeg {
+        let mut container_hash: Option<String> = None;
+        for (ext, magic) in [
+            ("mp4", b"ftyp"),
+            ("webm", b"\x1a\x45\xdf\xa3"),
+            ("gif", b"GIF8"),
+        ] {
+            let out = dir.join(format!("anim.{ext}"));
+            let o = run(&[
+                "--json",
+                "--backend",
+                "cpu",
+                "animate",
+                map4.to_str().unwrap(),
+                "-o",
+                out.to_str().unwrap(),
+                "--time-range",
+                "0:2",
+                "--stride",
+                "1",
+                "--width",
+                "160",
+                "--height",
+                "120",
+                "--fps",
+                "8",
+                "--colorbar",
+            ]);
+            assert_eq!(code(&o), 0, "{ext}: {}", String::from_utf8_lossy(&o.stdout));
+            let v = json_out(&o);
+            assert_eq!(v["format"], ext);
+            assert_eq!(v["frames"], 3);
+            assert_eq!(v["used_fallback"], false);
+            let bytes = std::fs::read(&out).unwrap();
+            assert!(bytes.len() > 100, "{ext} too small: {}", bytes.len());
+            let pos = bytes.windows(magic.len()).position(|w| w == magic);
+            assert!(pos.is_some(), "{ext} missing magic {magic:?}");
+            // frame hash is identical across containers for identical RGBA frames
+            let h = v["hash"].as_str().unwrap().to_string();
+            if let Some(prev) = &container_hash {
+                assert_eq!(&h, prev, "{ext} hash should match other containers");
+            } else {
+                container_hash = Some(h);
+            }
+        }
+    } else {
+        eprintln!("ffmpeg not found on PATH; skipping MP4/WebM/GIF animate tests");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

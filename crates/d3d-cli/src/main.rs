@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
+use d3d_core::encoder::{AnimFormat, Encoder, EncoderOptions};
 use d3d_core::geo::{ScalarLocation, derive_scalars, quantile_stats_slice};
 use d3d_core::logging;
 use d3d_core::mapfile::{
@@ -114,6 +115,71 @@ enum Commands {
     },
     /// Time axis (CF timestamps) and time-varying variables of a map/his NetCDF file
     Times { file: PathBuf },
+    /// Render a deterministic 2D map animation to MP4/WebM/GIF or a PNG sequence (headless)
+    Animate {
+        /// Time-varying *_map.nc file or .d3dv.json workspace
+        input: PathBuf,
+        /// Output file (.mp4/.webm/.gif) or directory (PNG sequence)
+        #[arg(short, long)]
+        out: PathBuf,
+        #[arg(long)]
+        width: Option<u32>,
+        #[arg(long)]
+        height: Option<u32>,
+        #[arg(long)]
+        fps: Option<u32>,
+        /// mp4|webm|gif|png (default: inferred from --out extension)
+        #[arg(long)]
+        format: Option<String>,
+        /// CRF quality for MP4/WebM (default 23)
+        #[arg(long)]
+        crf: Option<u8>,
+        /// Inclusive timestep range `a:b` (indices or ISO UTC timestamps)
+        #[arg(long)]
+        time_range: Option<String>,
+        /// Step every Nth timestep (default 1)
+        #[arg(long)]
+        stride: Option<usize>,
+        /// Map-file variable name (default: mesh2d_s1 or first time-varying variable)
+        #[arg(long)]
+        var: Option<String>,
+        #[arg(long)]
+        colormap: Option<String>,
+        #[arg(long)]
+        reverse: bool,
+        #[arg(long, allow_hyphen_values = true)]
+        range: Option<String>,
+        #[arg(long)]
+        auto_percentile: Option<String>,
+        #[arg(long)]
+        stretch: Option<String>,
+        #[arg(long)]
+        colorbar: bool,
+        #[arg(long)]
+        scale_bar: bool,
+        #[arg(long)]
+        graticule: bool,
+        /// Optional title burned into overlays (default: variable / file name)
+        #[arg(long)]
+        title: Option<String>,
+        /// Suppress the per-frame CF timestamp badge
+        #[arg(long)]
+        no_timestamp: bool,
+        #[arg(long)]
+        edges: Option<String>,
+        #[arg(long)]
+        nodes: Option<String>,
+        #[arg(long)]
+        quality: Option<String>,
+        #[arg(long)]
+        layers: Option<String>,
+        /// Emit one JSON progress line per frame to stderr
+        #[arg(long)]
+        progress_jsonl: bool,
+        /// Explicit ffmpeg path (default: PATH)
+        #[arg(long)]
+        ffmpeg: Option<PathBuf>,
+    },
     /// Render a grid or workspace to PNG (deterministic, headless)
     Render {
         /// Grid NetCDF file or .d3dv.json workspace
@@ -2195,6 +2261,508 @@ fn cmd_times(file: &Path) -> Result<Value, D3dError> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn cmd_animate(cli: &Cli) -> Result<Value, D3dError> {
+    let Some(Commands::Animate {
+        input,
+        out,
+        width,
+        height,
+        fps,
+        format,
+        crf,
+        time_range,
+        stride,
+        var,
+        colormap,
+        reverse,
+        range,
+        auto_percentile,
+        stretch,
+        colorbar,
+        scale_bar,
+        graticule,
+        title,
+        no_timestamp,
+        edges,
+        nodes,
+        quality,
+        layers,
+        progress_jsonl,
+        ffmpeg,
+    }) = cli.command.as_ref()
+    else {
+        return Err(D3dError::BadArgs("internal: animate args missing".into()));
+    };
+    let (w, h) = (width.unwrap_or(1280), height.unwrap_or(800));
+    if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
+        return Err(D3dError::BadArgs(format!(
+            "animate dimensions must be 1..=16384 (got {w}x{h})"
+        )));
+    }
+    let fps = fps.unwrap_or(10);
+    if fps == 0 {
+        return Err(D3dError::BadArgs("--fps must be > 0".into()));
+    }
+    let crf = crf.unwrap_or(23).min(51);
+    let stride = stride.unwrap_or(1).max(1);
+    if let Some(e) = edges {
+        parse_on_off(e, "edges")?;
+    }
+    if let Some(n) = nodes {
+        parse_on_off(n, "nodes")?;
+    }
+    let quality_mode = parse_quality(quality.as_deref().unwrap_or("auto"))?;
+
+    let is_workspace = input
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    let (mesh, layer, base_src): (Mesh, Option<LayerSpec>, PathBuf) = if is_workspace {
+        let ws = workspace_read(input)?;
+        let wanted: Option<Vec<String>> = layers
+            .as_ref()
+            .map(|s| s.split(',').map(|v| v.trim().to_string()).collect());
+        let layer = ws
+            .layers
+            .iter()
+            .rev()
+            .find(|l| {
+                l.visible
+                    && !l.source.is_empty()
+                    && !matches!(l.kind, LayerKind::Polyline)
+                    && wanted
+                        .as_ref()
+                        .is_none_or(|ids| ids.iter().any(|id| id == &l.id))
+            })
+            .cloned()
+            .ok_or_else(|| {
+                D3dError::Validation(
+                    "workspace has no matching visible mesh layer with a source".into(),
+                )
+            })?;
+        let src = resolve_workspace_source(input, &layer.source);
+        let mesh = read_ugrid(&src, &read_opts(cli))?;
+        (mesh, Some(layer), src)
+    } else {
+        (read_ugrid(input, &read_opts(cli))?, None, input.clone())
+    };
+
+    let map = inspect_map_file(&base_src)?;
+    let axis = map.time.as_ref().ok_or_else(|| {
+        D3dError::UnsupportedFormat(
+            "animate requires a time-varying *_map.nc file with a CF time axis".into(),
+        )
+    })?;
+    let nt = axis.len();
+    if nt == 0 {
+        return Err(D3dError::BadArgs("time axis is empty".into()));
+    }
+    let (t0, t1) = match time_range {
+        Some(r) => {
+            let (a, b) = r.split_once(':').ok_or_else(|| {
+                D3dError::BadArgs("--time-range needs `a:b` (indices or ISO UTC)".into())
+            })?;
+            let a = if a.trim().is_empty() {
+                0
+            } else {
+                axis.resolve_selector(a)?
+            };
+            let b = if b.trim().is_empty() {
+                nt - 1
+            } else {
+                axis.resolve_selector(b)?
+            };
+            if a > b {
+                return Err(D3dError::BadArgs(format!(
+                    "--time-range start {a} is after end {b}"
+                )));
+            }
+            (a, b)
+        }
+        None => (0, nt - 1),
+    };
+    let indices: Vec<usize> = (t0..=t1).step_by(stride).collect();
+    if indices.is_empty() {
+        return Err(D3dError::BadArgs("empty time range".into()));
+    }
+
+    let ws_style = layer.as_ref().map(|l| &l.style);
+    let ws_scalar_time = layer
+        .as_ref()
+        .and_then(|l| l.scalar.as_deref())
+        .filter(|v| map.variable(v).is_some_and(|vi| vi.is_time_varying))
+        .map(String::from);
+    let default_var = map
+        .time_variable_names()
+        .iter()
+        .copied()
+        .find(|n| *n == "mesh2d_s1")
+        .or_else(|| {
+            map.variables
+                .iter()
+                .find(|v| v.is_time_varying && v.location == "face")
+                .map(|v| v.name.as_str())
+        })
+        .or_else(|| map.time_variable_names().first().copied())
+        .map(String::from);
+    let var_name = var
+        .clone()
+        .or(ws_scalar_time)
+        .or(default_var)
+        .ok_or_else(|| D3dError::Validation("map file has no time-varying variables".into()))?;
+    let info = map.variable(&var_name).ok_or_else(|| {
+        D3dError::BadArgs(format!(
+            "variable `{var_name}` not found in map file (use `d3d-cli times`)"
+        ))
+    })?;
+    if !info.is_time_varying {
+        return Err(D3dError::BadArgs(format!(
+            "variable `{var_name}` is static (no time dimension)"
+        )));
+    }
+    let domain = info.scalar_location().ok_or_else(|| {
+        D3dError::UnsupportedFormat(format!(
+            "variable `{var_name}` has unsupported location `{}`",
+            info.location
+        ))
+    })?;
+
+    let colormap_name = colormap
+        .clone()
+        .or_else(|| {
+            ws_style
+                .map(|s| s.colormap.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "bathymetry".into());
+    let cmap = Colormap::parse(&colormap_name).ok_or_else(|| {
+        D3dError::BadArgs(format!(
+            "unknown colormap `{colormap_name}` (bathymetry|viridis|turbo|inferno|grayscale)"
+        ))
+    })?;
+    let stretch = match stretch {
+        Some(s) => parse_stretch(s)?,
+        None => ws_style.map(|s| s.stretch).unwrap_or_default(),
+    };
+    let reverse = *reverse || ws_style.is_some_and(|s| s.reverse);
+    let opacity = ws_style
+        .map(|s| s.opacity)
+        .filter(|v| *v > 0.0 && *v <= 1.0)
+        .unwrap_or(1.0);
+    let explicit_range = if let Some(r) = range {
+        let parts: Vec<f64> = r
+            .split(',')
+            .map(|t| t.trim().parse::<f64>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| D3dError::BadArgs("--range needs two numbers min,max".into()))?;
+        if parts.len() != 2 {
+            return Err(D3dError::BadArgs(
+                "--range needs two numbers min,max".into(),
+            ));
+        }
+        Some((parts[0], parts[1]))
+    } else {
+        match (
+            ws_style.and_then(|s| s.range_min),
+            ws_style.and_then(|s| s.range_max),
+        ) {
+            (Some(a), Some(b)) => Some((a, b)),
+            _ => None,
+        }
+    };
+    let auto_pct: Option<(f64, f64)> = if let Some(ap) = auto_percentile {
+        let parts: Vec<f64> = ap
+            .split(',')
+            .map(|t| t.trim().parse::<f64>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| D3dError::BadArgs("--auto-percentile needs two numbers lo,hi".into()))?;
+        if parts.len() != 2 {
+            return Err(D3dError::BadArgs(
+                "--auto-percentile needs two numbers lo,hi".into(),
+            ));
+        }
+        Some((parts[0], parts[1]))
+    } else {
+        None
+    };
+    // Locked global p2-p98 range by default so colours never flicker across frames.
+    let mut locked_range = explicit_range;
+    let mut locked_range_samples = 0usize;
+    let per_frame_range = explicit_range.is_none() && auto_pct.is_some();
+    if locked_range.is_none()
+        && !per_frame_range
+        && let Ok((lo, hi, samples)) = compute_global_range(&base_src, &var_name, None, 2.0, 98.0)
+    {
+        locked_range = Some((lo, hi));
+        locked_range_samples = samples;
+    }
+
+    // Output format resolution.
+    let fmt = match format.as_deref().map(|s| s.to_ascii_lowercase()) {
+        Some(s) => match s.as_str() {
+            "mp4" => AnimFormat::Mp4,
+            "webm" => AnimFormat::Webm,
+            "gif" => AnimFormat::Gif,
+            "png" | "png_sequence" | "png-sequence" | "sequence" => AnimFormat::PngSequence,
+            other => {
+                return Err(D3dError::BadArgs(format!(
+                    "unknown animate format `{other}` (mp4|webm|gif|png)"
+                )));
+            }
+        },
+        None => match out
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("mp4") => AnimFormat::Mp4,
+            Some("webm") => AnimFormat::Webm,
+            Some("gif") => AnimFormat::Gif,
+            _ => AnimFormat::PngSequence,
+        },
+    };
+    let start_encoder = |f: AnimFormat, path: PathBuf| {
+        Encoder::start(EncoderOptions {
+            format: f,
+            width: w,
+            height: h,
+            fps,
+            quality: crf,
+            out_path: path,
+            ffmpeg_path: ffmpeg.clone(),
+        })
+    };
+    let mut out_used = out.clone();
+    let mut used_fallback = false;
+    let mut encoder = match start_encoder(fmt, out.clone()) {
+        Ok(e) => e,
+        Err(D3dError::UnsupportedFormat(msg)) if fmt.requires_ffmpeg() => {
+            used_fallback = true;
+            let dir = if out.extension().is_some() {
+                out.with_extension("frames")
+            } else {
+                out.clone()
+            };
+            out_used = dir.clone();
+            if !cli.quiet {
+                eprintln!(
+                    "animate: {msg}; falling back to PNG sequence {}",
+                    dir.display()
+                );
+            }
+            start_encoder(AnimFormat::PngSequence, dir)?
+        }
+        Err(e) => return Err(e),
+    };
+
+    // GPU setup once (geometry uploaded once; slices only update scalar buffers).
+    let opts = adapter_opts(cli);
+    let ctx = GpuContext::new(&opts).map_err(map_render_err)?;
+    let mut renderer = SceneRenderer::new(&ctx.device);
+    let cpu = build_tiles(&mesh, DEFAULT_TARGET_FACES);
+    let mut gpu = renderer.create_mesh_resource(&ctx.device, &ctx.queue, cpu);
+    gpu.upload_all(&renderer, &ctx.device, &ctx.queue);
+    let camera = Camera2D::fit_bounds(gpu.bounds, w as f64, h as f64, 0.04);
+    let decision = QualityGovernor::default().decide(quality_mode);
+    let mut lo_draw = LayerDrawOptions::default();
+    if let Some(mode) = edges {
+        match mode.as_str() {
+            "off" => lo_draw.draw_edges = false,
+            "on" => {
+                lo_draw.draw_edges = true;
+                lo_draw.force_edges = true;
+            }
+            _ => {}
+        }
+    }
+    if let Some(mode) = nodes {
+        match mode.as_str() {
+            "off" => lo_draw.draw_nodes = false,
+            "on" => {
+                lo_draw.draw_nodes = true;
+                lo_draw.force_nodes = true;
+            }
+            _ => {}
+        }
+    }
+    let mut ws_overlays: Option<OverlayConfig> = None;
+    if is_workspace && let Ok(ws) = workspace_read(input) {
+        ws_overlays = Some(ws.overlays);
+    }
+    let title_text = title.clone().or_else(|| {
+        ws_overlays
+            .as_ref()
+            .and_then(|o| o.title.clone())
+            .filter(|s| !s.is_empty())
+    });
+    let overlays_base = OverlayConfig {
+        colorbar: *colorbar || ws_overlays.as_ref().is_some_and(|o| o.colorbar),
+        scale_bar: *scale_bar || ws_overlays.as_ref().is_some_and(|o| o.scale_bar),
+        graticule: *graticule || ws_overlays.as_ref().is_some_and(|o| o.graticule),
+        title: title_text,
+        timestamp: None,
+        nan_swatch: ws_style.is_none_or(|s| s.show_nan_swatch),
+    };
+    let clear = wgpu::Color {
+        r: 0.045,
+        g: 0.055,
+        b: 0.075,
+        a: 1.0,
+    };
+    let total = indices.len();
+    let start_time = Instant::now();
+    let mut first_iso: Option<String> = None;
+    let mut last_iso: Option<String> = None;
+    for (fi, &ti) in indices.iter().enumerate() {
+        if let Some(secs) = cli.timeout
+            && (secs == 0 || start_time.elapsed().as_secs() >= secs)
+        {
+            encoder.cancel();
+            return Err(D3dError::Timeout("animation cancelled by --timeout".into()));
+        }
+        let values = read_map_time_slice(&base_src, &var_name, ti)?;
+        let (rmin, rmax) = if per_frame_range {
+            (None, None)
+        } else {
+            match locked_range {
+                Some((a, b)) => (Some(a), Some(b)),
+                None => (None, None),
+            }
+        };
+        let scalar_opts = ScalarRenderOptions {
+            domain,
+            name: var_name.clone(),
+            units: info.units.clone(),
+            values: values.clone(),
+            colormap: cmap,
+            reverse,
+            stretch,
+            range_min: rmin,
+            range_max: rmax,
+            auto_percentile: if per_frame_range { auto_pct } else { None },
+            clip: ws_style.is_none_or(|s| s.clip),
+            show_nan_swatch: ws_style.is_none_or(|s| s.show_nan_swatch),
+            nan_color: [0.33, 0.37, 0.41],
+            opacity,
+            draw_edges: lo_draw.draw_edges || domain == ScalarLocation::Edge,
+            force_edges: lo_draw.force_edges,
+        };
+        let iso = axis.iso_utc(ti).unwrap_or_default();
+        if first_iso.is_none() {
+            first_iso = Some(iso.clone());
+        }
+        last_iso = Some(iso.clone());
+        let mut overlays = overlays_base.clone();
+        if !no_timestamp {
+            overlays.timestamp = Some(format!("{iso}  ·  {var_name}"));
+        }
+        // Colorbar needs a title/name; renderer draws from ScalarStyle (name + units).
+        let rgba = if domain == ScalarLocation::Node {
+            // Node time slices must never use the static preview raster.
+            let style = scalar_opts.resolve_style();
+            gpu.write_scalar_slice(&ctx.queue, ScalarLocation::Node, &values);
+            let draw_opts = LayerDrawOptions {
+                draw_fill: true,
+                draw_edges: lo_draw.draw_edges,
+                force_edges: lo_draw.force_edges,
+                use_preview: false,
+                scalar: style,
+                ..Default::default()
+            };
+            let (rgba, _stats) = renderer
+                .render_to_image(
+                    &ctx.device,
+                    &ctx.queue,
+                    &gpu,
+                    &camera,
+                    &draw_opts,
+                    decision,
+                    &overlays,
+                    (w, h),
+                    clear,
+                )
+                .map_err(map_render_err)?;
+            rgba
+        } else {
+            let (rgba, _stats, _style) = renderer
+                .render_to_image_with_style(
+                    &ctx.device,
+                    &ctx.queue,
+                    &mut gpu,
+                    &camera,
+                    &scalar_opts,
+                    decision,
+                    &overlays,
+                    (w, h),
+                    clear,
+                )
+                .map_err(map_render_err)?;
+            rgba
+        };
+        encoder.push_frame(&rgba)?;
+        let elapsed = start_time.elapsed().as_secs_f64();
+        if *progress_jsonl {
+            let eta = if fi + 1 < total {
+                elapsed / (fi + 1) as f64 * (total - fi - 1) as f64
+            } else {
+                0.0
+            };
+            eprintln!(
+                "{}",
+                json!({
+                    "type": "progress",
+                    "frame": fi + 1,
+                    "total": total,
+                    "time_index": ti,
+                    "iso": iso,
+                    "elapsed_s": elapsed,
+                    "eta_s": eta,
+                })
+            );
+        } else if !cli.quiet && (fi == 0 || (fi + 1) % 10 == 0 || fi + 1 == total) {
+            eprintln!("animate: {}/{} t={ti} {iso}", fi + 1, total);
+        }
+    }
+    let report = encoder.finish()?;
+    let elapsed_ms = start_time.elapsed().as_secs_f64() * 1000.0;
+    Ok(json!({
+        "schema_version": SCHEMA_VERSION,
+        "ok": true,
+        "command": "animate",
+        "input": input.display().to_string(),
+        "out": out_used.display().to_string(),
+        "out_requested": out.display().to_string(),
+        "format": report.format,
+        "width": w,
+        "height": h,
+        "fps": fps,
+        "crf": crf,
+        "frames": report.frames,
+        "duration_s": report.duration_s,
+        "bytes": report.bytes,
+        "hash": report.hash,
+        "hash_kind": "fnv1a64_rgba_frames",
+        "used_fallback": used_fallback || report.used_fallback,
+        "variable": var_name,
+        "location": info.location,
+        "units": info.units,
+        "time_indices": indices,
+        "time_count": nt,
+        "first_iso": first_iso,
+        "last_iso": last_iso,
+        "locked_range": locked_range.map(|(a, b)| json!({"range_min": a, "range_max": b, "sample_steps": locked_range_samples})),
+        "per_frame_range": per_frame_range,
+        "colormap": colormap_name,
+        "stretch": stretch,
+        "reverse": reverse,
+        "scale_bar": overlays_base.scale_bar,
+        "graticule": overlays_base.graticule,
+        "adapter": { "name": ctx.report.name, "backend": ctx.report.backend, "device_type": ctx.report.device_type },
+        "elapsed_ms": elapsed_ms,
+    }))
+}
+
 fn cmd_render(cli: &Cli) -> Result<Value, D3dError> {
     let spec = render_spec_from_cmd(cli)
         .ok_or_else(|| D3dError::BadArgs("internal: render spec missing".into()))?;
@@ -2231,6 +2799,7 @@ fn describe_value() -> Value {
             "query": {"args": ["file", "--lon X --lat Y | --face ID | --node ID | --points ..."], "output": "hit, face{face_id,nodes,centroid,z,area_m2}, nearest_node; CPU only (no GPU)"},
             "render": {"args": ["input", "-o out.png", "--width/--height", "--bbox|--fit", "--colormap", "--range|--auto-percentile", "--stretch", "--colorbar", "--scale-bar", "--graticule", "--edges", "--nodes", "--theme", "--quality", "--time idx|iso", "--var name", "--save-workspace"], "output": "png + pixel hash + scalar/time metadata"},
             "workspace": {"subcommands": ["create", "add-layer", "set-style", "remove-layer", "list", "validate", "inspect"], "kinds": ["mesh_fill", "mesh_edges", "mesh_nodes", "polyline"], "stretches": ["linear", "symlog", "power"]},
+            "animate": {"args": ["input", "-o out.mp4|webm|gif|dir/", "--width/--height", "--fps", "--format", "--crf", "--time-range a:b", "--stride N", "--var", "--colormap", "--range", "--stretch", "--colorbar", "--scale-bar", "--graticule", "--title", "--no-timestamp", "--edges", "--nodes", "--progress-jsonl", "--ffmpeg"], "output": "deterministic animation; final JSON output/frames/duration/hash/bytes; PNG sequence fallback when ffmpeg missing"},
             "batch": {"args": ["script.json|-"], "output": "JSON array of per-op results; each file loaded once"},
             "adapters": {"output": "list of wgpu adapters (device_type Cpu = software fallback)"},
             "self-check": {"output": "version, adapters, selected adapter, ffmpeg, netcdf_c_linked, log/config paths"},
@@ -2259,6 +2828,7 @@ fn dispatch(cli: &Cli) -> Result<Outcome, D3dError> {
             points,
         } => cmd_query(cli, file, *lon, *lat, *face, *node, points.as_deref()).map(Outcome::Ok),
         Commands::Times { file } => cmd_times(file).map(Outcome::Ok),
+        Commands::Animate { .. } => cmd_animate(cli).map(Outcome::Ok),
         Commands::Render { .. } => cmd_render(cli).map(Outcome::Ok),
         Commands::Workspace { cmd } => cmd_workspace(cli, cmd).map(Outcome::Ok),
         Commands::Batch { script } => cmd_batch(cli, script).map(Outcome::Ok),
