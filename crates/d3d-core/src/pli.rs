@@ -70,7 +70,9 @@ pub fn parse_pli_bytes(bytes: &[u8], origin: &str) -> Result<PliFile, D3dError> 
             )));
         }
         i += 1;
-        if i + n > lines.len() {
+        // Reject absurd/huge point counts before allocating; unchecked `i + n` could
+        // overflow on file-controlled input (e.g. count = u64::MAX).
+        if i.checked_add(n).is_none_or(|end| end > lines.len()) {
             return Err(D3dError::Corrupt(format!(
                 "{origin}: polyline `{name}` declares {n} points but file ends early"
             )));
@@ -136,5 +138,17 @@ mod tests {
     fn rejects_bad_header() {
         let data = b"bnd1\nnot a header\n";
         assert!(parse_pli_bytes(data, "test").is_err());
+    }
+
+    #[test]
+    fn rejects_overflowing_point_count() {
+        let data = b"bnd1\n18446744073709551615 2\n1 2\n";
+        let err = parse_pli_bytes(data, "test").unwrap_err();
+        assert!(matches!(err, D3dError::Corrupt(_)), "{err}");
+        let data2 = b"bnd1\n999999999999999999 2\n1 2\n";
+        assert!(matches!(
+            parse_pli_bytes(data2, "test"),
+            Err(D3dError::Corrupt(_))
+        ));
     }
 }

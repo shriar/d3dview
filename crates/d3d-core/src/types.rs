@@ -111,7 +111,19 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+fn default_opacity() -> f32 {
+    1.0
+}
+
+fn default_edge_width() -> f32 {
+    1.0
+}
+
+fn default_point_size() -> f32 {
+    2.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StyleSpec {
     #[serde(default)]
     pub colormap: String,
@@ -123,12 +135,35 @@ pub struct StyleSpec {
     pub stretch: Stretch,
     #[serde(default)]
     pub reverse: bool,
-    #[serde(default)]
+    #[serde(default = "default_opacity")]
     pub opacity: f32,
-    #[serde(default)]
+    #[serde(default = "default_edge_width")]
     pub edge_width: f32,
-    #[serde(default)]
+    #[serde(default = "default_point_size")]
     pub point_size: f32,
+    /// Clip out-of-range scalar values to the colormap ends (default true).
+    #[serde(default = "default_true")]
+    pub clip: bool,
+    /// Show the NaN/missing-value swatch in the colorbar (default true).
+    #[serde(default = "default_true")]
+    pub show_nan_swatch: bool,
+}
+
+impl Default for StyleSpec {
+    fn default() -> Self {
+        Self {
+            colormap: String::new(),
+            range_min: None,
+            range_max: None,
+            stretch: Stretch::default(),
+            reverse: false,
+            opacity: 1.0,
+            edge_width: 1.0,
+            point_size: 2.0,
+            clip: true,
+            show_nan_swatch: true,
+        }
+    }
 }
 
 /// Reserved time-axis metadata (raw CF `units` / `calendar`); always `None` for Phase 1 static grids.
@@ -252,6 +287,28 @@ mod tests {
         }"#;
         let layer: LayerSpec = serde_json::from_str(json).expect("layer without time_axis parses");
         assert!(layer.time_axis.is_none());
+    }
+
+    #[test]
+    fn style_spec_defaults_are_visible_and_serde_friendly() {
+        let d = StyleSpec::default();
+        assert_eq!(d.opacity, 1.0);
+        assert_eq!(d.edge_width, 1.0);
+        assert_eq!(d.point_size, 2.0);
+        assert!(d.clip);
+        assert!(d.show_nan_swatch);
+        // Layer JSON with a partial / missing style must stay fully visible.
+        let layer: LayerSpec = serde_json::from_str(r#"{"id":"l1","source":"grid.nc"}"#)
+            .expect("layer without style parses");
+        assert_eq!(layer.style.opacity, 1.0);
+        assert!(layer.style.clip);
+        let layer2: LayerSpec = serde_json::from_str(
+            r#"{"id":"l2","source":"grid.nc","style":{"colormap":"viridis"}}"#,
+        )
+        .expect("partial style parses");
+        assert_eq!(layer2.style.opacity, 1.0);
+        assert_eq!(layer2.style.edge_width, 1.0);
+        assert!(layer2.style.show_nan_swatch);
     }
 
     #[test]

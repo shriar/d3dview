@@ -806,3 +806,63 @@ fn workspace_relative_source_topmost_mesh_and_layer_filter() {
     assert_eq!(code(&out), 7);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn robustness_bad_dims_non_utf8_and_closed_pipe() {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny_grid.nc");
+    let dir = temp_dir("robust");
+    let out_png = dir.join("o.png");
+    // Zero / oversized render dimensions are bad args (exit 2), not runtime errors.
+    for dims in [["0", "240"], ["320", "0"], ["99999", "240"]] {
+        let o = run(&[
+            "--json",
+            "--backend",
+            "cpu",
+            "render",
+            fixture.to_str().unwrap(),
+            "-o",
+            out_png.to_str().unwrap(),
+            "--width",
+            dims[0],
+            "--height",
+            dims[1],
+        ]);
+        assert_eq!(
+            code(&o),
+            2,
+            "dims {dims:?}: {}",
+            String::from_utf8_lossy(&o.stdout)
+        );
+        assert_eq!(json_out(&o)["error"]["code"], 2);
+    }
+    // Non-UTF-8 path must not panic (exit 5 missing file, clean JSON error).
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let bad = dir.join(OsString::from_vec(b"bad_\xff_name.nc".to_vec()));
+        let o = Command::new(bin())
+            .arg("--json")
+            .arg("inspect")
+            .arg(&bad)
+            .output()
+            .expect("run d3d-cli");
+        assert_eq!(code(&o), 5, "stderr={}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(json_out(&o)["error"]["code"], 5);
+    }
+    // Closed stdout (broken pipe) must not panic.
+    #[cfg(unix)]
+    {
+        use std::process::Stdio;
+        let mut child = Command::new(bin())
+            .args(["--json", "describe"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn");
+        drop(child.stdout.take());
+        let status = child.wait().expect("wait");
+        assert_eq!(status.code(), Some(0));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

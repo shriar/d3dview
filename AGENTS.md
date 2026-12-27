@@ -7,7 +7,9 @@ This project ships two binaries with one shared engine (`d3d-core` + `d3d-render
 
 No display is needed for `d3d-cli`. Use `--backend cpu` when no hardware GPU is available
 (software Vulkan via llvmpipe/lavapipe; on CI `mesa-vulkan-drivers` provides it).
-If `--backend cpu` finds no Cpu adapter it exits `6` — it never silently uses a hardware GPU.
+For `render` (and `self-check` adapter selection), `--backend cpu` requires a Cpu adapter and
+exits `6` if none is found — it never silently uses a hardware GPU. (`adapters` just lists all
+adapters for the selected backend(s); an unknown `--backend` also exits `6`.)
 
 ## Quick agent recipes
 
@@ -54,16 +56,28 @@ d3d-cli --json batch script.json      # or: cat script.json | d3d-cli --json bat
 ## Contract every agent can rely on
 
 - With `--json`, stdout is **exactly one JSON object** (success or
-  `{schema_version, ok:false, error:{code,kind,message}}`). Logs/progress never touch stdout.
-- Exit codes: `0` ok, `1` IO/runtime, `2` bad args, `3` missing mesh topology/unsupported,
-  `4` CRS mismatch, `5` missing file/corrupt workspace, `6` no adapter/GPU,
-  `7` validation failed, `8` timeout/cancelled (`--timeout SECS`).
+  `{schema_version, ok:false, error:{code,kind,message}}`) — except `batch`, which prints a
+  JSON array of per-op results. Logs/progress never touch stdout.
+- Exit codes: `0` ok, `1` IO/runtime, `2` bad args, `3` missing mesh topology/unsupported
+  (`--time`, unknown `stats` column), `4` CRS mismatch (reserved; no CLI command currently
+  emits it — CRS compatibility is checked in the GUI), `5` missing file/non-NetCDF/corrupt
+  workspace, `6` no adapter/GPU, `7` validation failed (also out-of-range query ids and
+  duplicate/unknown workspace layer ids), `8` timeout/cancelled (`--timeout SECS`, checked at
+  mesh-read checkpoints; `inspect`/`probe`/`workspace` do not watch it).
 - Face/node indices are **0-based**. Face `z` = mean of finite corner z; `null` if none.
 - Deterministic render: same args + same backend/adapter → identical PNG bytes
   (`pixel_hash` is FNV-1a 64 of RGBA). Cross-adapter comparisons should use tolerance.
 - Inputs are opened read-only; never modified. Workspace writes are atomic.
-- `--no-timing` removes the non-deterministic `timing` field from `inspect`/`render`.
-- `--describe --json` is the authoritative machine-readable command/schema reference.
+- `validate` non-strict always exits `0` (`report.valid`/`report.issues`); `--strict` exits `7`
+  when invalid. `workspace validate` also always exits `0` and reports `valid:false` for
+  invalid/missing/corrupt workspaces (`list`/`inspect`/layer edits exit `5` on those).
+- `render` defaults: `1280x800`, `bathymetry`, `linear`, `auto` quality/edges/nodes; `--fit` is
+  the default view; `--theme` is echoed in `style.theme` but not applied in Phase 1; `--layers
+  id1,id2` filters workspace layers; `--time` exits `3` (Phase 2).
+- `--no-timing` removes the non-deterministic `timing` field from `inspect`/`stats`/`render`
+  (and batch results).
+- `--describe --json` is the authoritative machine-readable command/schema reference (also
+  printed when no command is given).
 - `d3d-cli` never opens a window/surface; no `DISPLAY`/`WAYLAND_DISPLAY` needed.
 
 ## Development rules for agents

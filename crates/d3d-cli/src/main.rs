@@ -263,10 +263,11 @@ fn is_executable(path: &Path) -> bool {
 }
 
 fn print_json(v: &Value) {
-    println!(
-        "{}",
-        serde_json::to_string(v).unwrap_or_else(|_| "{}".into())
-    );
+    use std::io::Write as _;
+    let line = serde_json::to_string(v).unwrap_or_else(|_| "{}".into());
+    // Closed stdout (e.g. `d3d-cli ... | head`) must exit cleanly, not panic.
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
 }
 
 fn error_json(err: &str, code: ExitCode) -> Value {
@@ -1592,6 +1593,11 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
     gpu.upload_all(&renderer, &ctx.device, &ctx.queue);
 
     let (w, h) = (spec.width.unwrap_or(1280), spec.height.unwrap_or(800));
+    if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
+        return Err(D3dError::BadArgs(format!(
+            "render dimensions must be 1..=16384 (got {w}x{h})"
+        )));
+    }
     let bounds: TileAabb = if let Some(bb) = &spec.bbox {
         let nums: Vec<f64> = bb
             .split(',')
@@ -1995,17 +2001,17 @@ fn print_plain(cli: &Cli, value: &Value) {
     if cli.json {
         print_json(value);
     } else {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(value).unwrap_or_default()
-        );
+        use std::io::Write as _;
+        let text = serde_json::to_string_pretty(value).unwrap_or_default();
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{text}");
     }
 }
 
 fn main() -> ProcExitCode {
     let _guard = logging::init_logging("d3d-cli");
     logging::install_panic_hook("d3d-cli");
-    let want_json = std::env::args().any(|a| a == "--json");
+    let want_json = std::env::args_os().any(|a| a == std::ffi::OsStr::new("--json"));
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e)
