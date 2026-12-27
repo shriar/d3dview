@@ -1,8 +1,10 @@
 pub mod crs;
 pub mod geo;
 pub mod logging;
+pub mod mapfile;
 pub mod mesh;
 pub mod netcdf_probe;
+pub mod overlay;
 pub mod pli;
 pub mod progress;
 pub mod query;
