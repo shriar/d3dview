@@ -135,8 +135,9 @@ Machine: Arch Linux (kernel 7.3.10-6-omarchy), Hyprland Wayland desktop 1920×10
 scale, Intel UHD Graphics 630 + NVIDIA GeForce GTX 1650 (NVIDIA 620.85.02, Mesa 26.3.1), 8 cores,
 11 GiB RAM. Release build (`opt-level=3`, `lto="fat"`, `codegen-units=1`). Date: 2026-12-28.
 Raw gate report: [`docs/m5_gate.md`](m5_gate.md) — regenerate with `python3 scripts/perf_gate.py`.
-Grids: `test_water_grid_net.nc` (99 MB, 1,046,218 faces, 205 tiles), `Whole_BoB_v4_net.nc`
-(5.7 MB, 74,308 faces, 13 tiles), `Whole_BoB_v5_net.nc` (17.9 MB, 72,697 faces, 16 tiles),
+Grids: `test_water_grid_net.nc` (99 MiB / 103.2 MB, 1,046,218 faces, 205 tiles),
+`Whole_BoB_v4_net.nc` (5.7 MiB / 5.9 MB, 74,308 faces, 13 tiles),
+`Whole_BoB_v5_net.nc` (17.9 MB, 72,697 faces, 16 tiles),
 plus the 4-face `tiny_grid.nc` fixture.
 
 ## 1. Cold start, 99 MB load timing, idle, memory
