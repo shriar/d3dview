@@ -1185,16 +1185,26 @@ fn phase2_animate_png_sequence_deterministic_and_ffmpeg() {
     assert_eq!(va["bytes"], vb["bytes"]);
     // ISO-8601 time-range endpoints (contain ':') resolve to the same indices/frames
     let seq_iso = dir.join("seq_iso");
-    let oiso = run(&[
-        &common[..],
-        &[
-            "-o",
-            seq_iso.to_str().unwrap(),
-            "--time-range",
-            "2025-07-15T00:00:00Z:2025-07-15T04:00:00Z",
-        ],
-    ]
-    .concat());
+    let mut iso_args: Vec<&str> = Vec::new();
+    let mut skip = false;
+    for a in common {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if a == "--time-range" {
+            skip = true;
+            continue;
+        }
+        iso_args.push(a);
+    }
+    iso_args.extend([
+        "-o",
+        seq_iso.to_str().unwrap(),
+        "--time-range",
+        "2025-07-15T00:00:00Z:2025-07-15T04:00:00Z",
+    ]);
+    let oiso = run(&iso_args);
     assert_eq!(code(&oiso), 0, "{}", String::from_utf8_lossy(&oiso.stdout));
     let viso = json_out(&oiso);
     assert_eq!(viso["time_indices"], serde_json::json!([0, 2, 4]));
