@@ -89,9 +89,15 @@ if [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]]; then
   GUI_ENV=(env -i "HOME=${WORK}/home" "PATH=/usr/bin:/bin" "XDG_CONFIG_HOME=${WORK}/cfg"
     "XDG_DATA_HOME=${WORK}/data" "WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}" "DISPLAY=${DISPLAY:-}"
     "D3D_SMOKE_SECS=2")
-  "${GUI_ENV[@]}" "${GUI}" --version
+  "${GUI_ENV[@]}" "${GUI}" --version | grep -q "^d3dview "
   "${GUI_ENV[@]}" "${GUI}" --help >/dev/null
-  timeout 20s "${GUI_ENV[@]}" "${GUI}" "${TINY}" 2>&1 | grep -E "smoke:" || true
+  GUI_LOG="${WORK}/out/gui_smoke.log"
+  if timeout 20s "${GUI_ENV[@]}" "${GUI}" "${TINY}" >"${GUI_LOG}" 2>&1; then
+    grep -E "^smoke:" "${GUI_LOG}"
+    grep -q "^smoke:" "${GUI_LOG}" || { echo "GUI smoke exited without smoke line" >&2; exit 1; }
+  else
+    echo "GUI smoke failed:" >&2; cat "${GUI_LOG}" >&2; exit 1
+  fi
 else
   echo "-- GUI smoke skipped (no display in clean env)"
 fi
