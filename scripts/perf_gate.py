@@ -426,9 +426,10 @@ def main() -> int:
             t_ticks = None
             rss_mb = 0.0
             start = time.time()
-            measured_at = None
+            buckets: list[float] = []
+            hz = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
             try:
-                while time.time() - start < 16.0 and p.poll() is None:
+                while time.time() - start < 18.0 and p.poll() is None:
                     try:
                         stat = Path(f"/proc/{p.pid}/stat").read_text().split()
                         status = Path(f"/proc/{p.pid}/status").read_text()
@@ -442,11 +443,11 @@ def main() -> int:
                                 cpu_ticks, t_ticks = cur, time.time()
                             else:
                                 dt = time.time() - t_ticks
-                                if dt >= 6.0:
-                                    hz = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
-                                    idle_cpu = (cur - cpu_ticks) / hz / dt * 100.0
-                                    measured_at = el
-                                    break
+                                if dt >= 1.0:
+                                    buckets.append((cur - cpu_ticks) / hz / dt * 100.0)
+                                    cpu_ticks, t_ticks = cur, time.time()
+                                    if len(buckets) >= 9:
+                                        break
                     except (OSError, IndexError, KeyError):
                         pass
                     time.sleep(0.1)
@@ -458,15 +459,26 @@ def main() -> int:
                     except subprocess.TimeoutExpired:
                         p.kill()
             idle_rows = [["RSS peak (VmHWM)", f"{rss_mb:.0f} MB"]]
-            if idle_cpu is not None:
+            if buckets:
+                srt = sorted(buckets)
+                mean_cpu = sum(buckets) / len(buckets)
+                med_cpu = srt[len(srt) // 2]
+                max_cpu = max(buckets)
+                idle_cpu = mean_cpu
                 idle_rows.append([
-                    f"idle CPU (settled, {measured_at:.1f}s after launch, 6 s window)",
-                    f"{idle_cpu:.2f} % of one core",
+                    "idle CPU (settled from t=6s; 9 × 1 s buckets)",
+                    f"mean {mean_cpu:.2f}% · median {med_cpu:.2f}% · max {max_cpu:.2f}% of one core",
                 ])
-                if idle_cpu > 1.0:
-                    failures.append(f"idle CPU {idle_cpu:.2f}% > 1.0% (expected ~0%)")
+                idle_rows.append(["idle CPU buckets (%)", ", ".join(f"{b:.2f}" for b in buckets)])
+                # Idle must be ~0%: a single transient OS/compositor wake-up (one bucket) is
+                # reported but does not fail the gate; sustained activity fails.
+                high_buckets = sum(1 for b in buckets if b >= 5.0)
+                if med_cpu > 0.5 or mean_cpu > 1.0 or high_buckets > 1:
+                    failures.append(
+                        f"idle CPU not ~0% (mean {mean_cpu:.2f}%, median {med_cpu:.2f}%, max {max_cpu:.2f}%, high buckets {high_buckets})"
+                    )
             else:
-                notes.append("Idle CPU window could not be measured")
+                notes.append("Idle CPU buckets could not be measured")
             table(["Measurement", "Result"], idle_rows)
         else:
             notes.append("v4 grid missing — idle audit skipped")

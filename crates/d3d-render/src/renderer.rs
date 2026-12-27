@@ -381,6 +381,43 @@ pub struct MeshGpuResource {
     last_node_scalar: Option<Vec<f32>>,
     last_face_scalar: Option<Vec<f32>>,
     last_edge_scalar: Option<Vec<f32>>,
+    /// World-space face-centroid samples (guaranteed inside mesh cells) for scripted pick benches.
+    pick_samples: Vec<[f64; 2]>,
+}
+
+/// Samples world-space triangle centroids spread across non-empty tiles. Centroids are
+/// guaranteed to lie inside cells, so scripted picking on sparse meshes always hits.
+fn sample_face_centroids(cpu: &MeshCpuTiles, max_count: usize) -> Vec<[f64; 2]> {
+    let mut out = Vec::new();
+    if max_count == 0 || cpu.tiles.is_empty() {
+        return out;
+    }
+    let per_tile = (max_count / cpu.tiles.len()).max(1);
+    for tile in &cpu.tiles {
+        if tile.tri_indices.len() < 3 {
+            continue;
+        }
+        let mut taken = 0usize;
+        for tri in tile.tri_indices.as_chunks::<3>().0 {
+            let (a, b, c) = (
+                tile.positions[tri[0] as usize],
+                tile.positions[tri[1] as usize],
+                tile.positions[tri[2] as usize],
+            );
+            out.push([
+                tile.origin[0] + (a[0] as f64 + b[0] as f64 + c[0] as f64) / 3.0,
+                tile.origin[1] + (a[1] as f64 + b[1] as f64 + c[1] as f64) / 3.0,
+            ]);
+            taken += 1;
+            if taken >= per_tile || out.len() >= max_count {
+                break;
+            }
+        }
+        if out.len() >= max_count {
+            break;
+        }
+    }
+    out
 }
 
 impl MeshGpuResource {
@@ -408,16 +445,12 @@ impl MeshGpuResource {
 
     /// Returns world-space tile origins (for scripted pick benchmarks over sparse meshes).
     pub fn tile_origins(&self, max_count: usize) -> Vec<[f64; 2]> {
-        if let Some(cpu) = &self.pending_cpu {
-            cpu.tiles.iter().take(max_count).map(|t| t.origin).collect()
-        } else {
-            self.tiles
-                .iter()
-                .flatten()
-                .take(max_count)
-                .map(|t| t.origin)
-                .collect()
+        if self.pick_samples.is_empty()
+            && let Some(cpu) = &self.pending_cpu
+        {
+            return sample_face_centroids(cpu, max_count);
         }
+        self.pick_samples.iter().take(max_count).copied().collect()
     }
 
     /// Uploads queued tiles onto the GPU within `budget` (2–4 ms/frame).
@@ -2220,6 +2253,7 @@ impl SceneRenderer {
         let preview_coverage = cpu.preview.coverage.clone();
         let total_tiles = cpu.tiles.len();
         let tiles = (0..total_tiles).map(|_| None).collect();
+        let pick_samples = sample_face_centroids(&cpu, 256);
         MeshGpuResource {
             bounds: cpu.bounds,
             bvh: cpu.bvh.clone(),
@@ -2246,6 +2280,7 @@ impl SceneRenderer {
             last_node_scalar: None,
             last_face_scalar: None,
             last_edge_scalar: None,
+            pick_samples,
         }
     }
 
