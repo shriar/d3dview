@@ -32,10 +32,11 @@ ldd "${CLI}" || true
 echo "-- ldd (d3dview)"
 ldd "${GUI}" || true
 
-mkdir -p "${WORK}/home" "${WORK}/cfg" "${WORK}/data" "${WORK}/out"
+mkdir -p "${WORK}/home" "${WORK}/cfg" "${WORK}/data" "${WORK}/out" "${WORK}/run"
+chmod 700 "${WORK}/run"
 # CLI checks run with a truly headless minimal environment (no display, no Cargo in PATH).
 CLI_ENV=(env -i "HOME=${WORK}/home" "PATH=/usr/bin:/bin" "XDG_CONFIG_HOME=${WORK}/cfg"
-  "XDG_DATA_HOME=${WORK}/data" "DISPLAY=" "WAYLAND_DISPLAY=")
+  "XDG_DATA_HOME=${WORK}/data" "XDG_RUNTIME_DIR=${WORK}/run" "DISPLAY=" "WAYLAND_DISPLAY=")
 
 echo "-- clean environment check: no cargo/dev tools on PATH"
 if "${CLI_ENV[@]}" sh -c 'command -v cargo >/dev/null 2>&1'; then
@@ -84,11 +85,16 @@ EOF
 "${CLI_ENV[@]}" "${CLI}" --json batch "${WORK}/out/batch.json" \
   | python3 -c "import sys,json; d=json.load(sys.stdin); assert isinstance(d,list) and d[0]['ok'], d; print('batch ok:', len(d), 'ops')"
 
-if [[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]]; then
+if [[ (-n "${WAYLAND_DISPLAY:-}" && -n "${XDG_RUNTIME_DIR:-}") || -n "${DISPLAY:-}" ]]; then
   echo "-- GUI smoke (display available) + --version/--help"
   GUI_ENV=(env -i "HOME=${WORK}/home" "PATH=/usr/bin:/bin" "XDG_CONFIG_HOME=${WORK}/cfg"
-    "XDG_DATA_HOME=${WORK}/data" "WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}" "DISPLAY=${DISPLAY:-}"
-    "D3D_SMOKE_SECS=2")
+    "XDG_DATA_HOME=${WORK}/data" "D3D_SMOKE_SECS=2")
+  if [[ -n "${WAYLAND_DISPLAY:-}" && -n "${XDG_RUNTIME_DIR:-}" ]]; then
+    GUI_ENV+=("XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}" "WAYLAND_DISPLAY=${WAYLAND_DISPLAY}")
+  fi
+  if [[ -n "${DISPLAY:-}" ]]; then
+    GUI_ENV+=("DISPLAY=${DISPLAY}")
+  fi
   "${GUI_ENV[@]}" "${GUI}" --version | grep -q "^d3dview "
   "${GUI_ENV[@]}" "${GUI}" --help >/dev/null
   GUI_LOG="${WORK}/out/gui_smoke.log"

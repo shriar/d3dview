@@ -141,16 +141,17 @@ plus the 4-face `tiny_grid.nc` fixture.
 
 ## 1. Cold start, 99 MB load timing, idle, memory
 
-Headless CLI before the GUI run warms the OS page cache for the 99 MB grid (the cold-disk first
-`inspect` takes ~1.7 s; repeated metadata-only `inspect` takes ~10 ms as reported below).
+Headless CLI before the GUI run warms the OS page cache for the 99 MiB grid (cold-disk first
+`inspect` takes ~1.7 s; the warm in-process metadata pass is 12.5 ms below, and `d3d-cli inspect`
+wall time is 41 ms including process startup).
 
 | Measurement | Result | Budget |
 |---|---|---|
-| GUI cold start (process start → app ready, no file, 2 runs) | **260–299 ms** | < 500 ms |
+| GUI cold start (process start → app ready, no file) | **260 ms** | < 500 ms |
 | 99 MB metadata pass (warm, background thread) | **12.5 ms** | < 50 ms |
 | 99 MB `read_ugrid` (background thread, warm) | **168.7 ms** | — |
 | `build_tiles` (rayon-parallel, 205 tiles, 205.8 MB incl. scalar buffers) | **430.9 ms** | — |
-| First GPU upload slice / total GPU upload (all 205 tiles) | **24.7 ms / 143.9 ms** | UI block < 16 ms |
+| First GPU upload slice / total GPU upload (all 205 tiles) | **24.7 ms / 143.9 ms** | 8–24 ms/frame slices; load-phase UI block not separately measured |
 | First interactive frame (open → rendered, `first_frame_ms − startup_ms`) | **652 ms** | < 1.0 s |
 | First interactive frame from process start (`first_frame_ms`) | **953.6 ms** | ≤ 1.5 s |
 | GUI peak RSS on 99 MB grid (`VmHWM`) | **1,270 MB** | < 1.5 GB |
@@ -186,9 +187,9 @@ Key points:
 | Intel UHD 630 | overview_fit | 1× | **3.65** | 6.59 | 273.7 | 205/205 | yes | 0 | 0 |
 | Intel UHD 630 | zoomed_edges | 1× | **3.47** | 7.88 | 288.2 | 19/205 | no | 212,480 | 254,151 |
 
-- Load: `read_ugrid` 160–183 ms, **`build_tiles` 381–405 ms** (down from 743 ms in M2, single
-  threaded, while packing 205.8 MB instead of 55.6 MB), 3 ms-budget upload **107–121 ms (19–25
-  slices)**.
+- Load: `read_ugrid` 160–183 ms, **`build_tiles` 381–405 ms** (parallel; M2 was 743 ms
+  single-threaded, now packing 205.8 MB instead of 55.6 MB), 3 ms-budget upload **107–121 ms
+  (19–25 slices)**.
 - Intel UHD 630: adaptive quality governor switches 4×→1× MSAA without reallocating the offscreen
   target (preallocated 1×/4× targets), speeding zoomed edge rendering **13.3×** (46.30 → 3.47 ms).
 - `build_tiles` is deterministic across runs (unit test) and the preview LUT coloring is baked on
@@ -246,21 +247,21 @@ the offscreen map target (and `size=` report) to 2560×1440 even though Hyprland
 
 ## 5. Headless CLI benchmarks (no display for `--backend cpu`)
 
-Median of 3 runs (`inspect`/`stats`/`query`), 2 runs (`render`); wall time includes process start,
-NetCDF read, tiling and render/write. CPU adapter = llvmpipe/lavapipe with `DISPLAY`/`WAYLAND_DISPLAY`
+Median of 3 runs (`inspect`/`stats`/`query`), 2 runs (GPU `render`), 1 run (lavapipe `render`);
+wall time includes process start, NetCDF read, tiling and render/write. CPU adapter = llvmpipe/lavapipe with `DISPLAY`/`WAYLAND_DISPLAY`
 unset; GPU = default GTX 1650.
 
 | Command | Grid | Wall | Peak RSS | Notes |
 |---|---|---:|---:|---|
-| `--backend cpu render` 320×240 tiny fixture | tiny | 476 ms | 228 MB | deterministic hash, 56 KB PNG |
-| `inspect --no-timing` | test_water 99 MB | **41 ms** | 44 MB | metadata only |
-| `stats --var z` | test_water 99 MB | **225 ms** | 170 MB | 1,102,405 nodes |
-| `query --lon 90.8 --lat 22.6` | test_water 99 MB | **266 ms** | 170 MB | wet cell hit, face 351956 |
-| `render` 1280×800 GPU | test_water 99 MB | **1,150 ms** | 1,222 MB | tiles=205, VRAM=215.8 MB |
-| `render` 1280×800 lavapipe, no display | test_water 99 MB | **1,211 ms** | 1,173 MB | sample_count=4 |
-| `inspect` / `stats z` / `query` | v4 5.7 MB | 31 / 36 / 41 ms | 34–39 MB | wet cell hit, face 4273 |
+| `--backend cpu render` 320×240 tiny fixture | tiny | 476 ms | 228 MB | deterministic hash, 56.6 KB (56,562 B) PNG |
+| `inspect --no-timing` | test_water 103.2 MB | **41 ms** | 44 MB | metadata only |
+| `stats --var z` | test_water 103.2 MB | **225 ms** | 170 MB | 1,102,405 nodes |
+| `query --lon 90.8 --lat 22.6` | test_water 103.2 MB | **266 ms** | 170 MB | wet cell hit, face 351956 |
+| `render` 1280×800 GPU | test_water 103.2 MB | **1,150 ms** | 1,222 MB | tiles=205, VRAM=215.8 MB |
+| `render` 1280×800 lavapipe, no display | test_water 103.2 MB | **1,211 ms** | 1,173 MB | sample_count=4 |
+| `inspect` / `stats z` / `query` | v4 5.9 MB | 31 / 36 / 41 ms | 34–39 MB | wet cell hit, face 4273 |
 | `inspect` / `stats z` / `query` | v5 17.9 MB | 26 / 31 / 41 ms | 32–37 MB | query hit face 3464; z count=0 (all fill) |
-| `render` 1280×800 GPU | v4 / v5 | 444 / 404 ms | 332–337 MB | tiles=13 / 16 |
+| `render` 1280×800 GPU | v4 5.9 MB / v5 17.9 MB | 444 / 404 ms | 332–337 MB | tiles=13 / 16 |
 
 - `--no-timing` removes timing fields for byte-stable golden comparisons; `render` pixel hashes are
   deterministic for same args + backend/adapter; `batch` loads each file once and reuses the query
@@ -274,9 +275,11 @@ unset; GPU = default GTX 1650.
   preview raster via M3/M5 pipeline shows delta/river bathymetry with p2–p98 smart range, colorbar
   ticks + NaN swatch, scale bar; inspected PNG has no tile seams, shoreline halos or shimmer.
 - **Multi-scale per-tile LOD** (`Whole_BoB_v5_net.nc`, 16 tiles, edges 445 m–32.9 km): overview
-  shows coarse offshore ~32.9 km edges (144,404 lines with edges on) while dense 445 m Meghna
-  estuary edges are hidden by per-tile `p90` LOD (`edges_lod_hidden` drives the edge-scalar "Edges
-  hidden at this zoom — Zoom in / Show anyway" pill); zoomed edges path draws detailed cells.
+  shows coarse offshore ~32.9 km edges while dense 445 m Meghna estuary edges are hidden by
+  per-tile `p90` LOD (`edges_lod_hidden` drives the edge-scalar "Edges hidden at this zoom —
+  Zoom in / Show anyway" pill). M2 `overview_fit` reported 13,851 visible coarse lines; current
+  CLI render submissions are 5,592 lines at 1280×800 auto and 144,404 with `--edges on` (all
+  edges forced); the zoomed edges path draws detailed cells.
 - **Cursor-anchored zoom** (`Camera2D::zoomed_at_cursor`), animated fit (200 ms), view history
   (`Alt+←/→`, 180 ms) and wheel zoom debounce are unit-tested / code-verified; thin-line and
   text overlays stay crisp across scales (Inter glyph label cache, 256 entries).
@@ -311,10 +314,12 @@ unset; GPU = default GTX 1650.
 | GTX `upload_while_pan` | avg ≤ 16.7 ms, `concurrent_second_loaded=true`, UI max block < 16 ms |
 | GTX `pick` latency p95 | ≤ 33.4 ms (2 frames @ 60 fps; measured 5.89 ms) |
 | GTX `ab_toggle` | avg ≤ 16.7 ms |
-| CLI tiny CPU render determinism (2 runs) | identical pixel hash/PNG bytes |
-| GUI dependency guard (`scripts/check_deps.sh`) | `d3d-render`, `d3d-cli` zero GUI crates |
+| CLI tiny CPU render determinism (2 runs) | identical `pixel_hash` (byte-identical PNG also covered by `cli_agents` test) |
 
-Historical regressions caught and fixed during M5: idle offscreen renders 129 → flat (M3 regression),
+Also enforced in CI (`.github/workflows/ci.yml`): `bash scripts/check_deps.sh` keeps
+`d3d-render` and `d3d-cli` free of GUI toolkit crates.
+
+Historical regressions caught and fixed during M5: idle offscreen renders 129 → 0 when idle (M3 regression),
 second-grid attach UI block 122 ms → 9.5 ms, `upload_while_pan` 18.5 ms → 2.85 ms, warm first
 frame 1.6–1.8 s → 0.95 s (process start) / 0.65 s open→frame, `build_tiles` 743 ms → ~431 ms,
 FPS vsync-paced measurement clarified via X11 `AutoNoVsync` + `D3D_BENCH_CANVAS`.

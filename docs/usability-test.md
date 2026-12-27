@@ -50,6 +50,19 @@ Automated/agent-executed checks (a human first-time run on a clean profile is st
   narrow/tiled windows; unstyled workspace layers opacity=0.05 default; `.pli` huge-count overflow
   panic; non-UTF-8 argv panics; broken-pipe panics; meaningless colorbar on all-fill `z` flat fallback.
 
+## Packaging / clean-environment verification (v0.1.0)
+
+- `bash scripts/package_linux.sh 0.1.0` → `dist/d3dview-0.1.0-linux-x86_64.tar.gz` (14 MB, both
+  binaries stripped, docs, screenshots, `examples/tiny_grid.nc`, `.desktop` entry, SVG icon,
+  `RUNTIME-DEPS.md`) + `.sha256`.
+- `bash scripts/clean_env_test.sh` (PASS): extracts the tarball to a temp dir and runs with
+  `env -i`, `PATH=/usr/bin:/bin` (asserts `cargo` not visible), fresh HOME/config/data/runtime:
+  `d3d-cli --version/--help/self-check/inspect`, deterministic `--backend cpu` render with no
+  display on llvmpipe, workspace create→style→render round-trip, `batch`, `d3dview
+  --version/--help`, and GUI smoke (`smoke: elapsed=2.05s offscreen_renders=3 target_resizes=3`).
+- Runtime dynamic deps: standard system libs + `libnetcdf` (linked dynamically); GUI also needs
+  a Vulkan/OpenGL driver and Wayland/X11 session.
+
 ## Known accepted gaps for v0.1.0
 
 - Human first-time usability session on a clean profile (steps 1–7 timing/confusions) not yet run;
