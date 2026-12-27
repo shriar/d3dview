@@ -267,11 +267,12 @@ def main() -> int:
                 f"{median(ts):.0f} ms", f"{max(rss):.0f} MB",
                 f"n={ds.get('stats', {}).get('count') or ds.get('count')}",
             ])
-            # query point (only test_water/v4 have lon/lat inside BoB)
+            # query a point known to fall inside a wet cell of each grid
+            qlon, qlat = {"test_water": (90.8, 22.6), "v4": (90.0, 15.0), "v5": (88.0, 19.0)}[name]
             ts, rss = [], []
             for _ in range(3):
                 r = run_measured(
-                    [str(cli), "--json", "--no-timing", "query", str(grid), "--lon", "90.0", "--lat", "21.0"],
+                    [str(cli), "--json", "--no-timing", "query", str(grid), "--lon", str(qlon), "--lat", str(qlat)],
                     timeout=180,
                 )
                 ts.append(r["wall_ms"])
@@ -279,10 +280,11 @@ def main() -> int:
                 if r["rc"] != 0:
                     failures.append(f"query {name} failed rc={r['rc']}: {r['out'][:200]}")
             dq = json.loads(r["out"]) if r["out"].strip().startswith("{") else {}
+            res = dq.get("result", {}) if isinstance(dq.get("result"), dict) else {}
             body.append([
-                f"{name} query --lon 90 --lat 21", f"{grid.stat().st_size / 1e6:.1f} MB",
+                f"{name} query --lon {qlon} --lat {qlat}", f"{grid.stat().st_size / 1e6:.1f} MB",
                 f"{median(ts):.0f} ms", f"{max(rss):.0f} MB",
-                f"hit={dq.get('hit')} face={((dq.get('face') or {}).get('face_id'))}",
+                f"hit={res.get('hit')} face={(res.get('face') or {}).get('face_id')}",
             ])
             # GPU render 1280x800
             ts, rss, dr = [], [], {}
@@ -511,7 +513,7 @@ def main() -> int:
                     b = parse_bench(r["err"])
                     if r["rc"] != 0 or not b:
                         failures.append(f"bench {label} {scen} failed rc={r['rc']}: {r['err'][-300:]}")
-                        body.append([scen, desc, "", "FAILED", "", "", "", "", "", ""])
+                        body.append([scen, desc, "", "FAILED", "", "", "", "", "", "", "", ""])
                         continue
                     is_gtx = hint is None
                     avg = b.get("avg_frame_ms", 999.0)
@@ -530,6 +532,7 @@ def main() -> int:
                         f"{b.get('ui_exec_ms_avg', 0.0):.2f}",
                         f"{uimax:.2f}",
                         f"{offavg:.2f}",
+                        f"{pickp95:.2f}",
                         f"{size}",
                     ])
                     if scen == "upload_while_pan" and str(b.get("concurrent_second_loaded", "")).lower() != "true":
@@ -546,7 +549,7 @@ def main() -> int:
                         if size not in (args.size,):
                             notes.append(f"{label} {scen}: reported window/canvas size {size} != requested {args.size} (Wayland clamp?)")
                 table(
-                    ["Scenario", "Description", "layers", "avg ms", "p95 ms", "fps", "UI avg ms", "UI max ms", "offscr avg ms", "size"],
+                    ["Scenario", "Description", "layers", "avg ms", "p95 ms", "fps", "UI avg ms", "UI max ms", "offscr avg ms", "pick p95 ms", "size"],
                     body,
                 )
                 if hint is None:
