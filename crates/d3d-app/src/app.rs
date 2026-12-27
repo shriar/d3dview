@@ -1908,12 +1908,19 @@ impl D3dApp {
                     self.hover_pick = None;
                 }
             }
-            if self.canvas.has_pending_pick() {
-                ctx.request_repaint_after(Duration::from_millis(8));
+            if self
+                .canvas
+                .oldest_pending_pick_age()
+                .is_some_and(|age| age < Duration::from_millis(250))
+            {
+                ctx.request_repaint_after(Duration::from_millis(16));
             }
         }
 
         // Debounce hover submit so rapid mouse movement does zero wasted GPU passes.
+        if !self.canvas.all_uploaded() {
+            return;
+        }
         if let (Some(px), Some(moved_at)) = (self.last_hover_px, self.hover_moved_at)
             && self.hover_submitted_token != Some(self.hover_pick_token)
         {
@@ -1935,7 +1942,7 @@ impl D3dApp {
                     d3d_render::PickSubmit::Submitted => {
                         self.hover_layers_snap = vis.names;
                         self.hover_submitted_token = Some(self.hover_pick_token);
-                        ctx.request_repaint_after(Duration::from_millis(8));
+                        ctx.request_repaint_after(Duration::from_millis(16));
                     }
                     d3d_render::PickSubmit::NoTileHit => {
                         // Immediate BVH miss — nothing to read back.
@@ -1943,8 +1950,14 @@ impl D3dApp {
                         self.hover_pick = None;
                     }
                     d3d_render::PickSubmit::RingBusy => {
-                        // Ring busy — retry shortly without blocking.
-                        ctx.request_repaint_after(Duration::from_millis(8));
+                        // Back off cleanly and avoid spinning if a readback is stalled.
+                        if self
+                            .canvas
+                            .oldest_pending_pick_age()
+                            .is_some_and(|age| age < Duration::from_millis(250))
+                        {
+                            ctx.request_repaint_after(Duration::from_millis(33));
+                        }
                     }
                 }
             } else {
@@ -2006,10 +2019,11 @@ impl eframe::App for D3dApp {
         }
         self.ensure_stats_for_active(&ctx);
 
-        // Use a larger upload budget during initial load (no visible mesh yet) so first full
-        // upload finishes quickly; stay at 3 ms when panning/interacting with an existing mesh.
+        // Use a larger upload budget during solo initial load (no existing mesh being panned)
+        // so small grids like v4 finish in 1 frame even under throttled compositor callbacks;
+        // stay strictly at 3 ms when a second grid loads concurrently.
         let upload_budget = if self.ws.sources.len() <= 1 && !self.canvas.all_uploaded() {
-            Duration::from_millis(8)
+            Duration::from_millis(24)
         } else {
             Duration::from_millis(3)
         };

@@ -462,6 +462,10 @@ impl CanvasHost {
         self.picker.has_pending()
     }
 
+    pub fn oldest_pending_pick_age(&self) -> Option<Duration> {
+        self.picker.oldest_pending_age()
+    }
+
     pub fn pick(
         &mut self,
         camera: &Camera2D,

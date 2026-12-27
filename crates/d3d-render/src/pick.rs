@@ -93,6 +93,7 @@ struct PendingSlot {
     rx: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
     token: u64,
     cursor_px: (u32, u32),
+    submitted_at: std::time::Instant,
 }
 
 struct ReadbackSlot {
@@ -259,6 +260,13 @@ impl FacePicker {
 
     pub fn has_pending(&self) -> bool {
         self.ring.iter().any(|s| s.pending.is_some())
+    }
+
+    pub fn oldest_pending_age(&self) -> Option<std::time::Duration> {
+        self.ring
+            .iter()
+            .filter_map(|s| s.pending.as_ref().map(|p| p.submitted_at.elapsed()))
+            .max()
     }
 
     /// Encodes the 1×1 scissored `RG32Uint` pass and copies the cursor pixel into `dst`.
@@ -458,6 +466,7 @@ impl FacePicker {
             rx,
             token,
             cursor_px,
+            submitted_at: std::time::Instant::now(),
         });
         PickSubmit::Submitted
     }
