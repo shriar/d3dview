@@ -41,6 +41,7 @@ pub use target::{
 pub use text::{TextRenderer, load_inter_font, rasterize_text};
 pub use tiles::{
     DEFAULT_TARGET_FACES, MeshCpuTiles, PreviewRaster, TileAabb, TileBvh, TileData, build_tiles,
+    build_tiles_with_options,
 };
 
 use thiserror::Error;

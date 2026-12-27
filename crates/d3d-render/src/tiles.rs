@@ -363,6 +363,16 @@ pub fn build_preview_raster(
     bounds: TileAabb,
     base_rgb: [u8; 3],
 ) -> PreviewRaster {
+    build_preview_raster_impl(mesh, disp_xy, bounds, base_rgb, true)
+}
+
+fn build_preview_raster_impl(
+    mesh: &Mesh,
+    disp_xy: &[[f64; 2]],
+    bounds: TileAabb,
+    base_rgb: [u8; 3],
+    build_flat_mips: bool,
+) -> PreviewRaster {
     let bw = bounds.width().max(1.0);
     let bh = bounds.height().max(1.0);
     let aspect = bw / bh;
@@ -425,17 +435,21 @@ pub fn build_preview_raster(
             mean_scalar[i] = (scalar_sum[i] / scalar_cnt[i] as f64) as f32;
         }
     }
-    let mut level0 = vec![0u8; n_px * 4];
-    for (i, &cov) in coverage.iter().enumerate() {
-        if cov > 0 {
-            // Premultiplied alpha (full opacity where covered; empty stays 0,0,0,0).
-            level0[i * 4] = base_rgb[0];
-            level0[i * 4 + 1] = base_rgb[1];
-            level0[i * 4 + 2] = base_rgb[2];
-            level0[i * 4 + 3] = 255;
+    let mips = if build_flat_mips {
+        let mut level0 = vec![0u8; n_px * 4];
+        for (i, &cov) in coverage.iter().enumerate() {
+            if cov > 0 {
+                // Premultiplied alpha (full opacity where covered; empty stays 0,0,0,0).
+                level0[i * 4] = base_rgb[0];
+                level0[i * 4 + 1] = base_rgb[1];
+                level0[i * 4 + 2] = base_rgb[2];
+                level0[i * 4 + 3] = 255;
+            }
         }
-    }
-    let mips = build_premultiplied_mips(w, h, level0);
+        build_premultiplied_mips(w, h, level0)
+    } else {
+        Vec::new()
+    };
     PreviewRaster {
         bounds,
         width: w,
@@ -566,6 +580,16 @@ pub fn build_premultiplied_mips(w: u32, h: u32, level0: Vec<u8>) -> Vec<(u32, u3
 /// a flat culling BVH, and a premultiplied-alpha mipmapped overview raster.
 /// Parallelized with `rayon` while preserving **100% deterministic** tile order and indices.
 pub fn build_tiles(mesh: &Mesh, target_faces: usize) -> MeshCpuTiles {
+    build_tiles_with_options(mesh, target_faces, true)
+}
+
+/// Same as `build_tiles`, but lets callers skip generating the flat-colored preview mip chain
+/// when they immediately follow with `colorize_preview_cpu`.
+pub fn build_tiles_with_options(
+    mesh: &Mesh,
+    target_faces: usize,
+    build_flat_mips: bool,
+) -> MeshCpuTiles {
     let t_total = Instant::now();
     let target_faces = target_faces.max(256);
 
@@ -845,7 +869,8 @@ pub fn build_tiles(mesh: &Mesh, target_faces: usize) -> MeshCpuTiles {
     let pack_ms = t3.elapsed().as_secs_f64() * 1000.0;
 
     let t4 = Instant::now();
-    let preview = build_preview_raster(mesh, &disp_xy, bounds, [32, 114, 168]);
+    let preview =
+        build_preview_raster_impl(mesh, &disp_xy, bounds, [32, 114, 168], build_flat_mips);
     let preview_ms = t4.elapsed().as_secs_f64() * 1000.0;
     let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
     tracing::info!(

@@ -55,7 +55,6 @@ enum LoadEvent {
         info: Box<Option<DatasetInfo>>,
         node_z_f32: Option<Vec<f32>>,
         cpu: Box<MeshCpuTiles>,
-        query: Arc<MeshQueryIndex>,
         meta_ms: f64,
         read_ms: f64,
         tiles_ms: f64,
@@ -66,6 +65,11 @@ enum LoadEvent {
         path: PathBuf,
         error: String,
     },
+}
+
+struct QueryReady {
+    key: String,
+    query: Arc<MeshQueryIndex>,
 }
 
 enum StatsEvent {
@@ -157,6 +161,8 @@ struct BenchState {
     scenario: BenchScenario,
     target_frames: u32,
     second_path: Option<PathBuf>,
+    second_key: Option<String>,
+    second_upload_done_at: Option<usize>,
     forced_canvas: Option<(u32, u32)>,
     setup_done: bool,
     warmup_left: u32,
@@ -195,6 +201,8 @@ impl BenchState {
             scenario,
             target_frames: target_frames.max(1),
             second_path,
+            second_key: None,
+            second_upload_done_at: None,
             forced_canvas,
             setup_done: false,
             warmup_left: 10,
@@ -244,6 +252,8 @@ pub struct D3dApp {
     canvas_only_chip_until: Option<Instant>,
     load_queue: VecDeque<(PathBuf, bool)>,
     active_load: Option<ActiveLoad>,
+    query_tx: mpsc::Sender<QueryReady>,
+    query_rx: Receiver<QueryReady>,
     stats_rx: Option<Receiver<StatsEvent>>,
     stats_in_flight: Option<String>,
     last_hover_px: Option<(u32, u32)>,
@@ -307,6 +317,12 @@ impl D3dApp {
             .ok()
             .and_then(|v| v.parse().ok());
         let bench = BenchState::from_env();
+        let initial_canvas_px = bench
+            .as_ref()
+            .and_then(|b| b.forced_canvas)
+            .map(|(w, h)| (w as f64, h as f64))
+            .unwrap_or((800.0, 600.0));
+        let (query_tx, query_rx) = mpsc::channel();
 
         let mut app = Self {
             report,
@@ -322,7 +338,7 @@ impl D3dApp {
             view_hist_idx: 0,
             zoom_box_mode: false,
             zoom_box_start: None,
-            last_canvas_px: (800.0, 600.0),
+            last_canvas_px: initial_canvas_px,
             cursor_text: "—°E, —°N".into(),
             ws: WorkspaceState::default(),
             force_edges: false,
@@ -339,6 +355,8 @@ impl D3dApp {
             canvas_only_chip_until: None,
             load_queue: VecDeque::new(),
             active_load: None,
+            query_tx,
+            query_rx,
             stats_rx: None,
             stats_in_flight: None,
             last_hover_px: None,
@@ -419,6 +437,7 @@ impl D3dApp {
         let tx_prog = tx.clone();
         let cancel_bg = cancel.clone();
         let path_bg = path.clone();
+        let query_tx = self.query_tx.clone();
         self.log
             .push(LogLevel::Info, format!("Loading {}", path.display()));
         std::thread::spawn(move || {
@@ -446,7 +465,10 @@ impl D3dApp {
                         .as_ref()
                         .map(|z| z.iter().map(|&v| v as f32).collect::<Vec<f32>>());
                     let t_tiles = Instant::now();
-                    let mut cpu = build_tiles(&mesh, DEFAULT_TARGET_FACES);
+                    let has_z = node_z_f32.is_some();
+                    // Skip building the flat preview mip chain when pre-coloring immediately after.
+                    let mut cpu =
+                        d3d_render::build_tiles_with_options(&mesh, DEFAULT_TARGET_FACES, !has_z);
                     if let Some(vals) = &node_z_f32 {
                         let (lo, hi) = smart_default_range(vals, Colormap::Bathymetry);
                         let style = ScalarStyle {
@@ -462,7 +484,16 @@ impl D3dApp {
                         d3d_render::colorize_preview_cpu(&mut cpu.preview, &style);
                     }
                     let tiles_ms = t_tiles.elapsed().as_secs_f64() * 1000.0;
-                    let query = Arc::new(MeshQueryIndex::build(&mesh));
+                    // Build MeshQueryIndex off the MeshDone / first-frame critical path.
+                    let mesh_for_query = mesh.clone();
+                    let key_for_query = key.clone();
+                    std::thread::spawn(move || {
+                        let query = Arc::new(MeshQueryIndex::build(&mesh_for_query));
+                        let _ = query_tx.send(QueryReady {
+                            key: key_for_query,
+                            query,
+                        });
+                    });
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let _ = tx.send(LoadEvent::MeshDone {
                         key,
@@ -471,7 +502,6 @@ impl D3dApp {
                         info: Box::new(info),
                         node_z_f32,
                         cpu: Box::new(cpu),
-                        query,
                         meta_ms,
                         read_ms,
                         tiles_ms,
@@ -725,7 +755,6 @@ impl D3dApp {
                         info,
                         node_z_f32,
                         cpu,
-                        query,
                         meta_ms,
                         read_ms,
                         tiles_ms,
@@ -739,7 +768,6 @@ impl D3dApp {
                             info,
                             node_z_f32,
                             cpu,
-                            query,
                             meta_ms,
                             read_ms,
                             tiles_ms,
@@ -763,6 +791,15 @@ impl D3dApp {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
 
+        // Attach asynchronously built MeshQueryIndex instances whenever ready.
+        while let Ok(qr) = self.query_rx.try_recv() {
+            if let Some(src) = self.ws.sources.get_mut(&qr.key)
+                && let SourceData::Mesh { query, .. } = &mut src.data
+            {
+                *query = Some(qr.query);
+            }
+        }
+
         if let Some((
             key,
             path,
@@ -770,7 +807,6 @@ impl D3dApp {
             info,
             node_z_f32,
             cpu,
-            query,
             meta_ms,
             read_ms,
             tiles_ms,
@@ -827,7 +863,7 @@ impl D3dApp {
                         face_area_f32: None,
                         edge_len_f32: None,
                         stats: Box::new(None),
-                        query: Some(query),
+                        query: None,
                     },
                 },
             );
@@ -1585,8 +1621,17 @@ impl D3dApp {
             .workspace_crs
             .as_ref()
             .is_some_and(|c| c.is_geographic());
-        let vw = (canvas_rect.width() * ppp).max(1.0) as f64;
-        let vh = (canvas_rect.height() * ppp).max(1.0) as f64;
+        let (vw, vh) = self
+            .bench
+            .as_ref()
+            .and_then(|b| b.forced_canvas)
+            .map(|(w, h)| (w as f64, h as f64))
+            .unwrap_or_else(|| {
+                (
+                    (canvas_rect.width() * ppp).max(1.0) as f64,
+                    (canvas_rect.height() * ppp).max(1.0) as f64,
+                )
+            });
         self.last_canvas_px = (vw, vh);
 
         // Clickable colorbar detection (right side of canvas).
@@ -2609,7 +2654,16 @@ impl D3dApp {
             && b.frame_times_ms.is_empty()
             && let Some(p2) = b.second_path.clone()
         {
+            b.second_key = Some(canonical_key(&p2));
             self.enqueue_path(p2);
+        }
+        if b.scenario == BenchScenario::UploadWhilePan
+            && b.second_upload_done_at.is_none()
+            && let Some(k2) = b.second_key.as_deref()
+            && self.ws.sources.contains_key(k2)
+            && self.canvas.is_mesh_uploaded(k2)
+        {
+            b.second_upload_done_at = Some(b.frame_times_ms.len());
         }
 
         if let Some(prev) = b.last_frame_start {
@@ -2709,7 +2763,18 @@ impl D3dApp {
             }
         }
 
-        if b.frame_times_ms.len() as u32 >= b.target_frames {
+        let should_finish = if b.scenario == BenchScenario::UploadWhilePan && b.second_key.is_some()
+        {
+            let frames_now = b.frame_times_ms.len() as u32;
+            let done_plus_tail = b
+                .second_upload_done_at
+                .is_some_and(|at| b.frame_times_ms.len() >= at + 20);
+            (frames_now >= b.target_frames && done_plus_tail)
+                || frames_now >= b.target_frames + 1200
+        } else {
+            b.frame_times_ms.len() as u32 >= b.target_frames
+        };
+        if should_finish {
             let mut ft = b.frame_times_ms.clone();
             ft.sort_by(|a, c| a.partial_cmp(c).unwrap_or(std::cmp::Ordering::Equal));
             let avg = ft.iter().sum::<f64>() / ft.len().max(1) as f64;
@@ -2736,8 +2801,16 @@ impl D3dApp {
             let idle_delta = b
                 .idle_baseline_renders
                 .map(|base| self.canvas.offscreen_renders.saturating_sub(base));
+            let concurrent_extra = if b.scenario == BenchScenario::UploadWhilePan {
+                format!(
+                    " concurrent_second_loaded={}",
+                    b.second_upload_done_at.is_some()
+                )
+            } else {
+                String::new()
+            };
             eprintln!(
-                "bench: scenario={} adapter=\"{}\" size={}x{} layers={} frames={} avg_frame_ms={:.2} p50={:.2} p95={:.2} fps={:.1} ui_exec_ms_avg={:.2} ui_max_block_ms={:.2} offscreen_render_ms_avg={:.2} pick_ms_p95={:.2} offscreen_renders={} target_resizes={} style_updates={}{}",
+                "bench: scenario={} adapter=\"{}\" size={}x{} layers={} frames={} avg_frame_ms={:.2} p50={:.2} p95={:.2} fps={:.1} ui_exec_ms_avg={:.2} ui_max_block_ms={:.2} offscreen_render_ms_avg={:.2} pick_ms_p95={:.2} offscreen_renders={} target_resizes={} style_updates={}{}{}",
                 b.scenario.as_str(),
                 self.report.name,
                 self.last_canvas_px.0.round() as u32,
@@ -2757,7 +2830,8 @@ impl D3dApp {
                 self.canvas.style_updates(),
                 idle_delta
                     .map(|d| format!(" idle_delta_renders={d}"))
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                concurrent_extra
             );
             b.done = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

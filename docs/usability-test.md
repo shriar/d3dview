@@ -27,18 +27,33 @@ Goal: a first-time user can complete a scripted Delft3D grid-viewer session with
 
 ## Recorded agent walkthrough (2026-12-28)
 
-Automated/agent-executed checks (to be supplemented by a human first-time run if available):
+Automated/agent-executed checks (a human first-time run on a clean profile is still recommended):
 
-- GUI smoke (`D3D_SMOKE_SECS=3 ./target/debug/d3dview tiny_grid.nc` with fresh `XDG_CONFIG_HOME`) —
-  opens, loads, renders offscreen, exits 0. Screenshot captured via `grim` to verify layout.
-- `d3d-cli` headless contract tests: `crates/d3d-cli/tests/cli_agents.rs` (8 tests) and `cli_m0.rs` (2) —
-  inspect/stats/validate/query/render/workspace/batch/describe + exit codes 2/3/5/7.
-- Deterministic `render` bytes verified on the same adapter; tiny fixture render test in CI.
-- Corrupt `ui_layout.json` smoke: app falls back to defaults with a toast, exit 0.
-- Findings/fixes: negative `--range-min/-30` clap parsing fixed with `allow_hyphen_values`;
-  batch `render` op accepts `input`/`file`; CLI workspace opening wired in M4a; Log panel never auto-pops.
+- GUI smoke on a fresh profile (`D3D_SMOKE_SECS=5`, `tiny_grid.nc` and CLI-created `v4 + .pli` workspace):
+  opens, auto-fits CLI-created default-view workspaces, renders offscreen, exits 0; idle offscreen
+  renders stay flat after load; window title shows `d3dview 0.1.0 — <file>`; window icon loaded;
+  F1 / `?` shortcut sheet verified via synthetic key input + screenshot; `Esc` closes it.
+- Zoom to any layer: verified in code/tests (`SourceEntry::world_bounds` for mesh/polyline/evicted
+  layers) and visible UI (per-row zoom icon in Layers tree, Inspector "Zoom to layer", double-click,
+  right-click menu); status bar adapts without overlap at tiled 984×588 window sizes.
+- `d3dview --help` / `--version` / invalid `--quality`/`--backend`/unknown flag → exit 2;
+  `--backend cpu` requires a Cpu adapter.
+- Workspace round-trip: CLI-created `v4 + .pli` workspace opens in `d3dview` (auto-fit, both layers
+  visible, PLI overlay drawn); GUI save/load shares `d3d_core::Workspace` schema.
+- Headless CLI contract tests: `crates/d3d-cli/tests/cli_agents.rs` (12 tests) and `cli_m0.rs` (2) —
+  inspect/stats/validate/query/render/workspace/batch/describe + exit codes 2/3/5/7/8, non-UTF-8
+  paths, closed stdout, deterministic render.
+- Performance gate: `python3 scripts/perf_gate.py` → `docs/m5_gate.md` (cold start, 99 MB load
+  timings, idle CPU, GTX 1650 + Intel UHD 630 1440p bench matrix, CLI timings/RSS).
+- Findings/fixes during M4–M6: negative `--range-min/-30` clap parsing; batch render `input`/`file`;
+  CLI-created workspace default view now auto-fits instead of showing origin; status-bar overlap on
+  narrow/tiled windows; unstyled workspace layers opacity=0.05 default; `.pli` huge-count overflow
+  panic; non-UTF-8 argv panics; broken-pipe panics; meaningless colorbar on all-fill `z` flat fallback.
 
-## Open items for human validation
+## Known accepted gaps for v0.1.0
 
-- Human first-time run of steps 1–7 on a clean profile (time to first grid, confusions, error text clarity).
+- Human first-time usability session on a clean profile (steps 1–7 timing/confusions) not yet run;
+  agent walkthrough above covers functionality, not human discoverability.
+- Pointer drag-reorder in Layers tree (right-click Move up/down works), collapse animation, north
+  arrow, metadata shimmer, reduced-motion handling and an edge-color picker are deferred polish.
 - Windows port deferred (`task122`); Linux-only acceptance for v0.1.0.
