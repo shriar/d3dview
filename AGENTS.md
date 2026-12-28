@@ -97,23 +97,40 @@ opening a `.mdu` / dropping a folder), not by `d3d-cli`; for the CLI pass the `*
   `Cancel`; hover-pick tooltip is suppressed while the menu is open). Right-click when the
   active time layer is a different source shows a hint instead of adding; edge time layers
   cannot be added from a clicked cell.
-- Adding auto-opens the window. Series get palette colors (slot 0 cyan, 1 orange, …) and
-  legend cards with label/subtitle/min/max/mean/finite/total/last + per-card `×` remove;
-  duplicate IDs (same station/var, same global var, same grid face/node/var) show
-  `<label> is already in the comparison plot` and are not added. With ≥2 series (or Normalize
-  enabled) `Normalize (0–1)` scales each series independently for mixed units. Hover shows a
-  crosshair and tooltip (timestamp + nearest values in original units); `Clear all` returns to
-  the empty state; title-bar `×` hides the pop-up but retains series in session memory.
-- Default pop-up is a stable centered resizable ~820×560 logical window (height/width fixed
-  across repaints); `Maximize` fills the app content area and becomes `Restore`, which returns
-  to the exact prior size/position; both preserve series/normalization. Station markers and
-  labels remain behind the opaque pop-up (never paint over it).
+- Adding auto-opens the window. Series get palette colors (slot 0 cyan, 1 orange, …),
+  plot title derived for same-station multi-series (`<station> — <var>, <var>`, else
+  `Time-series comparison`), subtitle (`N series · start → end UTC`, `normalized 0–1` when
+  enabled), y-axis label (`Value [unit]`, `Normalized value (0–1)`, `Value (mixed units)`),
+  x-axis `Time (UTC)`, nice y ticks and span-adapted time ticks. Plot left + integrated
+  **Legend** panel right; each legend row has line swatch, label, subtitle, 3 stats lines
+  (`min/max`, `mean <unit>`, `last · finite/total`) and remove `×`; duplicate IDs (same
+  station/var, same global var, same grid face/node/var) show `<label> is already in the
+  comparison plot` and are not added. With ≥2 series (or Normalize enabled) `Normalize (0–1)`
+  scales each series independently for mixed units. Hover shows a crosshair, per-series
+  markers and a compact readout box **inside the plot** (timestamp + colored nearest values;
+  no floating tooltip over chrome). Header controls right side: `Clear all`, `Export PNG…`,
+  `Maximize`/`Restore`, header `×`; title-bar `×` also closes while retaining series in
+  session memory.
+- Default pop-up is a stable centered resizable ~860×590 logical window (min 640×420; size
+  fixed across repaints); `Maximize` fills the app content area and becomes `Restore`, which
+  returns to the exact prior size/position; both preserve series/normalization. At min size
+  title/subtitle/y label ellipsize and legend labels/stats truncate with full hover text while
+  remove `×` remains visible. Station markers and labels remain behind the opaque pop-up.
+- **Export PNG…** is enabled when series exist and opens the native save dialog (default
+  `comparison-time-series.png`), writing a deterministic **1600×1000** CPU-rendered PNG
+  (fontdue text + PNG) with title/subtitle/axes/ticks/units/grid/series/legend stats/footer
+  `d3dview · time-series comparison`. Success → toast + log path; Cancel → no-op; render/write
+  failure → error toast + log. The app adds `.png` if the chosen name lacks it. Native dialog
+  under isolated sway needs a private D-Bus session whose environment matches the nested
+  `XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY`/`XDG_CURRENT_DESKTOP=sway` so xdg-desktop-portal-gtk
+  opens in that compositor.
 - Limits: comparison state is in-memory only (not saved in workspaces or across app
   restarts), series are snapshots of the full series at add time (not cropped by the Station
   time-range filter and not live-updated by playback), static variables cannot be added, and
-  there is no plot/CSV export. Clear all clears series but leaves a checked `Normalize` box
-  visible until unchecked or restart if it was enabled. Fixture QA: `tiny_map.nc` 10 steps /
-  4 faces face/node `mesh2d_s1`; real 019 `FlowFM_his.nc` station/model-wide series.
+  PNG is the only export format (no CSV/SVG). Clear all clears series but leaves a checked
+  `Normalize` box visible until unchecked or restart if it was enabled. Fixture QA:
+  `tiny_map.nc` 10 steps / 4 faces face/node `mesh2d_s1`; real 019 `FlowFM_his.nc` 2161
+  steps (15-day run) station/model-wide series.
 
 ## Contract every agent can rely on
 
@@ -217,6 +234,20 @@ opening a `.mdu` / dropping a folder), not by `d3d-cli`; for the CLI pass the `*
   and nested `output/FlowFM_his.nc` station files (e.g. 016: 145 steps/8 station variables;
   019: 5 stations/12 steps/18 station variables/1 static/37 model-wide; older files up to
   2161 steps/44 station variables). Never modify it.
+
+## Installation and release packaging
+
+- User-facing Linux install steps (release tarball or source build, distro prerequisites,
+  troubleshooting, uninstall): `docs/installation.md` (linked from README).
+- `scripts/install.sh` installs both binaries plus desktop entry/icon/docs into `~/.local`
+  (default), `--prefix DIR`, or `--system` (`/usr/local`), supports `--tarball FILE` for
+  prebuilt release archives and `--uninstall`; it never removes user config/data.
+- `scripts/package_linux.sh <version>` builds `dist/d3dview-<version>-linux-x86_64.tar.gz`
+  (includes `install.sh`) + `.sha256`; `scripts/clean_env_test.sh` extracts it and checks the
+  CLI, tarball installer/uninstaller and GUI smoke when a display is available.
+- `.github/workflows/ci.yml` runs fmt/clippy/tests/check_deps/CPU CLI smoke;
+  `.github/workflows/release.yml` runs on `v*` tags, packages the tarball, runs the clean-env
+  test and attaches tarball + checksum to the GitHub Release.
 
 ## Development rules for agents
 

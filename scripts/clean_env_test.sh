@@ -10,7 +10,7 @@ if [[ ! -f "${TARBALL}" ]]; then
   exit 1
 fi
 
-WORK="$(mktemp -d /tmp/d3d-clean-XXXXXX)"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/d3d-clean-XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
 tar -C "${WORK}" -xzf "${TARBALL}"
 NAME="$(basename "${TARBALL}" .tar.gz)"
@@ -32,6 +32,37 @@ ldd "${CLI}" || true
 echo "-- ldd (d3dview)"
 ldd "${GUI}" || true
 
+echo "-- tarball checksum + installer into isolated prefix"
+if [[ -f "${TARBALL}.sha256" ]]; then
+  (cd "$(dirname "${TARBALL}")" && sha256sum -c "$(basename "${TARBALL}.sha256")") || { echo "checksum failed" >&2; exit 1; }
+fi
+test -x "${PKG}/install.sh" || { echo "missing install.sh in tarball" >&2; exit 1; }
+INSTALL_PREFIX="${WORK}/prefix"
+bash "${PKG}/install.sh" --prefix "${INSTALL_PREFIX}" --tarball "${TARBALL}" >/dev/null
+test -x "${INSTALL_PREFIX}/bin/d3dview" || { echo "installer missing d3dview" >&2; exit 1; }
+test -x "${INSTALL_PREFIX}/bin/d3d-cli" || { echo "installer missing d3d-cli" >&2; exit 1; }
+test -f "${INSTALL_PREFIX}/share/applications/d3dview.desktop" || { echo "installer missing desktop entry" >&2; exit 1; }
+test -f "${INSTALL_PREFIX}/share/icons/hicolor/scalable/apps/d3dview.svg" || { echo "installer missing icon" >&2; exit 1; }
+test -f "${INSTALL_PREFIX}/share/doc/d3dview/README.md" || { echo "installer missing docs" >&2; exit 1; }
+test -f "${INSTALL_PREFIX}/share/doc/d3dview/examples/tiny_grid.nc" || { echo "installer missing examples/tiny_grid.nc" >&2; exit 1; }
+test -f "${INSTALL_PREFIX}/share/doc/d3dview/AGENTS.md" || { echo "installer missing AGENTS.md doc" >&2; exit 1; }
+grep -q "^Exec=${INSTALL_PREFIX}/bin/d3dview %F$" "${INSTALL_PREFIX}/share/applications/d3dview.desktop" || { echo "desktop Exec not rewritten" >&2; exit 1; }
+grep -q "^TryExec=${INSTALL_PREFIX}/bin/d3dview$" "${INSTALL_PREFIX}/share/applications/d3dview.desktop" || { echo "desktop TryExec not rewritten" >&2; exit 1; }
+"${INSTALL_PREFIX}/bin/d3d-cli" --version
+bash "${PKG}/install.sh" --prefix "${INSTALL_PREFIX}" --uninstall >/dev/null
+test ! -e "${INSTALL_PREFIX}/bin/d3dview" || { echo "uninstall left d3dview" >&2; exit 1; }
+test ! -e "${INSTALL_PREFIX}/bin/d3d-cli" || { echo "uninstall left d3d-cli" >&2; exit 1; }
+test ! -e "${INSTALL_PREFIX}/share/applications/d3dview.desktop" || { echo "uninstall left desktop entry" >&2; exit 1; }
+test ! -e "${INSTALL_PREFIX}/share/icons/hicolor/scalable/apps/d3dview.svg" || { echo "uninstall left icon" >&2; exit 1; }
+test ! -e "${INSTALL_PREFIX}/share/doc/d3dview" || { echo "uninstall left docs" >&2; exit 1; }
+# Also verify the documented extracted-package installer path (no --tarball).
+INSTALL_PREFIX2="${WORK}/prefix2"
+bash "${PKG}/install.sh" --prefix "${INSTALL_PREFIX2}" >/dev/null
+test -x "${INSTALL_PREFIX2}/bin/d3dview" || { echo "prebuilt installer missing d3dview" >&2; exit 1; }
+test -f "${INSTALL_PREFIX2}/share/doc/d3dview/examples/tiny_grid.nc" || { echo "prebuilt installer missing examples" >&2; exit 1; }
+bash "${PKG}/install.sh" --prefix "${INSTALL_PREFIX2}" --uninstall >/dev/null
+echo "installer + checksum + uninstall ok"
+
 mkdir -p "${WORK}/home" "${WORK}/cfg" "${WORK}/data" "${WORK}/out" "${WORK}/run"
 chmod 700 "${WORK}/run"
 # CLI checks run with a truly headless minimal environment (no display, no Cargo in PATH).
@@ -46,7 +77,7 @@ fi
 echo "-- version / help"
 "${CLI_ENV[@]}" "${CLI}" --version
 "${CLI_ENV[@]}" "${CLI}" --help >/dev/null
-"${CLI_ENV[@]}" "${CLI}" --json self-check | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['ok'], d; print('self-check ok, netcdf:', d.get('netcdf'))"
+"${CLI_ENV[@]}" "${CLI}" --json self-check | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['ok'], d; print('self-check ok, netcdf:', d.get('netcdf_c_linked'))"
 
 echo "-- headless inspect"
 "${CLI_ENV[@]}" "${CLI}" --json --no-timing inspect "${TINY}" \

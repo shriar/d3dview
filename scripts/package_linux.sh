@@ -21,6 +21,8 @@ cp README.md AGENTS.md LICENSE "${STAGE}/share/doc/d3dview/"
 cp -r docs "${STAGE}/share/doc/d3dview/"
 cp assets/d3dview.svg "${STAGE}/share/icons/hicolor/scalable/apps/d3dview.svg"
 cp packaging/d3dview.desktop "${STAGE}/share/applications/d3dview.desktop"
+cp scripts/install.sh "${STAGE}/install.sh"
+chmod 0755 "${STAGE}/install.sh"
 cp crates/d3d-cli/tests/fixtures/tiny_grid.nc "${STAGE}/share/doc/d3dview/examples/tiny_grid.nc"
 
 cat > "${STAGE}/share/doc/d3dview/RUNTIME-DEPS.md" <<'EOT'
@@ -30,12 +32,17 @@ Runtime dependency on Linux: libnetcdf (netCDF-C 4.x, built with HDF5 for NETCDF
 Vulkan drivers are needed for GPU rendering; for headless/CPU use install Mesa lavapipe
   (Arch: vulkan-swrast, Debian/Ubuntu: mesa-vulkan-drivers) and pass --backend cpu.
 d3dview also needs a Wayland or X11 session with a Vulkan or OpenGL driver.
+Install everything into ~/.local (or --system for /usr/local):
+  ./install.sh
+  ./install.sh --prefix /some/prefix
+  ./install.sh --uninstall
+
 Quick headless smoke (requires Mesa lavapipe / vulkan-swrast):
   bin/d3d-cli --json --backend cpu render share/doc/d3dview/examples/tiny_grid.nc \
     -o /tmp/d3dview-tiny.png --width 320 --height 240 --colorbar
 EOT
 
 tar -C "${DIST}" -czf "${DIST}/${NAME}.tar.gz" "${NAME}"
-sha256sum "${DIST}/${NAME}.tar.gz" > "${DIST}/${NAME}.tar.gz.sha256"
+(cd "${DIST}" && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
 echo "[package] wrote ${DIST}/${NAME}.tar.gz"
 ls -lh "${DIST}/${NAME}.tar.gz" "${DIST}/${NAME}.tar.gz.sha256"

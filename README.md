@@ -74,7 +74,7 @@ output share the same renderer and overlay code.
   multi-series comparison window.
 - **Multi-series comparison plot** — the toolbar line-chart **Plot** button (active highlight,
   count badge when series are loaded) toggles a centered `Time-series comparison` pop-up
-  (~820×560 logical, resizable, dark/light themes). Add series from:
+  (~860×590 logical, resizable down to 640×420, dark/light themes). Add series from:
   - **Station** tab `+ Add to comparison plot` (station or model-wide series; static values
     show their value only and have no Add button);
   - **Statistics** point-series card `+ Add to comparison plot` (left-clicked grid face/node);
@@ -82,16 +82,31 @@ output share the same renderer and overlay code.
     <var> · face/node #N` (or `Cancel`; the hover-pick tooltip is suppressed while the menu
     is open).
 
-  Each series gets a distinct color and a legend card (label, subtitle, min/max/mean,
-  finite/total, last) with a remove `×`; adding the same series again shows an `already in
-  comparison plot` toast and does not duplicate it. With ≥2 series a `Normalize (0–1)`
-  checkbox scales each series independently for mixed units. The plot has a hover crosshair
-  and tooltip (timestamp + nearest value per series with original units), `Clear all` (empty
-  state), and `Maximize`/`Restore` (fills the app content area / returns to the saved
-  size/position, preserving series); the title-bar `×` closes the pop-up while keeping series
-  in memory for the session. Comparison state is in-memory only (not saved to `.d3dv.json`)
-  and stores snapshots of the full series at add time (the Station tab time-range filter does
-  not crop a comparison series).
+  The popup is one integrated chart frame: plot on the left and a **Legend** panel on the
+  right. The plot draws a derived title (e.g. `sagarhooghli — x_velocity, y_velocity` for
+  same-station series, else `Time-series comparison`), subtitle (`N series · start → end
+  UTC`, plus `normalized 0–1` when enabled), y-axis label (`Value [unit]`,
+  `Normalized value (0–1)`, or `Value (mixed units)`), x-axis label `Time (UTC)`, nice
+  y-axis ticks/values, span-adapted time ticks (minutes/hours/days), grid and tick marks.
+  Hovering shows a crosshair, per-series markers and a compact readout box inside the plot
+  (timestamp + colored nearest values); there is no floating tooltip over the title bar/chrome.
+  Each legend row has a line swatch, label, subtitle, stats (`min/max`, `mean <unit>`,
+  `last · finite/total`) and a remove `×`; the panel heading shows the series count. Adding
+  the same series again shows an `already in comparison plot` toast and does not duplicate
+  it. With ≥2 series a `Normalize (0–1)` checkbox scales each series independently for
+  mixed units. Header controls (right side) are `Clear all` (empty state), `Export PNG…`,
+  `Maximize`/`Restore` (fills the app content area / returns to the exact saved
+  size/position, preserving series) and a header `×`; the title-bar `×` also closes the
+  popup while keeping series in session memory. At the 640×420 minimum, title/subtitle/y
+  label are ellipsized and legend labels/stats truncate with hovering showing full text
+  while the remove `×` stays visible.
+- **Comparison PNG export** — `Export PNG…` (enabled when series exist) opens the native
+  save dialog with default name `comparison-time-series.png` and writes a deterministic
+  **1600×1000** PNG via the CPU renderer (fontdue text + PNG): derived title/subtitle,
+  axes, ticks, units, grid, series lines/markers, Legend panel with stats, and footer
+  `d3dview · time-series comparison`. Success shows a toast and logs the path; Cancel does
+  nothing; render/write failures show an error toast and log message (the app adds `.png`
+  if the chosen name lacks that extension).
 - **Station history explorer (`*_his.nc`)** — opens D-Flow FM station/history output as cyan
   map markers with station names (names drawn when there are ≤40 stations); clicking a marker
   auto-switches the right panel to the **Station** tab with station counts, a variable filter,
@@ -123,7 +138,9 @@ output share the same renderer and overlay code.
 
 ![Station history explorer — 019 FlowFM_his.nc map markers, Station tab variable filter/list, waterlevel series plot and active First half time-range filter](docs/screenshots/station-series.png)
 
-![Multi-series comparison plot — waterlevel and velocity_magnitude at sagarhooghli, normalized 0–1 with legend cards and stats](docs/screenshots/comparison-plot.png)
+![Multi-series comparison plot — sagarhooghli x_velocity and y_velocity over 2161 steps with derived title, axes/ticks, integrated Legend panel and stats](docs/screenshots/comparison-plot.png)
+
+![Exported comparison plot PNG (1600×1000) — title, subtitle, axes, ticks, series and Legend with stats](docs/screenshots/comparison-plot-export.png)
 
 ## Binaries
 
@@ -145,16 +162,61 @@ Dependency direction: `d3d-core` ← `d3d-render` ← `d3d-cli`; `d3d-app` = cor
 CI enforces that `d3d-render` and `d3d-cli` contain no GUI toolkit crates (`scripts/check_deps.sh`;
 wgpu-hal's internal `raw-window-handle` + `wayland-sys` transitivity is explicitly allowed).
 
-## Build (Arch Linux)
+## Install on Linux
+
+Full distro prerequisites, release-asset verification, troubleshooting and uninstall details:
+[`docs/installation.md`](docs/installation.md).
+
+### Option A — release tarball (no Rust toolchain needed)
+
+Download the latest `d3dview-<version>-linux-x86_64.tar.gz` and `.sha256` from
+[GitHub Releases](https://github.com/shriar/d3dview/releases/latest), verify, extract and run
+the bundled installer:
 
 ```bash
-sudo pacman -S netcdf          # netCDF-C 4.x (netCDF3 classic + netCDF4/HDF5)
-sudo pacman -S vulkan-swrast   # optional: llvmpipe software adapter for `--backend cpu` / no-GPU tests
+sha256sum -c d3dview-0.1.0-linux-x86_64.tar.gz.sha256
+tar xzf d3dview-0.1.0-linux-x86_64.tar.gz
+cd d3dview-0.1.0-linux-x86_64
+./install.sh                 # installs d3dview + d3d-cli to ~/.local/bin, launcher + icon + docs
+./install.sh --system        # or install to /usr/local (uses sudo)
+./install.sh --uninstall     # removes installed binaries/launcher/icon/docs (repeat --prefix/--system if used)
+```
+
+Only `libnetcdf` and a Vulkan/OpenGL driver are needed at runtime (`vulkan-swrast` /
+`mesa-vulkan-drivers` for CPU-only `--backend cpu`). On Arch, Debian/Ubuntu and Fedora:
+
+```bash
+sudo pacman -S netcdf                               # Arch
+sudo apt-get install -y libnetcdf19   # Debian/Ubuntu (libnetcdf19t64 on newer releases)
+sudo dnf install -y netcdf                          # Fedora
+```
+
+### Option B — build and install from source
+
+Requires **Rust 1.85+** (edition 2024), a C toolchain, `pkg-config` and the netCDF headers:
+
+```bash
+# Arch
+sudo pacman -S --needed base-devel pkgconf netcdf rust cargo
+# Debian/Ubuntu (use https://rustup.rs if distro rustc is older than 1.85)
+sudo apt-get install -y build-essential pkg-config libnetcdf-dev
+# Fedora (or install Rust 1.85+ via https://rustup.rs)
+sudo dnf install -y gcc gcc-c++ make pkgconf-pkg-config netcdf-devel cargo rust
+
+git clone https://github.com/shriar/d3dview.git
+cd d3dview
+./scripts/install.sh                 # builds release binaries then installs to ~/.local
+# or: ./scripts/install.sh --prefix /some/prefix
+# or manually:
 cargo build --release --workspace --bins --examples
 ```
 
-Other distros: `libnetcdf-dev` + `mesa-vulkan-drivers` (CI uses `ubuntu-latest`).
-Runtime needs `libnetcdf` + a Vulkan/OpenGL driver (Wayland or X11 session for the GUI).
+The installer verifies prerequisites, builds `d3dview` + `d3d-cli`, installs them to
+`~/.local/bin` (or `--prefix DIR` / `--system` `/usr/local`), installs the desktop entry
+(`d3dview.desktop`), scalable icon and docs, prints a `PATH` hint if needed, and reports the
+installed versions. `--no-desktop` skips the launcher/icon. The GUI needs a Wayland or X11
+session with a Vulkan or OpenGL driver; `d3d-cli` works headless (use `--backend cpu` with
+Mesa lavapipe / `vulkan-swrast`).
 
 ## Quick start
 
@@ -281,14 +343,17 @@ time-varying map layer and playback focus (canvas or time bar); `L` alone remain
   restore it — reopen the file from disk, Recents or drag-drop. Per-layer Remove stays
   undoable while the source remains loaded. Unload never modifies the file on disk.
 - Comparison plot limits: series/window state is session memory only (not persisted in
-  `.d3dv.json` or across app restarts; close/reopen within a session keeps the current series
-  or cleared state). Series are snapshots taken when added (not live-updated by playback or
-  the Station tab range filter). Grid-cell add via right-click requires the active
-  time-varying map layer; face/node variables use the clicked face's face or first node,
-  edge time layers cannot be added from a clicked cell, and clicking when another layer is
-  active shows a hint instead of adding. Static station variables have no Add button. If
-  `Normalize (0–1)` was checked, `Clear all` leaves the checkbox visible/checked in the empty
-  state until unchecked or the app restarts. There is no CSV/plot export.
+  `.d3dv.json` or across app restarts; closing via header/title-bar `×` or toolbar toggle and
+  reopening within a session keeps the current series or cleared state). Series are
+  snapshots taken when added (not live-updated by playback or the Station tab range filter).
+  Grid-cell add via right-click requires the active time-varying map layer; face/node
+  variables use the clicked face's face or first node, edge time layers cannot be added from
+  a clicked cell, and clicking when another layer is active shows a hint instead of adding.
+  Static station variables have no Add button. If `Normalize (0–1)` was checked, `Clear all`
+  leaves the checkbox visible/checked in the empty state until unchecked or the app restarts.
+  PNG export is the only export format (no CSV/SVG); the exported PNG is fixed 1600×1000.
+  At the 640×420 minimum popup size, long chart titles/labels and legend stats are truncated
+  with ellipsis (full legend text in hover tooltips) rather than wrapping/clipping.
 - Animation export formats MP4/WebM/GIF require `ffmpeg` with libx264/libvpx-vp9/gif; the GUI
   falls back to PNG sequence (CLI `animate` also falls back to PNG sequence with
   `used_fallback:true`). GeoJSON polygons render as outlines (not filled).
@@ -340,10 +405,13 @@ bash scripts/package_linux.sh 0.1.0       # dist/d3dview-0.1.0-linux-x86_64.tar.
 bash scripts/clean_env_test.sh            # extract tarball, run clean-env CLI/GUI smoke
 ```
 
-The tarball (`dist/d3dview-0.1.0-linux-x86_64.tar.gz` by default) contains `bin/d3dview`,
-`bin/d3d-cli`, `share/doc/d3dview/{README.md, AGENTS.md, LICENSE, RUNTIME-DEPS.md, docs/,
-examples/tiny_grid.nc}`, `share/applications/d3dview.desktop`, and the scalable icon
-`share/icons/hicolor/scalable/apps/d3dview.svg` (source: [`assets/d3dview.svg`](assets/d3dview.svg)).
+The tarball (`dist/d3dview-0.1.0-linux-x86_64.tar.gz` by default) contains `install.sh`,
+`bin/d3dview`, `bin/d3d-cli`, `share/doc/d3dview/{README.md, AGENTS.md, LICENSE,
+RUNTIME-DEPS.md, docs/, examples/tiny_grid.nc}`, `share/applications/d3dview.desktop`, and the
+scalable icon `share/icons/hicolor/scalable/apps/d3dview.svg` (source:
+[`assets/d3dview.svg`](assets/d3dview.svg)). Pushing a `v*` tag runs
+`.github/workflows/release.yml`, rebuilds the tarball, runs the clean-env test and attaches the
+tarball + `.sha256` to the GitHub Release.
 `bash scripts/clean_env_test.sh [tarball]` accepts an optional tarball path (defaults to
 `dist/d3dview-0.1.0-linux-x86_64.tar.gz`).
 
