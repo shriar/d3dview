@@ -119,9 +119,9 @@
 
 | Region / Control | Contents & Behavior | Default |
 |---|---|---|
-| **Top toolbar** (`40 px`) | `Open` (`Ctrl+O`), `Fit` (`F`), `Zoom box` toggle (`Shift+drag` anytime), `Back`/`Forward` view history (`Alt+←/→`), `View ▾` menu (panel checkboxes, `Graticule`, `Scale bar`, `Colorbar`, `Reset layout`, `Canvas-only`), `Layers` (`L`), `Props` (`P`), **Quality** selector (`Auto`/`High`/`Balanced`/`Fast`), **Theme** toggle (System / Dark / Light), `Help` (`?` / `F1`). All icons have tooltips with shortcuts. | Visible |
+| **Top toolbar** (`40 px`) | `Open` (`Ctrl+O`), `Fit` (`F`), `Zoom box` toggle (`Shift+drag` anytime), `Back`/`Forward` view history (`Alt+←/→`), `View ▾` menu (panel checkboxes, `Graticule`, `Scale bar`, `Colorbar`, `Reset layout`, `Canvas-only`), `Layers` (`L`), `Props` (`P`), **Plot** (line-chart comparison toggle + series-count badge), **Quality** selector (`Auto`/`High`/`Balanced`/`Fast`), **Theme** toggle (System / Dark / Light), `Help` (`?` / `F1`). All icons have tooltips with shortcuts. | Visible |
 | **Left panel** (`260 px`, `180–480 px`) | Tab 1: **Layers** — file-grouped tree (group checkbox toggles children, expand/collapse), per-layer eye checkbox, drag-reorder, `Shift`-click range toggle, double-click zoom-to-layer, right-click menu (`Zoom to layer`, `Duplicate`, `Remove`), active layer highlight. Tab 2: **Variables** — CF-classified data vars only (`mesh2d_node_z`, derived `area`/`edge_length`, etc.) with `+ Add as layer`; hides `Index`/`Aux`/`GridMapping` vars by default (optional `"Show all variables"` debug toggle). Header has `×` close button. | Visible (`Layers`) |
-| **Right panel** (`280 px`, `220–480 px`) | Tab 1: **Inspector** — styles active layer in place: scalar selector, colormap preset + reverse, stretch (`Linear`/`Symlog`/`Power`), data range vs visual stretch (`p2–p98` default, manual min/max, dual slider, `Reset`, `Symmetric 0`, clip toggle), NaN swatch toggle, edge color/width, node size, opacity. Instant uniform-only updates. Tab 2: **Statistics** — async counts, `z` min/p5/median/p95/max/mean, fill/NaN count, edge min/median/p95/max, total geodesic area, CRS, load ms. Header has `×` close button. | Visible (`Inspector`) |
+| **Right panel** (`280 px`, `220–480 px`) | Tab 1: **Inspector** — styles active layer in place: scalar selector, colormap preset + reverse, stretch (`Linear`/`Symlog`/`Power`), data range vs visual stretch (`p2–p98` default, manual min/max, dual slider, `Reset`, `Symmetric 0`, clip toggle), NaN swatch toggle, edge color/width, node size, opacity. Instant uniform-only updates. Tab 2: **Statistics** — async counts, `z` min/p5/median/p95/max/mean, fill/NaN count, edge min/median/p95/max, total geodesic area, CRS, load ms, plus **Point time series** card for clicked grid cells with `+ Add to comparison plot`. Tab 3: **Station** — `*_his.nc` station summary, variable filter/lists, series plot/stats, time-range filter and `+ Add to comparison plot` for station/model-wide series. Header has `×` close button. | Visible (`Inspector`) |
 | **Bottom Log panel** (`180 px`, `100–360 px`) | Timestamped tracing/event entries with level filter (`Info`/`Warn`/`Error`), `Copy log`, `Clear`, `Open log file`. **Never auto-pops** on warning/error — raises a toast with `"View log"` action. | **Closed** |
 | **Bottom Time bar** (`44 px` Phase 2) | **Reserved slot** above status bar. Height `0 px` (hidden) whenever no time-varying layer exists (always hidden in Phase 1). | **Hidden** |
 | **Status bar** (`26 px`) | Cursor readout (`lon/lat` + **auto UTM zone** from longitude, N/S hemisphere; selectable secondary CRS), workspace CRS badge (`EPSG:4326`), active GPU adapter + Quality status dot (shows subtle amber dot if `Auto` governor stepped down), **Memory/GPU cache** indicator (e.g. `120 MB / 1.5 GB`), **loading progress bar + Cancel** when active, otherwise `Ready`. | Visible |
@@ -131,6 +131,20 @@
 | **Toasts** | Bottom-right stack (max 3 visible, above status bar), non-blocking, dismissible, action button (e.g. `"View log"`, `"Undo"`, `"Open folder"`). | Transient |
 | **Modal error dialog** | Reserved for blocking open/parse failures (unsupported, corrupt, CRS mismatch). Plain-language explanation + suggested fix + **Copy diagnostics** (app version, adapter/backend, log path, file path, error code). | On error only |
 | **Shortcut sheet** (`F1`) | Clean two-column modal grouping active Phase 1 keys and clearly marked Phase 2 reserved keys. `Esc` closes. | On `F1` / `?` |
+
+**Phase 2d comparison plot:** the toolbar line-chart **Plot** button toggles the centered,
+resizable `Time-series comparison` pop-up (~820×560 logical, stable across repaints, dark/light
+themed). Series can be added from the Station tab (`+ Add to comparison plot`; static values
+have no Add), the Statistics point-series card, or right-clicking a grid cell on the active
+time-varying map layer (`Add to plot: <var> · face/node #N` + `Cancel`; hover-pick tooltip
+suppressed while menu open). Each series gets a palette color and legend card
+(label/subtitle/min/max/mean/finite/last) with a remove `×`; duplicates show an `already in
+comparison plot` toast; `Normalize (0–1)` appears with ≥2 series; hover shows a crosshair and
+tooltip with timestamp + values; `Clear all` shows the empty state; `Maximize` fills the app
+content area and `Restore` returns to the exact saved size/position (series preserved); the
+title-bar `×` hides the pop-up while keeping series in session memory. Station markers/labels
+stay behind the opaque pop-up. Comparison state is in-memory only (not workspace-saved), stores
+full-series snapshots (not cropped by the Station range filter), and has no CSV/plot export.
 
 ### Panel Hide/Show Rules
 - Every panel hides via its **`×`** button, the **View ▾** menu checkbox, or its shortcut (`L` left, `P` right).

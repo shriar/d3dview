@@ -2,11 +2,12 @@
 
 **Date:** 2026-12-28 (updated snapshot; t23 added `about.rs`, CLI arg/title/icon support
 in `main.rs`, and the rows below while t20/t1z were still landing nearby edits; Phase 2c
-station-explorer/file-unload interactive QA addendum appended below) · **Method:**
+station-explorer/file-unload and Phase 2d comparison-plot interactive QA addenda appended
+below) · **Method:**
 read-only review of
 `crates/d3d-app/src/{about,app,panels,layout,ui_state,theme,main,workspace_mgr}.rs` plus the
 requested headless smoke run. The original M6 pass below was code/smoke review without manual
-GUI interaction/screenshot review; the Phase 2c addendum records later interactive agent QA
+GUI interaction/screenshot review; the Phase 2c/2d addenda record later interactive agent QA
 (synthetic pointer/keyboard input + screenshots/OCR). "Implemented per code" means the
 behavior is present in source, not that it was visually verified.
 Paths below: `about.rs`/`app.rs`/`panels.rs`/`layout.rs`/`ui_state.rs`/`theme.rs`/`main.rs`
@@ -134,6 +135,48 @@ above 40 stations; `*_his.nc` remains non-mesh (no 2D rendering/playback/animati
 `render`/`animate` exit `3` and skip `stations` workspace layers); human first-time
 discoverability session remains separate.
 
+## Phase 2d — Multi-series comparison plot (interactive QA 2026-12-28)
+
+**Method:** final release `d3dview` (19:28 build, after all comparison-window fixes), isolated
+Wayland headless compositor, 1920×1080 logical at scale 1 (ppp 1.00), fresh
+`XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_CACHE_HOME`/`XDG_STATE_HOME` per run; synthetic
+pointer/keyboard (`wlr-virtual-pointer` + `wtype`) with screenshots + OCR; output resized to
+1280×800 and 1536×864 for toolbar checks. Data: 019 `FlowFM_his.nc` (5 stations, 12 steps) and
+`crates/d3d-core/tests/fixtures/phase2/tiny_map.nc` (4 faces, 10 steps, `mesh2d_s1`).
+Unit check: `cargo test -p d3d-app --bin d3dview plot_window` → 4 passed, including
+`window_height_stays_stable_across_frames` (height/width/max/restore assertions).
+
+| Requirement | Status | Evidence | QA notes |
+|---|---|---|---|
+| Toolbar Plot button + badge + empty state + close/reopen | implemented + interactive QA | `panels.rs` `show_toolbar` Icon::Plot + count badge; `icons.rs` `Icon::Plot`; `plot_window.rs` empty state `show_empty_state` | Fresh 019 launch: line-chart button at (381,18) (tooltip `Time-series comparison plot (N series)`); no series → centered `Time-series comparison` popup `0 series`, `No time series yet` + all three entry-point instructions; title-bar `×` at (1349,282) closes; toolbar reopens; after adding series the toolbar shows active highlight + badge count `1` / `2` (and returns to no badge after Clear all). |
+| Station add, auto-open, 1 cyan line, legend, hover; 2nd series + Normalize; duplicate toast | implemented + interactive QA | `station_ui.rs` `+ Add to comparison plot`; `app.rs` `add_station_series_to_plot`/`add_comparison_series`; `plot_window.rs` `show_plot`/legend | 019 `sagarhooghli` marker at (753,209), filter/select `waterlevel`, click `+ Add to comparison plot` → window auto-opens, 1 cyan line; legend card `waterlevel @ sagarhooghli`, subtitle `FlowFM_his.nc · sagarhooghli`, `min 0.0000 · max 0.0484 · mean 0.0245 m`, `finite 12/12 · last 0.0484`. Hover crosshair + tooltip showed timestamp and value (e.g. `waterlevel @ sagarhooghli: 0.0052 m`; later mixed hover `0.0290 m`). Adding `velocity_magnitude @ sagarhooghli` → 2 lines (cyan + orange), second legend card (`min 0.0000 · max 0.0271 · mean 0.0202 m s-1`, `finite 12/12 · last 0.0242`), `Normalize (0–1)` checkbox appeared; checking it rescaled plot y-axis to `0.0000–1.0000`. Re-clicking Add for velocity → toast `velocity_magnitude @ sagarhooghli is already in the comparison plot`, count stayed 2. |
+| Static no Add; model-wide add | implemented + interactive QA | `station_ui.rs` static branch returns before Add; `add_station_series_to_plot` Global label path | `bedlevel` at `sagarhooghli` showed static `-6.8250 m` + `Static value at this station (no time dimension).` and **no** `+ Add to comparison plot` button (right-panel OCR had zero Add occurrences). Model-wide `water_balance_Gravitational_Input` loaded and Add → auto-opened 1-series popup with label `water_balance_Gravitational_Input · model-wide`, 12/12 finite stats. |
+| Grid right-click menu Add/Cancel + hover-pick suppression + grid series + duplicate | implemented + interactive QA | `app.rs` `open_grid_context_menu`/`show_grid_context_menu`; `poll_async_hover_pick` clears when menu open; hover tooltip guarded by `grid_menu.is_none()` | `tiny_map.nc`: right-click face at (756,323) → `Add to plot: mesh2d_s1 · face #2` + `Cancel`; hovering stationary over the cell with menu open showed no pick tooltip; `Cancel` closed menu and normal hover then showed `tiny_map.nc — mesh2d_s1` / `Face #2`. Right-click face at (1144,323) → `Add to plot: mesh2d_s1 · face #3`; clicking added asynchronously, auto-opened popup with 1 series (palette slot 0 cyan; second series on a reused session is orange), legend `mesh2d_s1 · face #3`, subtitle `tiny_map.nc · 90.1500°E, 22.1500°N`, stats `min 0.368 · max 1.774 m` / `finite 10/10 · last 1.7000`. Duplicate same face via point card showed `mesh2d_s1 · face #3 is already in the comparison plot`, count stayed 1. |
+| Point-series card Add (Statistics tab) same entry | implemented + interactive QA | `series.rs` `+ Add to comparison plot` → `ShellAction::AddPointSeriesToPlot`; IDs `grid:<source>:<var>:<entity>` shared with context menu | `tiny_map.nc`: left-click face #3 → Statistics **Point time series** card `mesh2d_s1 · face #3 (90.1500°E, 22.1500°N)`; clicking `+ Add to comparison plot` shared the same ID as right-click (duplicate toast when already added); after `Clear all`, clicking the point-card Add added the grid series back (1 series). |
+| Mixed station + grid; hover tooltip both; remove legend X; Clear all; close/reopen cleared | implemented + interactive QA | `plot_window.rs` legend cards/per-card close button, `clear_all`; series state lives in `app.rs` `plot_window` | Launched 019 + `tiny_map.nc` together; added station `waterlevel @ sagarhooghli` + right-click grid `mesh2d_s1 · face #2`; popup `2 series`, both legend cards, cyan+orange lines; hover tooltip below plot listed timestamp + both: `waterlevel @ sagarhooghli: 0.0484 m` and `mesh2d_s1 · face #2: 1.0000 m`. Clicking first legend `×` left `1 series` (`mesh2d_s1 · face #2`); `Clear all` → `0 series` + `No time series yet`; close X + toolbar reopen retained cleared empty state. |
+| Maximize/Restore size/position/series; default ~820×560 stable; themes; markers behind popup | implemented + interactive QA | `plot_window.rs` `default_outer`, `maximized`, `pending_restore`; regression test | Default popup outer ~820×560 centered (title background bbox `x=551..1368`, `y=261..302`), stayed unchanged across hover/repaint with empty state and with 2 series (width stable after width-spacing fix). `Maximize` filled content area (title bbox `11..1908, 11..52`, button `Restore`) preserving 2 series + Normalize; `Restore` returned exactly to `551..1368, 261..302` with series/Normalize preserved. Close X works. Dark and light themes verified legible (light bg `247,249,251`, dark `22,28,36`); maximized popup had no station marker labels painting over it; normal popup also hides markers under its opaque body. |
+| Toolbar 1280/1536 logical + map click/face selection/Station tab regression | implemented + interactive QA | `panels.rs` toolbar layout; `app.rs` canvas hit-testing/Station tab | Nested output resized to 1280×800 and 1536×864; top toolbar showed File/View, Layers, Inspector, line-chart Plot button and right-side Quality/Theme/Info/Help without clipping. Map hover/click face selection, Statistics point card, right-click menu, and Station marker click/Station tab all still worked. |
+| Screenshot | completed (final release) | `docs/screenshots/comparison-plot.png` | 1920×1080: 019 `FlowFM_his.nc`, Station tab `sagarhooghli`, comparison popup centered ~820×560 with `2 series`, `Normalize (0–1)` checked, cyan `waterlevel @ sagarhooghli` + orange `velocity_magnitude @ sagarhooghli` lines, both legend cards/stats visible, no toasts/tooltips/hover/other windows. SHA-256 `94b67566568e6ae494bc5ff2c9a23d09f1451c4165978d537ccee84eca203cc4`. |
+
+**QA-found bugs (all fixed by t1z before final release 19:28, then re-verified):**
+1. **Window grew vertically every frame** (empty and non-empty) from double-counting
+   `ui.set_min_size(inner_h)` + allocating `inner_h`; first subtraction fix still grew
+   +24px/frame; replaced with `ui.available_size()` after header/separator + regression test.
+2. **Window grew horizontally during repaints when a series was loaded** after the
+   `available_size()` change (plot/legend row exceeded available width by ~10px/frame);
+   fixed by reserving 40px for separator+spacing; width test asserts 820 across 8 frames.
+3. **Restore jumped to top-left (20,20)** instead of saved centered position because the
+   first un-maximized frame constrained with the maximized size; fixed with
+   `.constrain(false)` on restore + exact position/size test.
+- Minor accepted nuance: if `Normalize (0–1)` was checked, `Clear all` returns to the empty
+  state but leaves the checked Normalize checkbox visible until unchecked/restart (series are
+  cleared; close/reopen still retains the cleared empty state).
+
+**Known accepted limits:** comparison state is session-memory only (not persisted in
+workspaces/app restart), snapshots not cropped by Station range filter or updated by playback,
+no CSV/plot export, static variables have no Add, grid-cell add requires the active
+time-varying map layer (edge time layers cannot add from a clicked cell).
+
 ## Bottom line
 
 All Phase 1 shortcuts listed in the audit prompt are present in code (`F1`, `?`, `F3`, `Tab`,
@@ -145,3 +188,7 @@ reduced-motion handling, edge-color picker. Several visual/interaction items sti
 Phase 2c station history explorer (`*_his.nc`) and unload-file were interactively
 verified on 2026-12-28 (see addendum above); one QA-found issue (overlapping plot x-axis
 endpoint labels) was fixed by t1z before final screenshot recapture.
+
+Phase 2d multi-series comparison plot was interactively verified on 2026-12-28 (final release
+19:28); three QA-found popup sizing/restore issues were fixed by t1z with regression tests and
+re-verified before capturing `docs/screenshots/comparison-plot.png`.

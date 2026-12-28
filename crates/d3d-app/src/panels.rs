@@ -10,6 +10,7 @@ use eframe::egui::{
 
 use crate::icons::{Icon, close_button, icon_button, small_icon_button};
 use crate::layout::{LeftTab, RightTab, SecondaryCrsReadout, UiLayoutState};
+use crate::plot_window::GridSeriesRequest;
 use crate::series::{PointSeries, show_point_series_card};
 use crate::station_ui::{StationUiState, show_station_panel};
 use crate::theme::{Palette, ThemeMode, UiScale, spacing};
@@ -80,6 +81,11 @@ pub enum ShellAction {
         var_name: String,
     },
     ClearStationSelection,
+    AddStationSeriesToPlot,
+    // Phase 2d: multi-series comparison plot window
+    TogglePlotWindow,
+    AddPointSeriesToPlot,
+    AddGridSeriesToPlot(GridSeriesRequest),
     AddDerivedLayer {
         source_key: String,
         scalar: String,
@@ -156,6 +162,7 @@ fn theme_icon(mode: ThemeMode) -> Icon {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show_toolbar(
     ui: &mut egui::Ui,
     palette: Palette,
@@ -163,6 +170,8 @@ pub fn show_toolbar(
     zoom_box_mode: bool,
     can_undo: bool,
     can_redo: bool,
+    plot_open: bool,
+    plot_count: usize,
     actions: &mut Vec<ShellAction>,
 ) {
     let frame = Frame::NONE
@@ -343,6 +352,25 @@ pub fn show_toolbar(
                 .clicked()
                 {
                     actions.push(ShellAction::ToggleRight);
+                }
+                ui.separator();
+                if icon_button(
+                    ui,
+                    Icon::Plot,
+                    plot_open,
+                    &format!("Time-series comparison plot ({plot_count} series)"),
+                )
+                .clicked()
+                {
+                    actions.push(ShellAction::TogglePlotWindow);
+                }
+                if plot_count > 0 {
+                    ui.label(
+                        RichText::new(plot_count.to_string())
+                            .monospace()
+                            .size(10.5)
+                            .color(palette.accent_primary),
+                    );
                 }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1374,6 +1402,7 @@ pub fn show_right_panel(
                             point_series,
                             current_time_idx,
                             n_time_steps,
+                            actions,
                         );
                     });
                 }

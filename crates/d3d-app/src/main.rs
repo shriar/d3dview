@@ -9,6 +9,7 @@ mod icons;
 mod layout;
 mod mdu;
 mod panels;
+mod plot_window;
 mod series;
 mod station_ui;
 mod theme;

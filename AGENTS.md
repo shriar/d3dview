@@ -2,7 +2,7 @@
 
 This project ships two binaries with one shared engine (`d3d-core` + `d3d-render`):
 
-- `d3dview` — GUI (eframe/egui + wgpu; fixed collapsible panels, Phase 2 playback/export)
+- `d3dview` — GUI (eframe/egui + wgpu; fixed collapsible panels, Phase 2 playback/export/station explorer/comparison plot)
 - `d3d-cli` — headless CLI for agents, CI and scripting (zero GUI dependencies)
 
 No display is needed for `d3d-cli`. Use `--backend cpu` when no hardware GPU is available
@@ -84,6 +84,36 @@ d3d-cli --json batch script.json      # or: cat script.json | d3d-cli --json bat
 `.mdu` files and model folders are resolved by the GUI (`File → Open model folder… (.mdu)` /
 opening a `.mdu` / dropping a folder), not by `d3d-cli`; for the CLI pass the `*_net.nc` /
 `*_map.nc` and overlays/workspace directly.
+
+## GUI comparison plot (Phase 2d, `d3dview` only)
+
+- Toolbar line-chart **Plot** button toggles the `Time-series comparison` pop-up; its active
+  highlight shows open state and the count badge shows the number of series. With zero series
+  it opens a centered empty-state card with instructions.
+- Entry points: **Station** tab `+ Add to comparison plot` (station or model-wide series only;
+  static `bedlevel`-style variables show value only, no Add); **Statistics** point-series card
+  `+ Add to comparison plot` (after left-clicking a grid cell); right-click a grid cell on the
+  **active time-varying map layer** → `Add to plot: <var> · face/node #N` (menu also has
+  `Cancel`; hover-pick tooltip is suppressed while the menu is open). Right-click when the
+  active time layer is a different source shows a hint instead of adding; edge time layers
+  cannot be added from a clicked cell.
+- Adding auto-opens the window. Series get palette colors (slot 0 cyan, 1 orange, …) and
+  legend cards with label/subtitle/min/max/mean/finite/total/last + per-card `×` remove;
+  duplicate IDs (same station/var, same global var, same grid face/node/var) show
+  `<label> is already in the comparison plot` and are not added. With ≥2 series (or Normalize
+  enabled) `Normalize (0–1)` scales each series independently for mixed units. Hover shows a
+  crosshair and tooltip (timestamp + nearest values in original units); `Clear all` returns to
+  the empty state; title-bar `×` hides the pop-up but retains series in session memory.
+- Default pop-up is a stable centered resizable ~820×560 logical window (height/width fixed
+  across repaints); `Maximize` fills the app content area and becomes `Restore`, which returns
+  to the exact prior size/position; both preserve series/normalization. Station markers and
+  labels remain behind the opaque pop-up (never paint over it).
+- Limits: comparison state is in-memory only (not saved in workspaces or across app
+  restarts), series are snapshots of the full series at add time (not cropped by the Station
+  time-range filter and not live-updated by playback), static variables cannot be added, and
+  there is no plot/CSV export. Clear all clears series but leaves a checked `Normalize` box
+  visible until unchecked or restart if it was enabled. Fixture QA: `tiny_map.nc` 10 steps /
+  4 faces face/node `mesh2d_s1`; real 019 `FlowFM_his.nc` station/model-wide series.
 
 ## Contract every agent can rely on
 

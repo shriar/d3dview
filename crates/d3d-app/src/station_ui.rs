@@ -491,6 +491,13 @@ pub fn show_station_panel(
         );
         return;
     }
+    if ui
+        .small_button("+ Add to comparison plot")
+        .on_hover_text("Add this station/model-wide time series to the comparison plot window")
+        .clicked()
+    {
+        actions.push(ShellAction::AddStationSeriesToPlot);
+    }
     series.clamp_range();
     let n = series.values.len();
     let (a, b) = series.filtered();

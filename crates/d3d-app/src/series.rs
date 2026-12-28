@@ -3,6 +3,7 @@
 
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Stroke, Vec2};
 
+use crate::panels::ShellAction;
 use crate::theme::Palette;
 
 #[derive(Debug, Clone)]
@@ -24,6 +25,7 @@ pub fn show_point_series_card(
     series: Option<&PointSeries>,
     current_idx: usize,
     n_steps: usize,
+    actions: &mut Vec<ShellAction>,
 ) {
     ui.separator();
     ui.label(
@@ -92,6 +94,13 @@ pub fn show_point_series_card(
             .size(11.0)
             .color(palette.accent_primary),
     );
+    if ui
+        .small_button("+ Add to comparison plot")
+        .on_hover_text("Add this grid time series to the multi-series comparison plot window")
+        .clicked()
+    {
+        actions.push(ShellAction::AddPointSeriesToPlot);
+    }
 
     let desired = Vec2::new(ui.available_width().max(120.0), 96.0);
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());

@@ -33,6 +33,15 @@ Goal: a first-time user can complete a scripted Delft3D grid-viewer session with
 | 10 | Remove a file from the app (group `✕` or right-click → Remove file from app) | All layers/GPU cache/markers for that file disappear, other files/layers intact, file still exists with same SHA-256 and toast says disk untouched; last file shows Welcome; per-layer Remove still undoable; Ctrl+Z cannot restore an unloaded file (reopen from disk/Recents) |
 | 11 | Save/reopen a workspace containing a `stations` layer; use `d3d-cli stations`/`series` | Workspace reopens with station markers/click working; `stations` metadata and `series` station/static/global/time-range responses match schema; invalid args/files return documented non-zero JSON errors |
 
+### Phase 2d addendum — multi-series comparison plot (task137)
+
+| # | Task | Pass criterion |
+|---|---|---|
+| 12 | Open 019 `FlowFM_his.nc`, select `sagarhooghli`, add `waterlevel` and `velocity_magnitude` to the comparison plot | Toolbar Plot button opens empty state then shows count badge; Add auto-opens centered ~820×560 popup; 1 cyan line + legend card stats; second series orange, 2 legend cards, `Normalize (0–1)` appears/works; hover crosshair + tooltip; duplicate Add shows `already in comparison plot` toast without adding |
+| 13 | Static/global station variables; grid map right-click + point card | Static `bedlevel` shows `-6.8250 m` with no Add; model-wide `water_balance_Gravitational_Input` adds; `tiny_map.nc` right-click cell shows `Add to plot: mesh2d_s1 · face #N` + `Cancel`, hover tooltip suppressed while menu open; Add fetches series; different face adds second; duplicate face/point-card add does not duplicate |
+| 14 | Mixed station + grid comparison, remove one, Clear all, close/reopen | Legend lists both entries/colors/stats; hover tooltip lists both values in original units; legend `×` removes one; `Clear all` shows empty state; close/reopen retains cleared state |
+| 15 | Maximize/Restore/close/themes; toolbar widths; screenshot | Default popup stable ~820×560 centered through hover/repaints; Maximize fills content area (`Restore`), Restore returns exact size/position with series preserved; close X hides/reopens; dark/light legible; markers never paint over popup; toolbar not clipped at 1280×800 or 1536×864; `docs/screenshots/comparison-plot.png` clean |
+
 ## Recorded agent walkthrough (2026-12-28)
 
 Automated/agent-executed checks (a human first-time run on a clean profile is still recommended):
@@ -89,6 +98,55 @@ Automated/agent-executed checks (a human first-time run on a clean profile is st
     `docs/screenshots/station-series.png` (1920×1080) captured after relaunching the rebuilt
     binary with 019 map markers, Station tab filtered variable list, `waterlevel` plot/stats
     and active `First half` range filter; no toasts/tooltips/overlays.
+- Phase 2d multi-series comparison plot (task137, final release `d3dview` 19:28 build,
+  isolated headless Wayland compositor 1920×1080 at scale 1/ppp 1.00, fresh XDG profile,
+  synthetic pointer/keyboard + screenshots/OCR):
+  - Toolbar line-chart Plot button at (381,18) (active highlight + series count badge; tooltip
+    `Time-series comparison plot (N series)`) opens centered empty state with all three
+    entry-point instructions; title-bar X at (1349,282) closes and toolbar reopens.
+  - 019 `FlowFM_his.nc`: clicked `sagarhooghli` marker (753,209), filtered/selected
+    `waterlevel`, clicked `+ Add to comparison plot` → auto-opened centered ~820×560 popup
+    (title background `x551..1368, y261..302`, stable across hover/repaint), 1 cyan line,
+    legend `waterlevel @ sagarhooghli` / `FlowFM_his.nc · sagarhooghli` / `min 0.0000 · max
+    0.0484 · mean 0.0245 m` / `finite 12/12 · last 0.0484`. Hover crosshair + tooltip showed
+    timestamp/value (e.g. `waterlevel @ sagarhooghli: 0.0052 m`). Added
+    `velocity_magnitude @ sagarhooghli` → 2 lines cyan+orange, legend card (`min 0.0000 · max
+    0.0271 · mean 0.0202 m s-1`, `finite 12/12 · last 0.0242`), `Normalize (0–1)` checkbox
+    appeared; checking it rescaled y-axis `0.0000–1.0000`. Duplicate Add showed
+    `velocity_magnitude @ sagarhooghli is already in the comparison plot`; count stayed 2.
+  - Static `bedlevel` at sagarhooghli showed `-6.8250 m` + `Static value at this station (no
+    time dimension).` and no Add button; model-wide `water_balance_Gravitational_Input` added
+    as `... · model-wide` (12/12 finite).
+  - `tiny_map.nc` (4 faces, 10 steps, `mesh2d_s1`): right-click face at (756,323) showed
+    `Add to plot: mesh2d_s1 · face #2` + `Cancel`; hover held stationary over cell with menu
+    open produced no pick tooltip (normal hover after Cancel showed `tiny_map.nc — mesh2d_s1`
+    / `Face #2`); Cancel closed menu. Right-click face #3 at (1144,323) added via async fetch
+    (fresh palette slot 0 cyan; second series orange), legend `mesh2d_s1 · face #3` /
+    `tiny_map.nc · 90.1500°E, 22.1500°N` / `min 0.368 · max 1.774 m` / `finite 10/10 · last
+    1.7000`. Left-click face #3 → Statistics **Point time series** card; its Add shared the
+    same grid ID (duplicate toast when already present; added after Clear all).
+  - Mixed 019 + `tiny_map.nc`: added station `waterlevel @ sagarhooghli` + grid
+    `mesh2d_s1 · face #2`; 2 series/legend cards cyan+orange; hover tooltip listed timestamp
+    + both values (`waterlevel @ sagarhooghli: 0.0484 m`, `mesh2d_s1 · face #2: 1.0000 m`).
+    Legend X removed waterlevel (`1 series`); `Clear all` → `0 series` + `No time series yet`;
+    close X + toolbar reopen retained cleared state.
+  - Maximize/Restore/close: Maximize filled content area (title bbox `11..1908, 11..52`,
+    button `Restore`) preserving 2 series + Normalize; Restore returned exactly to
+    `551..1368, 261..302` preserving series/Normalize; close X works. Dark/light themes
+    verified legible (`247,249,251` light bg vs `22,28,36` dark); maximized popup had no
+    station labels over it. Toolbar visible/unclipped at 1280×800 and 1536×864; map
+    click/face selection/Station tab regression passed.
+  - Unit test: `cargo test -p d3d-app --bin d3dview plot_window` → 4 passed including
+    `window_height_stays_stable_across_frames` (height/width/max/restore assertions).
+  - QA bugs found and fixed by t1z before final release (all re-verified): vertical window
+    growth (~28px/frame, first subtraction insufficient) → `ui.available_size()` fix; width
+    growth when series plotted → reserve 40px separator/spacing; Restore to top-left (20,20)
+    → `.constrain(false)` on restore frame. Minor accepted nuance: Clear all leaves a checked
+    `Normalize (0–1)` visible if it was enabled.
+  - Screenshot `docs/screenshots/comparison-plot.png` (1920×1080): 019, Station tab
+    `sagarhooghli`, centered ~820×560 popup, `2 series`, Normalize checked, cyan `waterlevel`
+    + orange `velocity_magnitude` lines, both legend cards/stats, no toasts/tooltips/hover.
+    SHA-256 `94b67566568e6ae494bc5ff2c9a23d09f1451c4165978d537ccee84eca203cc4`.
 - Findings/fixes during M4–M6: negative `--range-min/-30` clap parsing; batch render `input`/`file`;
   CLI-created workspace default view now auto-fits instead of showing origin; status-bar overlap on
   narrow/tiled windows; unstyled workspace layers opacity=0.05 default; `.pli` huge-count overflow
@@ -117,4 +175,9 @@ Automated/agent-executed checks (a human first-time run on a clean profile is st
   stations`/`series`/`times` handle metadata/series, but 2D rendering/playback/animation
   remain unsupported (`render`/`animate` exit `3`). Station names are hidden above 40
   stations. Unloading a file clears undo/redo by design — reopen it from disk/Recents.
+- Comparison plot state is in-memory only (not saved in workspaces or across app restarts),
+  snapshots are not cropped by the Station range filter or updated by playback, static station
+  variables have no Add, grid-cell add requires the active time-varying map layer (edge time
+  layers cannot add from a clicked cell), and no CSV/plot export exists. Clear all keeps a
+  checked Normalize checkbox visible if it was enabled.
 - Windows port deferred (`task122`); Linux-only acceptance for v0.1.0.

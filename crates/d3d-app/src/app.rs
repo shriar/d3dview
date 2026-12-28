@@ -51,6 +51,9 @@ use crate::panels::{
     show_perf_hud, show_right_panel, show_shortcut_sheet, show_status_bar, show_toasts,
     show_toolbar,
 };
+use crate::plot_window::{
+    AddSeriesResult, ComparisonPlotState, GridSeriesRequest, show_comparison_window,
+};
 use crate::series::PointSeries;
 use crate::station_ui::{StationSeriesKind, StationSeriesState, StationUiState};
 use crate::theme::{Palette, apply_theme, install_fonts};
@@ -101,6 +104,19 @@ struct SeriesReady {
     var_name: String,
     entity_id: usize,
     result: Result<Vec<f64>, String>,
+}
+
+struct PlotSeriesReady {
+    request: GridSeriesRequest,
+    result: Result<Vec<f64>, String>,
+}
+
+struct GridContextMenuState {
+    screen_pos: egui::Pos2,
+    request: Option<GridSeriesRequest>,
+    button_label: Option<String>,
+    note: Option<String>,
+    just_opened: bool,
 }
 
 struct StationSeriesReady {
@@ -341,6 +357,10 @@ pub struct D3dApp {
     station_tx: mpsc::Sender<StationSeriesReady>,
     station_rx: Receiver<StationSeriesReady>,
     station_ui: StationUiState,
+    plot_window: ComparisonPlotState,
+    plot_series_tx: mpsc::Sender<PlotSeriesReady>,
+    plot_series_rx: Receiver<PlotSeriesReady>,
+    grid_menu: Option<GridContextMenuState>,
     point_series: Option<PointSeries>,
     export_dialog: ExportDialogState,
     ffmpeg_probe_rx: Option<Receiver<bool>>,
@@ -397,6 +417,7 @@ impl D3dApp {
         let (range_tx, range_rx) = mpsc::channel();
         let (series_tx, series_rx) = mpsc::channel();
         let (station_tx, station_rx) = mpsc::channel();
+        let (plot_series_tx, plot_series_rx) = mpsc::channel();
 
         let mut app = Self {
             report,
@@ -466,6 +487,10 @@ impl D3dApp {
             station_tx,
             station_rx,
             station_ui: StationUiState::default(),
+            plot_window: ComparisonPlotState::default(),
+            plot_series_tx,
+            plot_series_rx,
+            grid_menu: None,
             point_series: None,
             export_dialog: ExportDialogState::default(),
             ffmpeg_probe_rx: None,
@@ -2023,6 +2048,13 @@ impl D3dApp {
                     self.station_ui.clear();
                     self.needs_render = true;
                 }
+                ShellAction::TogglePlotWindow => {
+                    self.plot_window.open = !self.plot_window.open;
+                    ctx.request_repaint();
+                }
+                ShellAction::AddStationSeriesToPlot => self.add_station_series_to_plot(),
+                ShellAction::AddPointSeriesToPlot => self.add_point_series_to_plot(),
+                ShellAction::AddGridSeriesToPlot(req) => self.spawn_add_grid_series(req),
                 ShellAction::AddDerivedLayer { source_key, scalar } => {
                     if self.ws.add_derived_layer(&source_key, &scalar).is_some() {
                         self.sync_layer_scalars(&source_key);
@@ -2407,7 +2439,7 @@ impl D3dApp {
         }
     }
 
-    fn paint_station_markers(&self, ctx: &egui::Context, canvas_rect: egui::Rect, ppp: f32) {
+    fn paint_station_markers(&self, painter: &egui::Painter, canvas_rect: egui::Rect, ppp: f32) {
         let has_station_layer = self
             .ws
             .workspace
@@ -2418,12 +2450,7 @@ impl D3dApp {
             return;
         }
         let (vw, vh) = self.last_canvas_px;
-        let painter = ctx
-            .layer_painter(egui::LayerId::new(
-                egui::Order::Foreground,
-                egui::Id::unique("station_markers"),
-            ))
-            .with_clip_rect(canvas_rect);
+        let painter = painter.with_clip_rect(canvas_rect);
         let selected = self
             .station_ui
             .selected
@@ -2581,6 +2608,273 @@ impl D3dApp {
         });
     }
 
+    fn open_grid_context_menu(&mut self, screen_pos: egui::Pos2, sel: &SelectedFace) {
+        let mut request: Option<GridSeriesRequest> = None;
+        let mut button_label: Option<String> = None;
+        let mut note: Option<String> = None;
+        if let Some((t_src, var_name, _axis, loc, _units)) = self.active_time_context() {
+            if t_src == sel.source_key {
+                if let Some(src) = self.ws.sources.get(&sel.source_key)
+                    && let SourceData::Mesh { mesh, .. } = &src.data
+                {
+                    let face_id = sel.face_id as usize;
+                    if face_id < mesh.face_count() {
+                        let entity = match loc {
+                            ScalarLocation::Face => Some((face_id, "face")),
+                            ScalarLocation::Node => mesh
+                                .face(face_id)
+                                .first()
+                                .copied()
+                                .map(|nid| (nid as usize, "node")),
+                            ScalarLocation::Edge => None,
+                        };
+                        if let Some((entity_id, loc_label)) = entity {
+                            let c = mesh.face_centroid(face_id);
+                            let coords_label = if mesh.crs.is_geographic() {
+                                format!("{:.4}°E, {:.4}°N", c[0], c[1])
+                            } else {
+                                format!("{:.1}, {:.1}", c[0], c[1])
+                            };
+                            button_label = Some(format!(
+                                "Add to plot: {var_name} · {loc_label} #{entity_id}"
+                            ));
+                            request = Some(GridSeriesRequest {
+                                source_key: sel.source_key.clone(),
+                                var_name,
+                                entity_id,
+                                location_label: loc_label.into(),
+                                coords_label,
+                            });
+                        } else {
+                            note = Some(
+                                "Edge time series cannot be added from a clicked cell.".into(),
+                            );
+                        }
+                    }
+                }
+            } else {
+                let active_name = self
+                    .ws
+                    .sources
+                    .get(&t_src)
+                    .map(|s| s.display_name.clone())
+                    .unwrap_or_else(|| t_src.clone());
+                note = Some(format!(
+                    "Click a cell on the active time-varying layer ({active_name}) to add its series."
+                ));
+            }
+        } else {
+            note = Some(
+                "Open or select a time-varying *_map.nc layer to add grid-cell series.".into(),
+            );
+        }
+        self.hover_pick = None;
+        self.grid_menu = Some(GridContextMenuState {
+            screen_pos,
+            request,
+            button_label,
+            note,
+            just_opened: true,
+        });
+    }
+
+    fn show_grid_context_menu(
+        &mut self,
+        ctx: &egui::Context,
+        palette: Palette,
+        actions: &mut Vec<ShellAction>,
+    ) {
+        let Some((pos, request, button_label, note)) = self.grid_menu.as_ref().map(|m| {
+            (
+                m.screen_pos,
+                m.request.clone(),
+                m.button_label.clone(),
+                m.note.clone(),
+            )
+        }) else {
+            return;
+        };
+        let mut close = false;
+        let area_resp = egui::Area::new(egui::Id::unique("grid_context_menu"))
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(palette.bg_elevated)
+                    .stroke(egui::Stroke::new(1.0, palette.border_strong))
+                    .corner_radius(egui::CornerRadius::same(5))
+                    .inner_margin(egui::Margin::same(5))
+                    .show(ui, |ui| {
+                        ui.set_min_width(230.0);
+                        if let (Some(req), Some(label)) = (request, button_label)
+                            && ui.button(label).clicked()
+                        {
+                            actions.push(ShellAction::AddGridSeriesToPlot(req));
+                            close = true;
+                        }
+                        if let Some(note) = note {
+                            ui.label(
+                                egui::RichText::new(note)
+                                    .size(11.0)
+                                    .color(palette.text_secondary),
+                            );
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+            });
+        let just_opened = self.grid_menu.as_ref().is_some_and(|m| m.just_opened);
+        if let Some(m) = self.grid_menu.as_mut() {
+            m.just_opened = false;
+        }
+        let clicked_outside = !just_opened
+            && ctx.input(|i| i.pointer.primary_pressed() || i.pointer.secondary_pressed())
+            && ctx
+                .input(|i| i.pointer.interact_pos())
+                .is_some_and(|p| !area_resp.response.rect.contains(p));
+        if close || clicked_outside {
+            self.grid_menu = None;
+        }
+    }
+
+    fn add_comparison_series(
+        &mut self,
+        id: String,
+        label: String,
+        subtitle: String,
+        units: String,
+        mut axis: d3d_core::time::TimeAxis,
+        mut values: Vec<f64>,
+    ) {
+        let n = values.len().min(axis.values_secs.len());
+        if n == 0 {
+            self.toasts.push(
+                LogLevel::Warn,
+                "Cannot add an empty time series to the comparison plot.",
+                None,
+            );
+            return;
+        }
+        axis.values_secs.truncate(n);
+        values.truncate(n);
+        let duplicate = matches!(
+            self.plot_window
+                .add(id, label.clone(), subtitle, units, axis, values),
+            AddSeriesResult::Duplicate
+        );
+        let msg = if duplicate {
+            format!("{label} is already in the comparison plot")
+        } else {
+            format!("Added {label} to comparison plot")
+        };
+        if duplicate {
+            self.toasts.push(LogLevel::Info, msg, None);
+        } else {
+            self.log.push(LogLevel::Info, msg.clone());
+            self.toasts.push(LogLevel::Info, msg, None);
+        }
+    }
+
+    fn add_station_series_to_plot(&mut self) {
+        let Some(selected) = self.station_ui.selected.as_ref() else {
+            return;
+        };
+        let Some(series) = self.station_ui.series.as_ref() else {
+            return;
+        };
+        if series.kind == StationSeriesKind::Static
+            || series.loading
+            || series.error.is_some()
+            || series.values.is_empty()
+        {
+            return;
+        }
+        let Some(axis) = series.axis.clone() else {
+            return;
+        };
+        let display_name = self
+            .ws
+            .sources
+            .get(&series.source_key)
+            .map(|s| s.display_name.clone())
+            .unwrap_or_else(|| "station history".into());
+        let station_name = selected
+            .summary
+            .stations
+            .get(selected.station_index)
+            .map(|st| st.name.clone())
+            .unwrap_or_else(|| format!("station {}", selected.station_index));
+        let (id, label, subtitle) = if series.kind == StationSeriesKind::Global {
+            (
+                format!("station:{}:{}", series.source_key, series.var_name),
+                format!("{} · model-wide", series.var_name),
+                display_name,
+            )
+        } else {
+            (
+                format!(
+                    "station:{}:{}:{}",
+                    series.source_key, series.station_index, series.var_name
+                ),
+                format!("{} @ {}", series.var_name, station_name),
+                format!("{display_name} · {station_name}"),
+            )
+        };
+        let units = series.units.clone();
+        let values = series.values.clone();
+        self.add_comparison_series(id, label, subtitle, units, axis, values);
+    }
+
+    fn add_point_series_to_plot(&mut self) {
+        let Some(ps) = self.point_series.as_ref() else {
+            return;
+        };
+        if ps.loading || ps.error.is_some() || ps.values.is_empty() {
+            return;
+        }
+        let Some((axis, display_name)) = self.ws.sources.get(&ps.source_key).and_then(|src| {
+            let SourceData::Mesh { map_summary, .. } = &src.data else {
+                return None;
+            };
+            let axis = map_summary.as_ref().as_ref()?.time.clone()?;
+            Some((axis, src.display_name.clone()))
+        }) else {
+            return;
+        };
+        let id = format!("grid:{}:{}:{}", ps.source_key, ps.var_name, ps.entity_id);
+        let label = format!("{} · {} #{}", ps.var_name, ps.location_label, ps.entity_id);
+        let subtitle = format!("{display_name} · {}", ps.coords_label);
+        let units = ps.units.clone();
+        let values = ps.values.clone();
+        self.add_comparison_series(id, label, subtitle, units, axis, values);
+    }
+
+    fn spawn_add_grid_series(&mut self, req: GridSeriesRequest) {
+        let Some(path) = self
+            .ws
+            .sources
+            .get(&req.source_key)
+            .map(|src| src.path.clone())
+        else {
+            self.toasts.push(
+                LogLevel::Warn,
+                "Cannot add grid series: source file is no longer loaded.",
+                None,
+            );
+            return;
+        };
+        let tx = self.plot_series_tx.clone();
+        let vn = req.var_name.clone();
+        std::thread::spawn(move || {
+            let result = read_map_var_series(&path, &vn, req.entity_id).map_err(|e| e.to_string());
+            let _ = tx.send(PlotSeriesReady {
+                request: req,
+                result,
+            });
+        });
+    }
+
     fn handle_canvas_input(
         &mut self,
         ctx: &egui::Context,
@@ -2701,6 +2995,16 @@ impl D3dApp {
                 self.playback.has_focus = true;
                 self.spawn_point_series_for_face(&s_key, s_face);
                 self.needs_render = true;
+            }
+        }
+        // Right-click on a map cell: context menu with "Add to plot" for time-varying grids.
+        if resp.secondary_clicked()
+            && let Some(pos) = resp.interact_pointer_pos()
+        {
+            let lx = ((pos.x - canvas_rect.left()) * ppp).round().max(0.0) as u32;
+            let ly = ((pos.y - canvas_rect.top()) * ppp).round().max(0.0) as u32;
+            if let Some((_tip, sel)) = self.pick_at(lx, ly, vw as u32, vh as u32, pos) {
+                self.open_grid_context_menu(pos, &sel);
             }
         }
 
@@ -2878,6 +3182,10 @@ impl D3dApp {
     }
 
     fn poll_async_hover_pick(&mut self, ctx: &egui::Context) {
+        if self.grid_menu.is_some() {
+            self.hover_pick = None;
+            return;
+        }
         // Scripted benchmarks own the picking ring (tick_bench submits/polls its own picks).
         if self.bench.is_some() {
             return;
@@ -3118,6 +3426,8 @@ impl eframe::App for D3dApp {
                     actions.push(ShellAction::ToggleHelp);
                 } else if self.colorbar_edit_open {
                     self.colorbar_edit_open = false;
+                } else if self.grid_menu.is_some() {
+                    self.grid_menu = None;
                 } else if self.zoom_box_mode {
                     actions.push(ShellAction::ZoomBoxToggle);
                 } else if self.selected_face.is_some() {
@@ -3203,6 +3513,8 @@ impl eframe::App for D3dApp {
                 self.zoom_box_mode,
                 self.ws.can_undo(),
                 self.ws.can_redo(),
+                self.plot_window.open,
+                self.plot_window.series.len(),
                 &mut actions,
             );
             if self.layout.show_left {
@@ -3332,6 +3644,7 @@ impl eframe::App for D3dApp {
                         .fit_to_exact_size(avail)
                         .sense(egui::Sense::click_and_drag()),
                 );
+                self.paint_station_markers(ui.painter(), canvas_rect, ppp);
                 canvas_resp = Some(img);
             });
 
@@ -3368,7 +3681,6 @@ impl eframe::App for D3dApp {
             }
         }
 
-        self.paint_station_markers(&ctx, canvas_rect, ppp);
         if let Some(resp) = &canvas_resp {
             self.handle_canvas_input(&ctx, canvas_rect, resp, ppp, palette);
         }
@@ -3539,7 +3851,9 @@ impl eframe::App for D3dApp {
         }
 
         // Hover pick tooltip (300 ms delay).
-        if let Some(hp) = &self.hover_pick {
+        if self.grid_menu.is_none()
+            && let Some(hp) = &self.hover_pick
+        {
             let elapsed = hp.since.elapsed();
             if elapsed >= Duration::from_millis(300) {
                 egui::Area::new(egui::Id::unique("pick_tooltip"))
@@ -3652,7 +3966,9 @@ impl eframe::App for D3dApp {
             self.handle_export_action(exp_act, palette);
         }
 
+        self.show_grid_context_menu(&ctx, palette, &mut actions);
         self.handle_actions(&ctx, palette, quality, actions);
+        show_comparison_window(&ctx, palette, &mut self.plot_window);
         self.save_layout_if_dirty();
 
         // Scripted M5 benchmark / idle smoke drivers.
@@ -4134,6 +4450,46 @@ impl D3dApp {
                 layer.style.range_min = Some(rr.lo);
                 layer.style.range_max = Some(rr.hi);
                 self.needs_render = true;
+            }
+        }
+
+        while let Ok(ready) = self.plot_series_rx.try_recv() {
+            let req = ready.request;
+            match ready.result {
+                Ok(values) => {
+                    let meta = self.ws.sources.get(&req.source_key).and_then(|src| {
+                        let SourceData::Mesh { map_summary, .. } = &src.data else {
+                            return None;
+                        };
+                        let ms = map_summary.as_ref().as_ref()?;
+                        let axis = ms.time.clone()?;
+                        let units = ms
+                            .variable(&req.var_name)
+                            .map(|v| v.units.clone())
+                            .unwrap_or_default();
+                        Some((axis, units, src.display_name.clone()))
+                    });
+                    if let Some((axis, units, display_name)) = meta {
+                        let id =
+                            format!("grid:{}:{}:{}", req.source_key, req.var_name, req.entity_id);
+                        let label = format!(
+                            "{} · {} #{}",
+                            req.var_name, req.location_label, req.entity_id
+                        );
+                        let subtitle = format!("{display_name} · {}", req.coords_label);
+                        self.add_comparison_series(id, label, subtitle, units, axis, values);
+                    } else {
+                        self.toasts.push(
+                            LogLevel::Warn,
+                            "Cannot add grid series: source layer is no longer available.",
+                            None,
+                        );
+                    }
+                }
+                Err(e) => {
+                    self.toasts
+                        .push(LogLevel::Warn, format!("Cannot add grid series: {e}"), None)
+                }
             }
         }
 

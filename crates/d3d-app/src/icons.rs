@@ -11,6 +11,7 @@ pub enum Icon {
     ZoomTo,
     Layers,
     Inspector,
+    Plot,
     Back,
     Forward,
     ThemeDark,
@@ -90,6 +91,33 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
                 let y = c.y + (i as f32 - 1.0) * s * 0.52;
                 painter.line_segment([pos2(c.x - s * 0.8, y), pos2(c.x + s * 0.8, y)], thin);
                 painter.circle_filled(pos2(c.x + s * kx, y), s * 0.20, color);
+            }
+        }
+        Icon::Plot => {
+            // Line chart: L-shaped axes + polyline with markers
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.78, c.y - s * 0.72),
+                    pos2(c.x - s * 0.78, c.y + s * 0.72),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x - s * 0.78, c.y + s * 0.72),
+                    pos2(c.x + s * 0.82, c.y + s * 0.72),
+                ],
+                stroke,
+            );
+            let pts = [
+                pos2(c.x - s * 0.50, c.y + s * 0.34),
+                pos2(c.x - s * 0.14, c.y - s * 0.10),
+                pos2(c.x + s * 0.22, c.y + s * 0.12),
+                pos2(c.x + s * 0.68, c.y - s * 0.48),
+            ];
+            painter.add(egui::Shape::line(pts.to_vec(), thin));
+            for p in pts {
+                painter.circle_filled(p, s * 0.14, color);
             }
         }
         Icon::Back => {

@@ -70,7 +70,28 @@ output share the same renderer and overlay code.
 - **Point time series** — clicking a cell on an active time-varying map layer plots that
   variable's series for the clicked face/node in the right panel's Statistics tab (min/max,
   NaN/dry breaks, current playhead marker + value; for the active time-varying layer's scalar
-  variable).
+  variable). The card's `+ Add to comparison plot` button sends that grid series to the
+  multi-series comparison window.
+- **Multi-series comparison plot** — the toolbar line-chart **Plot** button (active highlight,
+  count badge when series are loaded) toggles a centered `Time-series comparison` pop-up
+  (~820×560 logical, resizable, dark/light themes). Add series from:
+  - **Station** tab `+ Add to comparison plot` (station or model-wide series; static values
+    show their value only and have no Add button);
+  - **Statistics** point-series card `+ Add to comparison plot` (left-clicked grid face/node);
+  - right-click a grid cell on the **active time-varying map layer** → `Add to plot:
+    <var> · face/node #N` (or `Cancel`; the hover-pick tooltip is suppressed while the menu
+    is open).
+
+  Each series gets a distinct color and a legend card (label, subtitle, min/max/mean,
+  finite/total, last) with a remove `×`; adding the same series again shows an `already in
+  comparison plot` toast and does not duplicate it. With ≥2 series a `Normalize (0–1)`
+  checkbox scales each series independently for mixed units. The plot has a hover crosshair
+  and tooltip (timestamp + nearest value per series with original units), `Clear all` (empty
+  state), and `Maximize`/`Restore` (fills the app content area / returns to the saved
+  size/position, preserving series); the title-bar `×` closes the pop-up while keeping series
+  in memory for the session. Comparison state is in-memory only (not saved to `.d3dv.json`)
+  and stores snapshots of the full series at add time (the Station tab time-range filter does
+  not crop a comparison series).
 - **Station history explorer (`*_his.nc`)** — opens D-Flow FM station/history output as cyan
   map markers with station names (names drawn when there are ≤40 stations); clicking a marker
   auto-switches the right panel to the **Station** tab with station counts, a variable filter,
@@ -102,6 +123,8 @@ output share the same renderer and overlay code.
 
 ![Station history explorer — 019 FlowFM_his.nc map markers, Station tab variable filter/list, waterlevel series plot and active First half time-range filter](docs/screenshots/station-series.png)
 
+![Multi-series comparison plot — waterlevel and velocity_magnitude at sagarhooghli, normalized 0–1 with legend cards and stats](docs/screenshots/comparison-plot.png)
+
 ## Binaries
 
 | Binary | Purpose |
@@ -115,7 +138,7 @@ output share the same renderer and overlay code.
 |---|---|
 | `crates/d3d-core` | GUI-free, wgpu-free: UGRID/PLI/`.ldb`/GeoJSON readers, CF time-axis parser, map/his metadata + time-slice/series readers, station/history metadata + station/static/model-wide series readers, canonical `Mesh`, CRS, basic CRS transforms (`EPSG:4326`/`3857`/UTM `326xx`/`327xx`), geodesic metrics (WGS84 via `geographiclib-rs`), Web Mercator helpers, derived scalars (node z / face area / edge length), animation encoder engine (ffmpeg MP4/WebM/GIF + PNG fallback), stats, CPU spatial query index, workspace types/ops, logging + crash hook, embedded Inter font |
 | `crates/d3d-render` | Window-free, egui-free wgpu renderer: sparse occupancy tiles + BVH, per-tile edge/node LOD, premultiplied preview raster, scalar LUT colormaps + stretch, vector overlay resources (lines/polygons/points), colorbar/overlay text with its own glyph layer, `RG32Uint` picking, f64 camera, quality governor, `render_layers_to_image` / `render_to_image` |
-| `crates/d3d-app` | GUI `d3dview`: theme/light+dark, persisted layout (`schema_version:1`), panels, welcome screen, toasts, shortcuts, perf HUD, workspace manager (including file unload), `.mdu`/model-folder loader, time bar/playback cache, point series card, station history explorer, animation export dialog/worker |
+| `crates/d3d-app` | GUI `d3dview`: theme/light+dark, persisted layout (`schema_version:1`), panels, welcome screen, toasts, shortcuts, perf HUD, workspace manager (including file unload), `.mdu`/model-folder loader, time bar/playback cache, point series card, station history explorer, multi-series comparison plot window, animation export dialog/worker |
 | `crates/d3d-cli` | Headless CLI `d3d-cli` (clap) |
 
 Dependency direction: `d3d-core` ← `d3d-render` ← `d3d-cli`; `d3d-app` = core + render + egui/eframe.
@@ -257,6 +280,15 @@ time-varying map layer and playback focus (canvas or time bar); `L` alone remain
   undo/redo history because snapshots may reference the unloaded source; `Ctrl+Z` cannot
   restore it — reopen the file from disk, Recents or drag-drop. Per-layer Remove stays
   undoable while the source remains loaded. Unload never modifies the file on disk.
+- Comparison plot limits: series/window state is session memory only (not persisted in
+  `.d3dv.json` or across app restarts; close/reopen within a session keeps the current series
+  or cleared state). Series are snapshots taken when added (not live-updated by playback or
+  the Station tab range filter). Grid-cell add via right-click requires the active
+  time-varying map layer; face/node variables use the clicked face's face or first node,
+  edge time layers cannot be added from a clicked cell, and clicking when another layer is
+  active shows a hint instead of adding. Static station variables have no Add button. If
+  `Normalize (0–1)` was checked, `Clear all` leaves the checkbox visible/checked in the empty
+  state until unchecked or the app restarts. There is no CSV/plot export.
 - Animation export formats MP4/WebM/GIF require `ffmpeg` with libx264/libvpx-vp9/gif; the GUI
   falls back to PNG sequence (CLI `animate` also falls back to PNG sequence with
   `used_fallback:true`). GeoJSON polygons render as outlines (not filled).
