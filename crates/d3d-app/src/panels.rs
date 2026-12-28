@@ -579,7 +579,7 @@ pub fn show_left_panel(
                                         });
                                     })
                                     .response;
-                                row.context_menu(|ui| {
+                                row.container_context_menu(|ui| {
                                     if ui.button("Zoom to layer").clicked() {
                                         actions.push(ShellAction::ZoomToLayer(lid.clone()));
                                         ui.close();
