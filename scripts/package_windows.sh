@@ -141,9 +141,9 @@ d3dview / d3d-cli for Windows x86_64
 Extract this entire folder and run:
 
   d3dview.exe                      GUI (double-click or run from a terminal)
-  d3dview.exe path\\to\\FlowFM_his.nc
+  d3dview.exe path\to\FlowFM_his.nc
   d3d-cli.exe --help              headless CLI (PowerShell/cmd)
-  d3d-cli.exe --json --no-timing inspect examples\\tiny_grid.nc
+  d3d-cli.exe --json --no-timing inspect examples\tiny_grid.nc
 
 Keep the bundled DLL files (netcdf.dll, hdf5.dll, ...) in the same folder as the exes.
 No separate NetCDF installation is required when using this zip.
@@ -154,7 +154,7 @@ Requirements:
   - d3d-cli.exe works without a display; for software rendering use `--backend cpu`
     with a Vulkan software driver (Mesa lavapipe / SwiftShader) if no GPU is present.
 
-Uninstall: simply delete this folder (user settings/logs live in %APPDATA%\\d3dview\\d3dview).
+Uninstall: simply delete this folder (user settings/logs live in %APPDATA%\d3dview\d3dview).
 Source, Linux packages and docs: https://github.com/shriar/d3dview
 EOT
 
