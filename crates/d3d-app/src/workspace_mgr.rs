@@ -327,10 +327,18 @@ impl WorkspaceState {
             let SourceData::Mesh { node_z_f32, .. } = &entry.data else {
                 return None;
             };
-            let range = node_z_f32.as_deref().map(|vals| {
-                precomputed_range.unwrap_or_else(|| smart_default_range(vals, Colormap::Bathymetry))
-            });
-            (entry.display_name.clone(), node_z_f32.is_some(), range)
+            let has_valid_z = node_z_f32
+                .as_deref()
+                .is_some_and(|vals| vals.iter().any(|v| v.is_finite()));
+            let range = if has_valid_z {
+                node_z_f32.as_deref().map(|vals| {
+                    precomputed_range
+                        .unwrap_or_else(|| smart_default_range(vals, Colormap::Bathymetry))
+                })
+            } else {
+                None
+            };
+            (entry.display_name.clone(), has_valid_z, range)
         };
         self.snapshot();
         let id = self.next_layer_id("mesh");
@@ -344,7 +352,7 @@ impl WorkspaceState {
                 Some(hi),
             )
         } else {
-            (None, format!("{display} — mesh"), String::new(), None, None)
+            (None, format!("{display} — grid"), String::new(), None, None)
         };
         let layer = LayerSpec {
             id: id.clone(),
@@ -382,6 +390,38 @@ impl WorkspaceState {
             style: StyleSpec {
                 opacity: 0.95,
                 edge_width: 1.5,
+                ..Default::default()
+            },
+            scalar: None,
+            time_axis: None,
+        };
+        let _ = self.workspace.add_layer(layer);
+        self.active_layer_id = Some(id.clone());
+        Some(id)
+    }
+
+    /// Adds a scalar-free grid geometry layer: `flat` (flat fill + edges), `edges` (grid lines
+    /// only) or `nodes` (mesh nodes). Lets users inspect the mesh itself, not only a scalar field.
+    pub fn add_grid_layer(&mut self, source_key: &str, mode: &str) -> Option<String> {
+        let display = self.sources.get(source_key)?.display_name.clone();
+        self.snapshot();
+        let id = self.next_layer_id("grid");
+        let (kind, label) = match mode {
+            "flat" => (LayerKind::MeshFill, "grid (flat fill + edges)"),
+            "edges" => (LayerKind::MeshEdges, "grid edges"),
+            "nodes" => (LayerKind::MeshNodes, "grid nodes"),
+            _ => return None,
+        };
+        let layer = LayerSpec {
+            id: id.clone(),
+            name: format!("{display} — {label}"),
+            source: source_key.to_string(),
+            kind,
+            visible: true,
+            style: StyleSpec {
+                opacity: 1.0,
+                edge_width: 1.0,
+                point_size: 3.0,
                 ..Default::default()
             },
             scalar: None,

@@ -71,6 +71,10 @@ pub enum ShellAction {
         source_key: String,
         scalar: String,
     },
+    AddGridLayer {
+        source_key: String,
+        mode: String,
+    },
     AddTimeLayer {
         source_key: String,
         var_name: String,
@@ -680,7 +684,26 @@ pub fn show_left_panel(
                                         .size(11.0)
                                         .color(palette.text_secondary),
                                 );
-                                if node_z_f32.is_some() {
+                                for (mode, label) in [
+                                    ("flat", "Grid (flat fill + edges)"),
+                                    ("edges", "Grid edges (lines)"),
+                                    ("nodes", "Grid nodes (points)"),
+                                ] {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new(label).size(12.0));
+                                        if ui.small_button("+ Add").clicked() {
+                                            actions.push(ShellAction::AddGridLayer {
+                                                source_key: key.clone(),
+                                                mode: mode.into(),
+                                            });
+                                        }
+                                    });
+                                }
+                                ui.separator();
+                                let has_valid_z = node_z_f32
+                                    .as_deref()
+                                    .is_some_and(|vals| vals.iter().any(|v| v.is_finite()));
+                                if has_valid_z {
                                     ui.horizontal(|ui| {
                                         ui.label(RichText::new("z (node, m)").size(12.0));
                                         if ui.small_button("+ Add").clicked() {

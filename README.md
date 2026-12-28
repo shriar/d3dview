@@ -25,7 +25,8 @@ output share the same renderer and overlay code.
 - **GIS layer workspace** — multi-file Open/drag-drop (`.nc`, `.pli`, `.d3dv.json`),
   file-grouped Layers tree (visibility, reorder via right-click Move up/Move down, duplicate,
   remove, **zoom to any layer** via row button / double-click / right-click / Inspector),
-  Variables browser (derived layers, hidden index/aux vars), Inspector bound to the active
+  Variables browser (derived layers, **grid layers** — flat fill+edges / edges / nodes — and
+  hidden index/aux vars), Inspector bound to the active
   layer, metadata-only undo/redo (`Ctrl+Z` / `Ctrl+Shift+Z`), single workspace CRS with
   built-in reprojection for EPSG:4326/3857/UTM grids and overlays (unsupported CRS pairs are
   refused clearly).

@@ -812,22 +812,37 @@ impl D3dApp {
                         .as_ref()
                         .map(|z| z.iter().map(|&v| v as f32).collect::<Vec<f32>>());
                     let t_tiles = Instant::now();
-                    let has_z = node_z_f32.is_some();
+                    let has_valid_z = node_z_f32
+                        .as_deref()
+                        .is_some_and(|vals| vals.iter().any(|v| v.is_finite()));
                     // Skip building the flat preview mip chain when pre-coloring immediately after.
-                    let mut cpu =
-                        d3d_render::build_tiles_with_options(&mesh, DEFAULT_TARGET_FACES, !has_z);
+                    let mut cpu = d3d_render::build_tiles_with_options(
+                        &mesh,
+                        DEFAULT_TARGET_FACES,
+                        !has_valid_z,
+                    );
                     let mut z_range: Option<(f64, f64)> = None;
-                    if let Some(vals) = &node_z_f32 {
-                        let (lo, hi) = smart_default_range(vals, Colormap::Bathymetry);
-                        z_range = Some((lo, hi));
+                    if has_valid_z {
+                        if let Some(vals) = &node_z_f32 {
+                            let (lo, hi) = smart_default_range(vals, Colormap::Bathymetry);
+                            z_range = Some((lo, hi));
+                            let style = ScalarStyle {
+                                active: true,
+                                domain: ScalarLocation::Node,
+                                name: "z".into(),
+                                units: "m".into(),
+                                colormap: Colormap::Bathymetry,
+                                range_min: lo,
+                                range_max: hi,
+                                ..Default::default()
+                            };
+                            d3d_render::colorize_preview_cpu(&mut cpu.preview, &style);
+                        }
+                    } else {
+                        // All-fill z (e.g. v5): flat grid preview instead of a NaN-gray sheet.
                         let style = ScalarStyle {
-                            active: true,
-                            domain: ScalarLocation::Node,
-                            name: "z".into(),
-                            units: "m".into(),
-                            colormap: Colormap::Bathymetry,
-                            range_min: lo,
-                            range_max: hi,
+                            active: false,
+                            show_nan_swatch: false,
                             ..Default::default()
                         };
                         d3d_render::colorize_preview_cpu(&mut cpu.preview, &style);
@@ -1494,6 +1509,7 @@ impl D3dApp {
                         draw_nodes: l.kind == LayerKind::MeshNodes,
                         force_edges: self.force_edges,
                         use_preview: l.kind == LayerKind::MeshFill
+                            && scalar_active
                             && domain == ScalarLocation::Node
                             && !is_time_layer,
                         scalar: style,
@@ -1747,6 +1763,11 @@ impl D3dApp {
                 ShellAction::AddDerivedLayer { source_key, scalar } => {
                     if self.ws.add_derived_layer(&source_key, &scalar).is_some() {
                         self.sync_layer_scalars(&source_key);
+                        self.needs_render = true;
+                    }
+                }
+                ShellAction::AddGridLayer { source_key, mode } => {
+                    if self.ws.add_grid_layer(&source_key, &mode).is_some() {
                         self.needs_render = true;
                     }
                 }
