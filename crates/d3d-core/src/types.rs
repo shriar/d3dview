@@ -105,6 +105,8 @@ pub enum LayerKind {
     MeshEdges,
     MeshNodes,
     Polyline,
+    /// Station point layer for `*_his.nc` history files (no UGRID mesh).
+    Stations,
 }
 
 fn default_true() -> bool {
@@ -309,6 +311,16 @@ mod tests {
         assert_eq!(layer2.style.opacity, 1.0);
         assert_eq!(layer2.style.edge_width, 1.0);
         assert!(layer2.style.show_nan_swatch);
+    }
+
+    #[test]
+    fn stations_layer_kind_roundtrips() {
+        let layer: LayerSpec =
+            serde_json::from_str(r#"{"id":"s1","source":"FlowFM_his.nc","kind":"stations"}"#)
+                .expect("stations layer parses");
+        assert_eq!(layer.kind, LayerKind::Stations);
+        let json = serde_json::to_string(&layer).unwrap();
+        assert!(json.contains("\"kind\":\"stations\""));
     }
 
     #[test]

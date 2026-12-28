@@ -10,6 +10,7 @@ mod layout;
 mod mdu;
 mod panels;
 mod series;
+mod station_ui;
 mod theme;
 mod time_bar;
 mod time_state;
@@ -158,7 +159,8 @@ d3dview — Fast Delft3D UGRID / D-Flow FM grid & map viewer (Phase 2)
 Usage: d3dview [OPTIONS] [FILE]...
 
 Arguments:
-  [FILE]...    Grids (*_net.nc), boundary overlays (.pli), or workspaces (.d3dv.json)
+  [FILE]...    Grids (*_net.nc), maps (*_map.nc), station histories (*_his.nc),
+               overlays (.pli/.ldb/.geojson), .mdu/model folders, or workspaces (.d3dv.json)
 
 Options:
       --quality <MODE>    Initial quality mode: auto|high|balanced|fast [default: auto]

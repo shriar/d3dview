@@ -18,15 +18,17 @@ d3d-cli [--json] [--quiet] [--backend auto|vulkan|gl|dx12|cpu] [--adapter NAME|I
 - Exit codes: `0` ok · `1` IO/runtime (e.g. `workspace create` on an existing file, PNG
   encode) · `2` bad args (clap/parse errors, unknown kind/stretch/colormap/quality/edges/nodes/
   animate format/fps, invalid or out-of-range `--time`, unknown or static map `--var`, bad
-  `--time-range`/`--range`) · `3` missing mesh topology / unsupported format (valid NetCDF
-  without UGRID mesh, `*_his.nc` render/animate, `render --time`/`--var` on a file without a CF
-  time axis, `animate` on a static/non-map file, unknown `stats` column) · `4` CRS mismatch
-  (reserved in the shared error enum; the CLI currently has no command that emits it — CRS
-  compatibility is checked by the GUI open path) · `5` missing file / non-NetCDF file / corrupt
-  workspace / unreadable batch script · `6` no suitable adapter (including invalid `--backend`
-  and unmatched `--adapter`) · `7` validation failed (`validate --strict`, out-of-range
+  `--time-range`/`--range`, per-station `series` variable missing `--station`, model-wide
+  `series` variable given `--station`) · `3` missing mesh topology / unsupported format (valid
+  NetCDF without UGRID mesh, `*_his.nc` render/animate, non-station file passed to
+  `stations`/`series`, `render --time`/`--var` on a file without a CF time axis, `animate` on
+  a static/non-map file, unknown `stats` column) · `4` CRS mismatch (reserved in the shared
+  error enum; the CLI currently has no command that emits it — CRS compatibility is checked
+  by the GUI open path) · `5` missing file / non-NetCDF file / corrupt workspace / unreadable
+  batch script · `6` no suitable adapter (including invalid `--backend` and unmatched
+  `--adapter`) · `7` validation failed (`validate --strict`, out-of-range
   `query --face/--node`, duplicate/unknown workspace layer id, workspace with no eligible mesh
-  layer) · `8` timeout/cancelled.
+  layer, unknown station or variable in `series`) · `8` timeout/cancelled.
 - No interactive prompts. stdin is only read when a command is explicitly passed `-`
   (e.g. `batch -`).
 - `--backend cpu` strictly requires a `Cpu` software adapter (llvmpipe/lavapipe) for commands
@@ -35,9 +37,9 @@ d3d-cli [--json] [--quiet] [--backend auto|vulkan|gl|dx12|cpu] [--adapter NAME|I
   adapters for the selected backend(s) and ignores `--adapter` / CPU preference.
 - `--timeout SECS` is checked at mesh-read checkpoints (`stats`, `validate`, `query`, `render`
   and `batch` mesh ops) and per animation frame in `animate` (cancellation removes partial
-  output/temp files); metadata-only `inspect`, `probe`, `times` and `workspace` commands do not
-  check the timeout (they still exit `0` with `--timeout 0`). `--timeout 0` exits `8` on the
-  mesh-loading commands and `animate`.
+  output/temp files); metadata-only/CPU commands `inspect`, `probe`, `times`, `stations`,
+  `series` and `workspace` do not check the timeout (they still exit `0` with `--timeout 0`).
+  `--timeout 0` exits `8` on the mesh-loading commands and `animate`.
 - `--no-timing` omits the non-deterministic `timing` object from `inspect`, `stats`, `render`
   (and batch inspect/stats/render results). `animate` always reports `elapsed_ms`.
 - `--adapter NAME|IDX`: numeric index is into the compatible adapter list for the selected
@@ -51,6 +53,8 @@ d3d-cli [--json] [--quiet] [--backend auto|vulkan|gl|dx12|cpu] [--adapter NAME|I
 |---|---|
 | `inspect <file> [--all-vars] --json` | Classification (Data/Aux/Index/GridMapping), counts, CRS, bbox, fill values, time axis, variables, timing.load_ms |
 | `times <file> --json` | CF time axis + time-varying variables for `*_map.nc`, `*_his.nc` and static NetCDF; metadata-only, no GPU |
+| `stations <file> --json` | `*_his.nc` station/history metadata: CRS, CF time axis, `stations[{index,id,name,x,y}]`, station/static/model-wide variable metadata; CPU-only |
+| `series <file> --var <name> [--station <idx\|name>] [--time-range a:b] --json` | Station/static/model-wide series (or static value) + stats from a `*_his.nc` file; CPU-only |
 | `stats <file> [--var z\|area\|edge_length\|<column>] [--percentiles] --json` | count/missing/min/p5/mean/median/p90/p95/max; location node/face/edge. `--percentiles` is accepted but all percentiles are always emitted. `face_area` aliases `area`; any other name reads a 1-D numeric variable and infers location by length (else exit 3) |
 | `validate <file> [--strict] --json` | Issue kinds: `isolated_nodes`, `degenerate_faces`, `missing_node_z`, `unknown_crs`, `edge_self_loops`, `no_faces`; non-strict always exits 0 with `ok:true`; `--strict` exits 7 with `ok:false` + `report` when invalid |
 | `query <file> --lon X --lat Y` / `--face ID` / `--node ID` / `--points ...` | CPU-only spatial queries (uniform face grid + nearest-node ring search); 0-based ids; out-of-range face/node exits 7 |
@@ -137,6 +141,93 @@ axis, time-varying variables and all mesh variables:
   (2161 steps, 44 station variables) parses with this schema.
 - `times` is metadata-only: no GPU context, no `--timeout` watch (exits `0` with
   `--timeout 0`), and missing/non-NetCDF files exit `5`.
+
+### `stations`
+
+```bash
+d3d-cli --json --no-timing stations FlowFM_his.nc
+```
+
+Inspects a D-Flow FM station/history file (`*_his.nc`, NETCDF3_CLASSIC or NETCDF4/HDF5) on
+the CPU without needing a mesh or GPU. The response includes `container`, `crs`, the CF `time`
+axis (same shape as `times`), `stations` (0-based `index`, `id`, `name`, `x`, `y`), and three
+variable-metadata lists: `station_variables` (per-station time series), `static_variables`
+(per-station static values) and `global_variables` (model-wide time series). Each variable
+entry carries `name`, `units`, `long_name`, `standard_name`, `dims`, `station_count` and
+`time_count`:
+
+```json
+{"schema_version":1,"ok":true,"command":"stations","file":"FlowFM_his.nc",
+ "container":"NETCDF3_CLASSIC","crs":{"kind":"geographic","epsg":4326,"wkt":null},
+ "time":{"units":"seconds since 2025-07-15 00:00:00 +00:00","calendar":"standard",
+         "count":12,"start_iso":"2025-07-15T00:00:00Z","end_iso":"2025-07-15T01:50:00Z",
+         "seconds":[...],"iso":[...],"range_iso":[...],"bnds_iso":[...]},
+ "stations":[{"index":0,"id":"chittagong","name":"chittagong","x":91.747,"y":22.2691}, ...],
+ "station_variables":[{"name":"waterlevel","units":"m","long_name":"water level",
+   "standard_name":"sea_surface_height","dims":["time","station"],
+   "station_count":5,"time_count":12}, ...],
+ "static_variables":[{"name":"bedlevel","units":"m","long_name":"bottom level",
+   "standard_name":"","dims":["station"],"station_count":5,"time_count":1}],
+ "global_variables":[{"name":"water_balance_Gravitational_Input","units":"TJ",
+   "long_name":"water_balance_Gravitational_Input","standard_name":"",
+   "dims":["time"],"station_count":0,"time_count":12}, ...]}
+```
+
+The real 019 `FlowFM_his.nc` returns 5 stations, 12 steps, 18 station variables, 1 static
+variable (`bedlevel`) and 37 model-wide variables; the 016 file returns 145 steps and 8
+station variables. A non-station NetCDF (no `station`/`stations` dimension, e.g. a UGRID grid)
+exits `3` (`not a station history file: no ... dimension found`); a missing/non-NetCDF file
+exits `5`.
+
+### `series`
+
+```bash
+# per-station time series (0-based index or name), optional inclusive time range
+d3d-cli --json --no-timing series FlowFM_his.nc --station sagarhooghli \
+  --var waterlevel --time-range 0:5
+# static per-station value
+d3d-cli --json --no-timing series FlowFM_his.nc --station 2 --var bedlevel
+# model-wide series (no station)
+d3d-cli --json --no-timing series FlowFM_his.nc \
+  --var water_balance_Gravitational_Input
+```
+
+`--var <name>` is required. For a per-station time variable (`waterlevel`, `velocity`, ...)
+`--station <idx|name>` is required (missing → exit `2`; unknown station → exit `7`; unknown
+variable → exit `7`). Model-wide variables omit `--station` (`kind:"global"`, `station:null`);
+passing `--station` with a model-wide variable exits `2` (`is model-wide (no station
+dimension); omit --station`). For a static variable, `--station` returns that station's single
+`value` (`values:null`); omitting `--station` returns `value:null` and all-station `values` in
+file order. Static responses have `kind:"static"`, `time:null`, `time_range:null`, no `stats`
+or `times_*`.
+
+Time-series response shape (`kind` is `"station"` or `"global"`):
+
+```json
+{"schema_version":1,"ok":true,"command":"series","file":"FlowFM_his.nc",
+ "kind":"station",
+ "station":{"index":4,"id":"sagarhooghli","name":"sagarhooghli","x":88.041,"y":21.6446},
+ "var":{"name":"waterlevel","units":"m","long_name":"water level",
+   "standard_name":"sea_surface_height","dims":["time","station"],
+   "station_count":5,"time_count":12},
+ "times_iso":["2025-07-15T00:00:00Z", ..., "2025-07-15T00:50:00Z"],
+ "times_seconds":[1752537600.0, ..., 1752540600.0],
+ "values":[0.0, ..., 0.023302769288420677],
+ "stats":{"count":6,"finite":6,"min":0.0,
+   "max":0.023302769288420677,"mean":0.009612195562416067},
+ "time_range":{"start_index":0,"end_index":5,
+   "start_iso":"2025-07-15T00:00:00Z","end_iso":"2025-07-15T00:50:00Z"}}
+```
+
+- `--time-range a:b` is inclusive and may use 0-based timestep indices or ISO-8601 UTC
+  timestamps; timestamps containing `:` are handled, empty sides mean first/last, and
+  `a..b`/`a,b` are accepted aliases. `start > end` or invalid/out-of-range selectors exit `2`.
+  It applies to time-series responses; static variables ignore it.
+- Non-finite/fill values are emitted as JSON `null`; `stats` counts `count` (selected steps)
+  and `finite` (finite values), with `min`/`max`/`mean` `null` when `finite == 0`.
+- `stations`/`series` are CPU-only (no GPU, no timeout watch) and use the same
+  `d3d_core::stations` reader as the GUI Station tab; `render`/`animate` still reject
+  `*_his.nc` (exit `3`) because there is no mesh topology.
 
 ### Other commands (`adapters`, `self-check`, `probe`)
 
@@ -328,18 +419,19 @@ d3d-cli --json workspace set-style model.d3dv.json --id bathy --colormap bathyme
   [--edge-width 1.5] [--point-size 3] [--clip false] [--show-nan-swatch false] [--scalar z]
 d3d-cli --json workspace add-layer model.d3dv.json --id coast --source coast.ldb --kind polyline
 d3d-cli --json workspace add-layer model.d3dv.json --id geo --source basin.geojson --kind polyline
+d3d-cli --json workspace add-layer model.d3dv.json --id stn --source FlowFM_his.nc --kind stations
 d3d-cli --json workspace list model.d3dv.json
 d3d-cli --json workspace validate model.d3dv.json
 d3d-cli --json workspace inspect model.d3dv.json
 d3d-cli --json workspace remove-layer model.d3dv.json --id bathy
 ```
 
-- Kinds: `mesh_fill` (default), `mesh_edges`, `mesh_nodes`, `polyline` (alias `pli`); stretches:
-  `linear`, `symlog`, `power`. `add-layer` defaults `name` to `id`, `kind` to `mesh_fill`, and
-  uses style defaults `opacity: 1.0`, `edge_width: 1.0`, `point_size: 2.0`, `clip: true`,
-  `show_nan_swatch: true`, `stretch: "linear"`, `reverse: false` (colormap/range unset until
-  `set-style`); `--hidden` sets `visible: false`. Unknown kind/stretch exits `2`;
-  duplicate/unknown layer id exits `7`.
+- Kinds: `mesh_fill` (default), `mesh_edges`, `mesh_nodes`, `polyline` (alias `pli`),
+  `stations` (alias `station`); stretches: `linear`, `symlog`, `power`. `add-layer` defaults
+  `name` to `id`, `kind` to `mesh_fill`, and uses style defaults `opacity: 1.0`,
+  `edge_width: 1.0`, `point_size: 2.0`, `clip: true`, `show_nan_swatch: true`,
+  `stretch: "linear"`, `reverse: false` (colormap/range unset until `set-style`); `--hidden`
+  sets `visible: false`. Unknown kind/stretch exits `2`; duplicate/unknown layer id exits `7`.
 - **Vector overlays:** `polyline` layers can point at `.pli`, `.ldb` (Delft3D land boundaries)
   or `.geojson` (FeatureCollection/Feature/GeometryCollection/bare geometry with
   Point/MultiPoint/LineString/MultiLineString/Polygon/MultiPolygon; polygon outer rings are
@@ -347,6 +439,12 @@ d3d-cli --json workspace remove-layer model.d3dv.json --id bathy
   layers (polygons drawn as outlines, points as markers); `d3d-cli render`/`animate` skip
   polyline layers for mesh selection and do not draw them. CLI workspace `validate` only checks
   that the source file exists.
+- **Station layers:** `stations` layers reference a `*_his.nc` station/history file; the GUI
+  loads it as cyan station markers with names and enables the Station tab (variable list,
+  series plot, time-range filter). `d3d-cli render`/`animate` skip `stations` layers for mesh
+  selection and do not draw them (a workspace containing only station/polyline layers has no
+  eligible mesh layer → exit `7`). CLI `workspace validate` only checks that the source exists,
+  not that it is a valid station file.
 - `set-style` supports `--clip true|false` and `--show-nan-swatch true|false` in addition to
   colormap/range/stretch/reverse/opacity/edge-width/point-size/scalar; `add-layer` and
   `set-style` return the updated `layer` object including `style.clip` and

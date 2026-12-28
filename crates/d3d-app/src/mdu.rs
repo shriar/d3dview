@@ -14,6 +14,7 @@ pub struct ModelBundle {
     pub model_dir: PathBuf,
     pub net_file: Option<PathBuf>,
     pub map_file: Option<PathBuf>,
+    pub his_file: Option<PathBuf>,
     pub overlays: Vec<PathBuf>,
     pub missing: Vec<String>,
 }
@@ -135,6 +136,7 @@ pub fn parse_mdu(mdu_path: &Path) -> Result<ModelBundle, String> {
     let mut section = String::new();
     let mut net_raw: Option<String> = None;
     let mut map_raw: Option<String> = None;
+    let mut his_raw: Option<String> = None;
     let mut output_dir_raw: Option<String> = None;
     let mut ext_raws: Vec<String> = Vec::new();
     let mut geom_overlays: Vec<String> = Vec::new();
@@ -165,6 +167,7 @@ pub fn parse_mdu(mdu_path: &Path) -> Result<ModelBundle, String> {
             }
             ("output", "outputdir") => output_dir_raw = Some(v),
             ("output", "mapfile") => map_raw = Some(v),
+            ("output", "hisfile") => his_raw = Some(v),
             ("output", "crsfile") => geom_overlays.push(v),
             _ => {}
         }
@@ -195,6 +198,11 @@ pub fn parse_mdu(mdu_path: &Path) -> Result<ModelBundle, String> {
     map_dirs.extend_from_slice(&search_dirs);
     if let Some(raw) = map_raw {
         bundle.map_file = resolve_candidate(&raw, &map_dirs);
+    }
+    if let Some(raw) = his_raw {
+        bundle.his_file = resolve_candidate(&raw, &map_dirs);
+    } else if bundle.map_file.is_none() {
+        bundle.his_file = find_first_matching(&[model_dir.join("output")], "_his.nc");
     }
 
     let mut seen = BTreeSet::new();
@@ -258,6 +266,7 @@ pub fn discover_model_folder(dir: &Path) -> Result<ModelBundle, String> {
     let search_dirs = vec![dir.to_path_buf(), dir.join("input")];
     let net_file = find_first_matching(&search_dirs, "_net.nc");
     let map_file = find_first_matching(&[dir.join("output"), dir.to_path_buf()], "_map.nc");
+    let his_file = find_first_matching(&[dir.join("output"), dir.to_path_buf()], "_his.nc");
     let mut overlays = Vec::new();
     let mut seen = BTreeSet::new();
     for d in &search_dirs {
@@ -271,9 +280,9 @@ pub fn discover_model_folder(dir: &Path) -> Result<ModelBundle, String> {
             }
         }
     }
-    if net_file.is_none() && map_file.is_none() && overlays.is_empty() {
+    if net_file.is_none() && map_file.is_none() && his_file.is_none() && overlays.is_empty() {
         return Err(format!(
-            "No .mdu, *_net.nc, *_map.nc, or overlay files found in {}",
+            "No .mdu, *_net.nc, *_map.nc, *_his.nc, or overlay files found in {}",
             dir.display()
         ));
     }
@@ -282,6 +291,7 @@ pub fn discover_model_folder(dir: &Path) -> Result<ModelBundle, String> {
         model_dir: dir.to_path_buf(),
         net_file,
         map_file,
+        his_file,
         overlays,
         missing: Vec::new(),
     })

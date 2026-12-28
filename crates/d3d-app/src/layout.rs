@@ -25,6 +25,7 @@ pub enum RightTab {
     #[default]
     Inspector,
     Statistics,
+    Station,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

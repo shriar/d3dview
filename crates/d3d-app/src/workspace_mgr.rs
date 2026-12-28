@@ -12,6 +12,7 @@ use d3d_core::geo::{ScalarLocation, edge_lengths, face_areas, web_mercator_xy};
 use d3d_core::mapfile::MapFileSummary;
 use d3d_core::pli::PliFile;
 use d3d_core::query::MeshQueryIndex;
+use d3d_core::stations::StationFileSummary;
 use d3d_core::stats::MeshStats;
 use d3d_core::{
     Crs, D3dError, DatasetInfo, LayerKind, LayerSpec, Mesh, SCHEMA_VERSION, StyleSpec, TimeAxis,
@@ -49,6 +50,13 @@ pub enum SourceData {
         is_geographic: bool,
         #[allow(dead_code)]
         kind_tag: &'static str,
+    },
+    /// D-Flow FM station history source (`*_his.nc`): metadata/variables + station points in
+    /// workspace coordinates (for rendering, hit-testing and bounds).
+    Stations {
+        summary: Box<StationFileSummary>,
+        points: Vec<[f64; 2]>,
+        is_geographic: bool,
     },
 }
 
@@ -149,6 +157,30 @@ impl SourceEntry {
                 }
                 for &p in points {
                     inc(p);
+                }
+                out.is_valid().then_some(out)
+            }
+            SourceData::Stations {
+                points,
+                is_geographic,
+                ..
+            } => {
+                let mut out = TileAabb::empty();
+                for &p in points {
+                    if !p[0].is_finite() || !p[1].is_finite() {
+                        continue;
+                    }
+                    let [x, y] = if *is_geographic {
+                        web_mercator_xy(p[0].clamp(-180.0, 180.0), p[1].clamp(-85.0, 85.0))
+                    } else {
+                        p
+                    };
+                    out = out.union(TileAabb {
+                        min_x: x,
+                        max_x: x,
+                        min_y: y,
+                        max_y: y,
+                    });
                 }
                 out.is_valid().then_some(out)
             }
@@ -494,6 +526,63 @@ impl WorkspaceState {
         Some(id)
     }
 
+    pub fn add_station_layer(&mut self, source_key: &str) -> Option<String> {
+        let display = self.sources.get(source_key)?.display_name.clone();
+        self.snapshot();
+        let id = self.next_layer_id("stn");
+        let layer = LayerSpec {
+            id: id.clone(),
+            name: format!("{display} — stations"),
+            source: source_key.to_string(),
+            kind: LayerKind::Stations,
+            visible: true,
+            style: StyleSpec {
+                opacity: 1.0,
+                edge_width: 1.0,
+                point_size: 5.0,
+                ..Default::default()
+            },
+            scalar: None,
+            time_axis: None,
+        };
+        let _ = self.workspace.add_layer(layer);
+        self.active_layer_id = Some(id.clone());
+        Some(id)
+    }
+
+    /// Removes a loaded file/source from the app: drops all workspace layers referencing it,
+    /// removes the source entry, clears undo/redo snapshots (which could otherwise resurrect
+    /// dangling layers) and resets workspace CRS when no sources remain. **Never touches the
+    /// file on disk.** Returns the removed layer ids, or `None` if nothing referenced the key.
+    pub fn unload_source(&mut self, source_key: &str) -> Option<Vec<String>> {
+        let had_source = self.sources.contains_key(source_key);
+        let removed: Vec<String> = self
+            .workspace
+            .layers
+            .iter()
+            .filter(|l| l.source == source_key)
+            .map(|l| l.id.clone())
+            .collect();
+        let had_missing = self.missing_sources.iter().any(|s| s == source_key);
+        if !had_source && removed.is_empty() && !had_missing {
+            return None;
+        }
+        self.workspace.layers.retain(|l| l.source != source_key);
+        self.sources.remove(source_key);
+        self.missing_sources.retain(|s| s != source_key);
+        if let Some(active) = &self.active_layer_id
+            && self.workspace.layer(active).is_none()
+        {
+            self.active_layer_id = self.workspace.layers.last().map(|l| l.id.clone());
+        }
+        if self.sources.is_empty() {
+            self.workspace_crs = None;
+        }
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        Some(removed)
+    }
+
     pub fn add_time_layer(
         &mut self,
         source_key: &str,
@@ -613,6 +702,19 @@ impl WorkspaceState {
                 order.push(l.source.clone());
             }
             map.entry(l.source.clone()).or_default().push(l.id.clone());
+        }
+        // Keep loaded sources visible as (empty) file groups even when all their layers were
+        // removed individually, so the file can still be unloaded via its group header.
+        let mut orphan_sources: Vec<String> = self
+            .sources
+            .keys()
+            .filter(|k| !map.contains_key(*k))
+            .cloned()
+            .collect();
+        orphan_sources.sort();
+        for src in orphan_sources {
+            order.push(src.clone());
+            map.entry(src).or_default();
         }
         order
             .into_iter()
@@ -895,6 +997,54 @@ mod tests {
         let pb = entry_p.world_bounds().expect("polyline bounds");
         assert!(pb.is_valid());
         assert!(pb.max_x > pb.min_x);
+    }
+
+    #[test]
+    fn unload_source_removes_layers_and_keeps_disk_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "d3d-unload-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let disk_file = dir.join("flow_his.nc");
+        std::fs::write(&disk_file, b"not deleted").unwrap();
+        let key_a = disk_file.display().to_string();
+        let key_b = "other_source.nc".to_string();
+        let mut st = WorkspaceState::default();
+        for (id, name, src) in [
+            ("a1", "a1", key_a.as_str()),
+            ("b1", "b1", key_b.as_str()),
+            ("a2", "a2", key_a.as_str()),
+        ] {
+            st.workspace
+                .add_layer(LayerSpec {
+                    id: id.into(),
+                    name: name.into(),
+                    source: src.into(),
+                    kind: LayerKind::MeshFill,
+                    visible: true,
+                    style: StyleSpec::default(),
+                    scalar: None,
+                    time_axis: None,
+                })
+                .unwrap();
+        }
+        st.active_layer_id = Some("a2".into());
+        st.snapshot();
+        assert!(st.can_undo());
+        let removed = st.unload_source(&key_a).expect("source existed");
+        assert_eq!(removed, vec!["a1".to_string(), "a2".to_string()]);
+        let remaining: Vec<String> = st.workspace.layers.iter().map(|l| l.id.clone()).collect();
+        assert_eq!(remaining, vec!["b1".to_string()]);
+        assert_eq!(st.active_layer_id.as_deref(), Some("b1"));
+        assert!(!st.can_undo() && !st.can_redo());
+        assert!(st.unload_source(&key_a).is_none());
+        assert!(disk_file.exists());
+        assert_eq!(std::fs::read(&disk_file).unwrap(), b"not deleted");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn mesh_crs_unused() -> Crs {

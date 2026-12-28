@@ -369,4 +369,6 @@ Notes:
   directional prefetch; geometry is uploaded once, slices only update decoupled scalar buffers.
 - Real 2D UGRID `*_map.nc` files were not present in the thesis data; synthetic NETCDF4 +
   NETCDF3_CLASSIC fixtures exercise the same code paths (the real `*_his.nc` file validates CF
-  time parsing/station listing). GUI `*_his.nc` station plots are a documented Phase 2 limit.
+  time parsing/station listing). The GUI Station explorer and CLI `stations`/`series` share
+  the `*_his.nc` station reader; `*_his.nc` remains non-mesh (no GUI map rendering/playback or
+  CLI `render`/`animate`).

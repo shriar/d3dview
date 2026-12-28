@@ -11,6 +11,7 @@ use eframe::egui::{
 use crate::icons::{Icon, close_button, icon_button, small_icon_button};
 use crate::layout::{LeftTab, RightTab, SecondaryCrsReadout, UiLayoutState};
 use crate::series::{PointSeries, show_point_series_card};
+use crate::station_ui::{StationUiState, show_station_panel};
 use crate::theme::{Palette, ThemeMode, UiScale, spacing};
 use crate::ui_state::{AppLog, ErrorDialog, LogLevel, MAX_VISIBLE_TOASTS, ToastAction, ToastQueue};
 use crate::workspace_mgr::{SourceData, WorkspaceState};
@@ -67,6 +68,18 @@ pub enum ShellAction {
     ZoomToLayer(String),
     DuplicateLayer(String),
     RemoveLayer(String),
+    /// Remove a loaded file/source (all of its layers + GPU resources) from the app;
+    /// the file on disk is never touched.
+    UnloadSource {
+        source_key: String,
+    },
+    /// Station explorer: select a variable for the currently selected station.
+    SelectStationVar {
+        source_key: String,
+        station_index: usize,
+        var_name: String,
+    },
+    ClearStationSelection,
     AddDerivedLayer {
         source_key: String,
         scalar: String,
@@ -480,7 +493,7 @@ pub fn show_left_panel(
                             );
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new("Drop a *_net.nc, .pli, or .d3dv.json onto the window, or press Ctrl+O.")
+                                RichText::new("Drop a *_net.nc, *_his.nc, .pli/.ldb/.geojson, or .d3dv.json onto the window, or press Ctrl+O.")
                                     .color(palette.text_disabled)
                                     .size(11.5),
                             );
@@ -505,27 +518,67 @@ pub fn show_left_panel(
                                 }
                             }
                             let collapsed = *ws.collapsed_groups.get(&src_key).unwrap_or(&false);
-                            ui.horizontal(|ui| {
-                                let arrow = if collapsed { "▸" } else { "▾" };
+                            let header = ui
+                                .horizontal(|ui| {
+                                    let arrow = if collapsed { "▸" } else { "▾" };
+                                    if ui
+                                        .add(egui::Button::new(arrow).frame(false))
+                                        .clicked()
+                                    {
+                                        ws.collapsed_groups.insert(src_key.clone(), !collapsed);
+                                    }
+                                    let mut gvis = any_vis;
+                                    if ui.checkbox(&mut gvis, "").changed() {
+                                        actions.push(ShellAction::ToggleGroupVisible {
+                                            source_key: src_key.clone(),
+                                        });
+                                    }
+                                    ui.label(
+                                        RichText::new(truncate_str(&display_name, 26))
+                                            .strong()
+                                            .size(12.0)
+                                            .color(palette.text_primary),
+                                    )
+                                    .on_hover_text(&src_key);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new("✕")
+                                                        .size(11.0)
+                                                        .color(palette.text_disabled),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .on_hover_text(
+                                                "Remove file from app (file on disk untouched)",
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(ShellAction::UnloadSource {
+                                                source_key: src_key.clone(),
+                                            });
+                                        }
+                                    });
+                                })
+                                .response;
+                            header.container_context_menu(|ui| {
                                 if ui
-                                    .add(egui::Button::new(arrow).frame(false))
+                                    .button("Remove file from app (disk file untouched)")
                                     .clicked()
                                 {
-                                    ws.collapsed_groups.insert(src_key.clone(), !collapsed);
-                                }
-                                let mut gvis = any_vis;
-                                if ui.checkbox(&mut gvis, "").changed() {
-                                    actions.push(ShellAction::ToggleGroupVisible {
+                                    actions.push(ShellAction::UnloadSource {
                                         source_key: src_key.clone(),
                                     });
+                                    ui.close();
                                 }
-                                ui.label(
-                                    RichText::new(truncate_str(&display_name, 26))
-                                        .strong()
-                                        .size(12.0)
-                                        .color(palette.text_primary),
-                                )
-                                .on_hover_text(&src_key);
+                                ui.separator();
+                                if ui.button("Zoom to file").clicked() {
+                                    if let Some(lid) = layer_ids.first() {
+                                        actions.push(ShellAction::ZoomToLayer(lid.clone()));
+                                    }
+                                    ui.close();
+                                }
                             });
                             if collapsed {
                                 continue;
@@ -550,6 +603,7 @@ pub fn show_left_panel(
                                         Some(SourceData::Overlay { kind_tag, .. }) => kind_tag,
                                         _ => "pli",
                                     },
+                                    LayerKind::Stations => "stn",
                                 };
                                 let layer_full_name = layer.name.clone();
                                 let row_label = layer_row_label(&layer.name, &display_name);
@@ -707,7 +761,7 @@ pub fn show_left_panel(
                         keys.sort();
                         if keys.is_empty() {
                             ui.label(
-                                RichText::new("Open a *_net.nc grid to browse CF variables and derived diagnostics.")
+                                RichText::new("Open a *_net.nc grid or *_his.nc station history to browse variables.")
                                     .color(palette.text_disabled)
                                     .size(11.5),
                             );
@@ -717,14 +771,69 @@ pub fn show_left_panel(
                             let Some(src) = ws.sources.get(&key) else {
                                 continue;
                             };
-                            let SourceData::Mesh {
-                                info,
-                                map_summary,
-                                node_z_f32,
-                                ..
-                            } = &src.data
-                            else {
-                                continue;
+                            let (info, map_summary, node_z_f32) = match &src.data {
+                                SourceData::Mesh {
+                                    info,
+                                    map_summary,
+                                    node_z_f32,
+                                    ..
+                                } => (info, map_summary, node_z_f32),
+                                SourceData::Stations { summary, .. } => {
+                                    ui.collapsing(&src.display_name, |ui| {
+                                        let nt = summary
+                                            .time
+                                            .as_ref()
+                                            .map(|t| t.len())
+                                            .unwrap_or(0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Station history · {} station(s), {nt} timestep(s)",
+                                                summary.stations.len()
+                                            ))
+                                            .size(11.0)
+                                            .color(palette.accent_primary),
+                                        );
+                                        for st in &summary.stations {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "● {} ({:.4}, {:.4})",
+                                                    st.name, st.x, st.y
+                                                ))
+                                                .monospace()
+                                                .size(11.0),
+                                            );
+                                        }
+                                        for (title, list) in [
+                                            ("Station variables", &summary.station_variables),
+                                            ("Static", &summary.static_variables),
+                                            ("Model-wide", &summary.global_variables),
+                                        ] {
+                                            if list.is_empty() {
+                                                continue;
+                                            }
+                                            ui.separator();
+                                            ui.label(
+                                                RichText::new(format!("{title} ({})", list.len()))
+                                                    .size(11.0)
+                                                    .color(palette.text_secondary),
+                                            );
+                                            for v in list {
+                                                let u = if v.units.is_empty() {
+                                                    String::new()
+                                                } else {
+                                                    format!(", {}", v.units)
+                                                };
+                                                ui.label(
+                                                    RichText::new(format!("{} ({u})", v.name))
+                                                        .monospace()
+                                                        .size(11.0),
+                                                );
+                                            }
+                                        }
+                                    });
+                                    continue;
+                                }
+                                _ => continue,
                             };
                             ui.collapsing(&src.display_name, |ui| {
                                 if let Some(ms) = map_summary.as_ref() {
@@ -873,6 +982,7 @@ pub fn show_right_panel(
     stats_loading: bool,
     load_ms: Option<f64>,
     point_series: Option<&PointSeries>,
+    station_ui: &mut StationUiState,
     current_time_idx: usize,
     n_time_steps: usize,
     actions: &mut Vec<ShellAction>,
@@ -906,6 +1016,14 @@ pub fn show_right_panel(
                     "Statistics",
                 ) {
                     layout.right_tab = RightTab::Statistics;
+                }
+                if tab_button(
+                    ui,
+                    palette,
+                    layout.right_tab == RightTab::Station,
+                    "Station",
+                ) {
+                    layout.right_tab = RightTab::Station;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if close_button(ui, "Hide right panel (P)").clicked() {
@@ -1167,6 +1285,11 @@ pub fn show_right_panel(
                                 .color(palette.text_secondary)
                                 .size(11.0),
                         );
+                    });
+                }
+                RightTab::Station => {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        show_station_panel(ui, palette, station_ui, actions);
                     });
                 }
                 RightTab::Statistics => {
@@ -1616,7 +1739,7 @@ pub fn show_welcome_overlay(
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "Supports FM UGRID *_net.nc (netCDF3/4), .pli & .d3dv.json",
+                                "Supports FM UGRID *_net.nc, *_his.nc stations, .pli/.ldb/.geojson & .d3dv.json",
                             )
                             .size(11.5)
                             .color(palette.text_disabled),

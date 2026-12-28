@@ -138,6 +138,17 @@ impl CanvasHost {
         self.polylines.insert(key, res);
     }
 
+    /// Releases all GPU resources (mesh tiles, overlay/polyline buffers) for an unloaded source.
+    pub fn remove_source(&mut self, key: &str) {
+        self.meshes.remove(key);
+        self.polylines.remove(key);
+    }
+
+    /// Releases per-layer uniform buffers (edge-camera bind groups) for removed layers.
+    pub fn remove_layer_uniforms(&mut self, layer_id: &str) {
+        self.layer_uniforms.remove(layer_id);
+    }
+
     pub fn ensure_layer_uniforms(&mut self, layer_id: &str) {
         if !self.layer_uniforms.contains_key(layer_id) {
             let u = self.scene.create_layer_uniforms(&self.device);

@@ -19,6 +19,9 @@ use d3d_core::mapfile::{
 use d3d_core::mesh::{Mesh, VariableClass};
 use d3d_core::netcdf_probe::probe_netcdf;
 use d3d_core::query::{MeshQueryIndex, NodeQuery};
+use d3d_core::stations::{
+    inspect_station_file, read_global_series, read_station_series, read_station_static_values,
+};
 use d3d_core::types::{
     D3dError, ExitCode, LayerKind, LayerSpec, OverlayConfig, Quality, SCHEMA_VERSION, Stretch,
     StyleSpec, Workspace,
@@ -115,6 +118,21 @@ enum Commands {
     },
     /// Time axis (CF timestamps) and time-varying variables of a map/his NetCDF file
     Times { file: PathBuf },
+    /// Inspect a D-Flow FM station history file (`FlowFM_his.nc`): stations, coords, variables
+    Stations { file: PathBuf },
+    /// Read a station/global time series (or static station value) from a history file
+    Series {
+        file: PathBuf,
+        /// Station index (0-based) or name/id (required for per-station variables)
+        #[arg(long)]
+        station: Option<String>,
+        /// Variable name (`waterlevel`, `bedlevel`, global balance, ...)
+        #[arg(long)]
+        var: String,
+        /// Optional inclusive timestep range `a:b` (indices or ISO-8601 UTC timestamps)
+        #[arg(long)]
+        time_range: Option<String>,
+    },
     /// Render a deterministic 2D map animation to MP4/WebM/GIF or a PNG sequence (headless)
     Animate {
         /// Time-varying *_map.nc file or .d3dv.json workspace
@@ -1017,8 +1035,9 @@ fn parse_kind(s: &str) -> Result<LayerKind, D3dError> {
         "mesh_edges" | "meshedges" => Ok(LayerKind::MeshEdges),
         "mesh_nodes" | "meshnodes" => Ok(LayerKind::MeshNodes),
         "polyline" | "pli" => Ok(LayerKind::Polyline),
+        "stations" | "station" => Ok(LayerKind::Stations),
         other => Err(D3dError::BadArgs(format!(
-            "unknown layer kind `{other}` (mesh_fill|mesh_edges|mesh_nodes|polyline)"
+            "unknown layer kind `{other}` (mesh_fill|mesh_edges|mesh_nodes|polyline|stations)"
         ))),
     }
 }
@@ -1653,7 +1672,10 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
             .find(|l| {
                 l.visible
                     && !l.source.is_empty()
-                    && !matches!(l.kind, LayerKind::Polyline)
+                    && matches!(
+                        l.kind,
+                        LayerKind::MeshFill | LayerKind::MeshEdges | LayerKind::MeshNodes
+                    )
                     && wanted
                         .as_ref()
                         .is_none_or(|ids| ids.iter().any(|id| id == &l.id))
@@ -2265,6 +2287,148 @@ fn cmd_times(file: &Path) -> Result<Value, D3dError> {
     }
 }
 
+fn cmd_stations(file: &Path) -> Result<Value, D3dError> {
+    let s = inspect_station_file(file)?;
+    Ok(json!({
+        "schema_version": SCHEMA_VERSION,
+        "ok": true,
+        "command": "stations",
+        "file": s.path,
+        "container": s.container,
+        "crs": s.crs,
+        "time": s.time.as_ref().map(time_axis_json),
+        "stations": s.stations,
+        "station_variables": s.station_variables,
+        "static_variables": s.static_variables,
+        "global_variables": s.global_variables,
+    }))
+}
+
+fn cmd_series(
+    file: &Path,
+    station_sel: Option<&str>,
+    var_name: &str,
+    time_range: Option<&str>,
+) -> Result<Value, D3dError> {
+    let summary = inspect_station_file(file)?;
+    let info = summary.station_var(var_name).cloned().ok_or_else(|| {
+        D3dError::Validation(format!("variable `{var_name}` not found in station file"))
+    })?;
+    let is_station_time = summary.station_variables.iter().any(|v| v.name == var_name);
+    let is_static = summary.static_variables.iter().any(|v| v.name == var_name);
+    let is_global = summary.global_variables.iter().any(|v| v.name == var_name);
+
+    let station = match station_sel {
+        Some(sel) => Some(summary.station(sel).cloned().ok_or_else(|| {
+            D3dError::Validation(format!("station `{sel}` not found in history file"))
+        })?),
+        None => None,
+    };
+
+    if is_static {
+        let vals = read_station_static_values(file, var_name)?;
+        let value: Value = station
+            .as_ref()
+            .and_then(|st| vals.get(st.index).copied())
+            .map(|v| if v.is_finite() { json!(v) } else { Value::Null })
+            .unwrap_or(Value::Null);
+        let values_json: Value = if station.is_some() {
+            Value::Null
+        } else {
+            json!(vals)
+        };
+        let station_json: Option<Value> = station.as_ref().map(|st| json!(st));
+        return Ok(json!({
+            "schema_version": SCHEMA_VERSION,
+            "ok": true,
+            "command": "series",
+            "file": summary.path,
+            "station": station_json,
+            "var": info,
+            "kind": "static",
+            "value": value,
+            "values": values_json,
+            "time": null,
+            "time_range": null,
+        }));
+    }
+
+    let (values, kind) = if is_global {
+        if station.is_some() {
+            return Err(D3dError::BadArgs(format!(
+                "variable `{var_name}` is model-wide (no station dimension); omit --station"
+            )));
+        }
+        (read_global_series(file, var_name)?, "global")
+    } else if is_station_time {
+        let st = station.as_ref().ok_or_else(|| {
+            D3dError::BadArgs(format!(
+                "variable `{var_name}` is per-station; pass --station <index|name>"
+            ))
+        })?;
+        (read_station_series(file, var_name, st.index)?, "station")
+    } else {
+        unreachable!("inspect checked membership in one of the three groups")
+    };
+    let axis = summary
+        .time
+        .as_ref()
+        .ok_or_else(|| D3dError::UnsupportedFormat("station file has no CF time axis".into()))?;
+    if values.len() != axis.len() {
+        return Err(D3dError::Corrupt(format!(
+            "series length {} does not match time axis length {}",
+            values.len(),
+            axis.len()
+        )));
+    }
+    let (start, end) = match time_range {
+        Some(r) => resolve_time_range(r, axis)?,
+        None => (0, axis.len().saturating_sub(1)),
+    };
+    let end = end.min(axis.len().saturating_sub(1));
+    let vals: Vec<Value> = values[start..=end]
+        .iter()
+        .map(|v| if v.is_finite() { json!(v) } else { Value::Null })
+        .collect();
+    let finite: Vec<f64> = values[start..=end]
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .collect();
+    let stats = if finite.is_empty() {
+        json!({ "count": vals.len(), "finite": 0, "min": null, "max": null, "mean": null })
+    } else {
+        let min = finite.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mean = finite.iter().sum::<f64>() / finite.len() as f64;
+        json!({ "count": vals.len(), "finite": finite.len(), "min": min, "max": max, "mean": mean })
+    };
+    let iso = axis
+        .iso_utc(start)
+        .into_iter()
+        .chain(axis.iso_utc(end))
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "schema_version": SCHEMA_VERSION,
+        "ok": true,
+        "command": "series",
+        "file": summary.path,
+        "kind": kind,
+        "station": station,
+        "var": info,
+        "times_iso": axis.iso_all()[start..=end],
+        "times_seconds": &axis.values_secs[start..=end],
+        "values": vals,
+        "stats": stats,
+        "time_range": {
+            "start_index": start,
+            "end_index": end,
+            "start_iso": iso.first().cloned(),
+            "end_iso": iso.get(1).cloned(),
+        },
+    }))
+}
+
 /// Parses an inclusive `--time-range a:b` where endpoints may be 0-based indices or ISO-8601
 /// UTC timestamps (which themselves contain `:`). Empty endpoints mean start/end.
 fn resolve_time_range(
@@ -2379,7 +2543,10 @@ fn cmd_animate(cli: &Cli) -> Result<Value, D3dError> {
             .find(|l| {
                 l.visible
                     && !l.source.is_empty()
-                    && !matches!(l.kind, LayerKind::Polyline)
+                    && matches!(
+                        l.kind,
+                        LayerKind::MeshFill | LayerKind::MeshEdges | LayerKind::MeshNodes
+                    )
                     && wanted
                         .as_ref()
                         .is_none_or(|ids| ids.iter().any(|id| id == &l.id))
@@ -2830,11 +2997,13 @@ fn describe_value() -> Value {
         "commands": {
             "inspect": {"args": ["file", "--all-vars"], "output": "classification, counts, crs, bbox, fill_values, time_axis, data_variables, timing.load_ms"},
             "times": {"args": ["file"], "output": "time{units,calendar,count,seconds,iso,bnds_iso,range_iso,range_seconds} + variables[{name,location,units,long_name,is_time_varying,length}]"},
+            "stations": {"args": ["file"], "output": "stations[{index,name,id,x,y}], crs, time, station_variables[], static_variables[], global_variables[]"},
+            "series": {"args": ["file", "--station idx|name", "--var name", "--time-range a:b"], "output": "kind(station|global|static), station, var, times_iso, times_seconds, values (null for fill/NaN), stats, time_range"},
             "stats": {"args": ["file", "--var z|area|edge_length|<column>", "--percentiles"], "output": "count, missing, min, p5, mean, median, p90, p95, max"},
             "validate": {"args": ["file", "--strict"], "output": "report.valid, report.issues; --strict exits 7 when invalid"},
             "query": {"args": ["file", "--lon X --lat Y | --face ID | --node ID | --points ..."], "output": "hit, face{face_id,nodes,centroid,z,area_m2}, nearest_node; CPU only (no GPU)"},
             "render": {"args": ["input", "-o out.png", "--width/--height", "--bbox|--fit", "--colormap", "--range|--auto-percentile", "--stretch", "--colorbar", "--scale-bar", "--graticule", "--edges", "--nodes", "--theme", "--quality", "--time idx|iso", "--var name", "--save-workspace"], "output": "png + pixel hash + scalar/time metadata"},
-            "workspace": {"subcommands": ["create", "add-layer", "set-style", "remove-layer", "list", "validate", "inspect"], "kinds": ["mesh_fill", "mesh_edges", "mesh_nodes", "polyline"], "stretches": ["linear", "symlog", "power"]},
+            "workspace": {"subcommands": ["create", "add-layer", "set-style", "remove-layer", "list", "validate", "inspect"], "kinds": ["mesh_fill", "mesh_edges", "mesh_nodes", "polyline", "stations"], "stretches": ["linear", "symlog", "power"]},
             "animate": {"args": ["input", "-o out.mp4|webm|gif|dir/", "--width/--height", "--fps", "--format mp4|webm|gif|png|png_sequence|png-sequence|sequence", "--crf", "--time-range a:b (indices or ISO UTC; also a..b)", "--stride N", "--var", "--colormap", "--reverse", "--range", "--auto-percentile", "--stretch", "--colorbar", "--scale-bar", "--graticule", "--title", "--no-timestamp", "--edges auto|on|off", "--nodes auto|on|off", "--quality", "--layers id1,id2", "--progress-jsonl", "--ffmpeg path"], "output": "deterministic animation; final JSON output/frames/duration/hash/bytes; PNG sequence fallback when ffmpeg missing"},
             "batch": {"args": ["script.json|-"], "output": "JSON array of per-op results; each file loaded once"},
             "adapters": {"output": "list of wgpu adapters (device_type Cpu = software fallback)"},
@@ -2864,6 +3033,13 @@ fn dispatch(cli: &Cli) -> Result<Outcome, D3dError> {
             points,
         } => cmd_query(cli, file, *lon, *lat, *face, *node, points.as_deref()).map(Outcome::Ok),
         Commands::Times { file } => cmd_times(file).map(Outcome::Ok),
+        Commands::Stations { file } => cmd_stations(file).map(Outcome::Ok),
+        Commands::Series {
+            file,
+            station,
+            var,
+            time_range,
+        } => cmd_series(file, station.as_deref(), var, time_range.as_deref()).map(Outcome::Ok),
         Commands::Animate { .. } => cmd_animate(cli).map(Outcome::Ok),
         Commands::Render { .. } => cmd_render(cli).map(Outcome::Ok),
         Commands::Workspace { cmd } => cmd_workspace(cli, cmd).map(Outcome::Ok),

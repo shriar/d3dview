@@ -8,8 +8,9 @@ output share the same renderer and overlay code.
 ![d3dview — multi-layer workspace with scalar bathymetry, colorbar and Inspector](docs/screenshots/overview.png)
 
 > Phase 2 target: **Linux only** for now (Windows port deferred to `task122`).
-> Scope: FM UGRID `*_net.nc` / time-varying `*_map.nc` (NETCDF3_CLASSIC + NETCDF4/HDF5),
-> `.pli` / `.ldb` / `.geojson` overlays, `.mdu` / model folders, and `.d3dv.json` workspaces.
+> Scope: FM UGRID `*_net.nc` / time-varying `*_map.nc` / station-history `*_his.nc`
+> (NETCDF3_CLASSIC + NETCDF4/HDF5), `.pli` / `.ldb` / `.geojson` overlays, `.mdu` / model
+> folders, and `.d3dv.json` workspaces.
 
 ## Features
 
@@ -22,12 +23,16 @@ output share the same renderer and overlay code.
   `bathymetry`, `viridis`, `turbo`, `inferno`, `grayscale`; `linear` / `symlog` / `power`
   stretch; smart p2–p98 + 0 m-anchored default range; reverse, clip, opacity; colorbar
   with ticks and NaN swatch.
-- **GIS layer workspace** — multi-file Open/drag-drop (`.nc`, `.pli`, `.d3dv.json`),
-  file-grouped Layers tree (visibility, drag-and-drop reorder + right-click Move up/Down, duplicate,
-  remove, **zoom to any layer** via row button / double-click / right-click / Inspector),
+- **GIS layer workspace** — multi-file Open/drag-drop (`.nc`, `.his.nc`, `.pli`, `.ldb`,
+  `.geojson`, `.d3dv.json`), file-grouped Layers tree (visibility, drag-and-drop reorder +
+  right-click Move up/Down, duplicate, per-layer remove, **zoom to any layer** via row button /
+  double-click / right-click / Inspector, and **unload a file from the app** via the group
+  header `✕` or right-click → "Remove file from app (disk file untouched)" — all its layers,
+  GPU/cache resources and selection state go, other files/layers stay, disk file untouched),
   Variables browser (derived layers, **grid layers** — flat fill+edges / edges / nodes — and
   hidden index/aux vars), Inspector bound to the active
-  layer, metadata-only undo/redo (`Ctrl+Z` / `Ctrl+Shift+Z`), single workspace CRS with
+  layer, metadata-only undo/redo (`Ctrl+Z` / `Ctrl+Shift+Z`; unload clears undo/redo so
+  reopen from disk/recents to restore), single workspace CRS with
   built-in reprojection for EPSG:4326/3857/UTM grids and overlays (unsupported CRS pairs are
   refused clearly).
 - **Map tools** — hover tooltip (lon/lat, z, face id, nearest node), click face selection
@@ -66,32 +71,51 @@ output share the same renderer and overlay code.
   variable's series for the clicked face/node in the right panel's Statistics tab (min/max,
   NaN/dry breaks, current playhead marker + value; for the active time-varying layer's scalar
   variable).
+- **Station history explorer (`*_his.nc`)** — opens D-Flow FM station/history output as cyan
+  map markers with station names (names drawn when there are ≤40 stations); clicking a marker
+  auto-switches the right panel to the **Station** tab with station counts, a variable filter,
+  `Station variables` / `Static` / `Model-wide time series` lists, and a series plot with
+  hover readout and min/max/mean/last/finite stats. Static variables show their value at the
+  station; model-wide variables plot without a station. The time-range filter provides
+  `All` / `First half` / `Second half` presets, `From`/`To` `DragValue`s, `Start`/`End`
+  sliders and ISO UTC bounds. Station layers save/load in workspaces with layer kind
+  `stations`.
+- **Unload files cleanly** — group header `✕` or right-click → **Remove file from app (disk
+  file untouched)** removes every layer, source, GPU/cache resource, selected feature/station
+  and active time context for that file while leaving other files/layers intact and the file
+  on disk byte-identical; removing the last file returns the Welcome screen. Undo/redo
+  history is cleared by design (reopen from disk via `Ctrl+O`, drag-drop or Recents; `Ctrl+Z`
+  cannot restore an unloaded file), while per-layer Remove remains undoable.
 - **Animation export** — the time bar `Export…` dialog renders deterministic frames off the
   UI thread to MP4 (H.264), WebM (VP9), GIF (via ffmpeg) or a PNG sequence (always available;
   auto-selected when ffmpeg is missing); range/stride/FPS/resolution/CRF/title; ffmpeg is
   probed on open; progress/ETA, cancel, and cleanup of partial output.
 - **Headless CLI Phase 2** — `times` (CF time axis + variables for map/his/static NetCDF),
-  `render --time <idx|ISO> --var <name>` (locked global p2–p98 range, node-slice preview
-  bypass), `animate` (MP4/WebM/GIF/PNG sequence, locked or per-frame range, colorbar/
-  scale-bar/graticule/title burn-in, progress JSONL, timeout cancel, PNG fallback when ffmpeg
-  is missing), and workspace `set-style --clip/--show-nan-swatch`.
+  `stations` (`*_his.nc` stations/coords/CRS/time/variable metadata), `series` (station,
+  static or model-wide series with `--station <idx|name>`, `--var <name>`,
+  `--time-range a:b`), `render --time <idx|ISO> --var <name>` (locked global p2–p98 range,
+  node-slice preview bypass), `animate` (MP4/WebM/GIF/PNG sequence, locked or per-frame
+  range, colorbar/scale-bar/graticule/title burn-in, progress JSONL, timeout cancel, PNG
+  fallback when ffmpeg is missing), and workspace `set-style --clip/--show-nan-swatch`.
 
 ![Phase 2 — map-file playback in d3dview: time bar, Variables browser, NaN dry face, colorbar and Inspector](docs/screenshots/phase2.png)
+
+![Station history explorer — 019 FlowFM_his.nc map markers, Station tab variable filter/list, waterlevel series plot and active First half time-range filter](docs/screenshots/station-series.png)
 
 ## Binaries
 
 | Binary | Purpose |
 |---|---|
 | `d3dview` | Desktop GUI (eframe/egui 0.38 + wgpu 30) |
-| `d3d-cli` | Headless agent/CI CLI: `inspect` `times` `stats` `validate` `query` `render` `animate` `workspace` `batch` `adapters` `self-check` `probe` `describe` |
+| `d3d-cli` | Headless agent/CI CLI: `inspect` `times` `stations` `series` `stats` `validate` `query` `render` `animate` `workspace` `batch` `adapters` `self-check` `probe` `describe` |
 
 ## Workspace crates
 
 | Crate | Role |
 |---|---|
-| `crates/d3d-core` | GUI-free, wgpu-free: UGRID/PLI/`.ldb`/GeoJSON readers, CF time-axis parser, map/his metadata + time-slice/series readers, canonical `Mesh`, CRS, basic CRS transforms (`EPSG:4326`/`3857`/UTM `326xx`/`327xx`), geodesic metrics (WGS84 via `geographiclib-rs`), Web Mercator helpers, derived scalars (node z / face area / edge length), animation encoder engine (ffmpeg MP4/WebM/GIF + PNG fallback), stats, CPU spatial query index, workspace types/ops, logging + crash hook, embedded Inter font |
+| `crates/d3d-core` | GUI-free, wgpu-free: UGRID/PLI/`.ldb`/GeoJSON readers, CF time-axis parser, map/his metadata + time-slice/series readers, station/history metadata + station/static/model-wide series readers, canonical `Mesh`, CRS, basic CRS transforms (`EPSG:4326`/`3857`/UTM `326xx`/`327xx`), geodesic metrics (WGS84 via `geographiclib-rs`), Web Mercator helpers, derived scalars (node z / face area / edge length), animation encoder engine (ffmpeg MP4/WebM/GIF + PNG fallback), stats, CPU spatial query index, workspace types/ops, logging + crash hook, embedded Inter font |
 | `crates/d3d-render` | Window-free, egui-free wgpu renderer: sparse occupancy tiles + BVH, per-tile edge/node LOD, premultiplied preview raster, scalar LUT colormaps + stretch, vector overlay resources (lines/polygons/points), colorbar/overlay text with its own glyph layer, `RG32Uint` picking, f64 camera, quality governor, `render_layers_to_image` / `render_to_image` |
-| `crates/d3d-app` | GUI `d3dview`: theme/light+dark, persisted layout (`schema_version:1`), panels, welcome screen, toasts, shortcuts, perf HUD, workspace manager, `.mdu`/model-folder loader, time bar/playback cache, point series card, animation export dialog/worker |
+| `crates/d3d-app` | GUI `d3dview`: theme/light+dark, persisted layout (`schema_version:1`), panels, welcome screen, toasts, shortcuts, perf HUD, workspace manager (including file unload), `.mdu`/model-folder loader, time bar/playback cache, point series card, station history explorer, animation export dialog/worker |
 | `crates/d3d-cli` | Headless CLI `d3d-cli` (clap) |
 
 Dependency direction: `d3d-core` ← `d3d-render` ← `d3d-cli`; `d3d-app` = core + render + egui/eframe.
@@ -116,6 +140,7 @@ GUI:
 ```bash
 ./target/release/d3dview path/to/grid_net.nc      # or open via button / drag-drop / Ctrl+O
 ./target/release/d3dview path/to/FlowFM_map.nc    # time-varying map (time bar + playback)
+./target/release/d3dview path/to/FlowFM_his.nc    # station history (Station tab explorer)
 ./target/release/d3dview path/to/FlowFM.mdu       # .mdu / model folder discovery
 ./target/release/d3dview model.d3dv.json          # open a workspace
 ./target/release/d3dview --quality fast --backend cpu path/to/grid_net.nc
@@ -136,6 +161,9 @@ Headless CLI (no display; works via software Vulkan with `--backend cpu`):
 ```bash
 ./target/release/d3d-cli --json --no-timing inspect path/to/grid_net.nc
 ./target/release/d3d-cli --json --no-timing times path/to/FlowFM_map.nc
+./target/release/d3d-cli --json --no-timing stations path/to/FlowFM_his.nc
+./target/release/d3d-cli --json --no-timing series path/to/FlowFM_his.nc \
+  --station sagarhooghli --var waterlevel --time-range 0:5
 ./target/release/d3d-cli --json stats path/to/grid_net.nc --var z
 ./target/release/d3d-cli --json query path/to/grid_net.nc --lon 90.0 --lat 21.0
 ./target/release/d3d-cli --json --backend cpu render path/to/grid_net.nc -o out.png \
@@ -194,8 +222,10 @@ time-varying map layer and playback focus (canvas or time bar); `L` alone remain
 - Map time axes: CF `time` coordinates/units/calendars and time-varying face/node/edge
   variables (`mesh2d_s1`, `mesh2d_node_s1`, `mesh2d_ucx`, etc.); `d3d-cli times` lists the
   axis and variables for any map/static file.
-- `*_his.nc` station/history files: `d3d-cli times` parses the CF time axis and lists station
-  variables (no mesh topology; rendering/playback/animation not supported).
+- `*_his.nc` station/history files: GUI **Station** explorer (map markers with names, variable
+  filter/lists, station/static/model-wide series plot, hover readout, time-range filter) and
+  `d3d-cli stations` / `series` / `times` (metadata and series, CPU-only; no mesh topology, so
+  `render`/`animate` exit `3`). Station names are drawn when the file has ≤40 stations.
 - Delft3D `.pli` polylines (multi-block, CRLF/LF, 2–3 columns), `.ldb` land boundaries and
   GeoJSON vectors (Point/MultiPoint/LineString/MultiLineString/Polygon/MultiPolygon/
   GeometryCollection) as overlay layers.
@@ -203,7 +233,8 @@ time-varying map layer and playback focus (canvas or time bar); `L` alone remain
   fallback, `.ext` boundary `locationFile`/`FILENAME` overlays and nearby `.pli`/`.ldb`/
   `.geojson` files.
 - `.d3dv.json` workspaces (`schema_version: 1`, shared between GUI and CLI; layers include
-  style `clip`/`show_nan_swatch` and optional time-layer metadata).
+  style `clip`/`show_nan_swatch`, optional time-layer metadata, and `stations` layers for
+  `*_his.nc` station histories).
 - Out of scope: classic structured `.grd/.enc/.dep`, grid editing via MeshKernel (Phase 3,
   `task118`), Windows port/packaging (`task122`).
 
@@ -214,11 +245,18 @@ time-varying map layer and playback focus (canvas or time bar); `L` alone remain
   (Web Mercator) and UTM `EPSG:326xx`/`327xx` (WGS84). Adding a mesh/overlay in one of these
   CRSs to a workspace in another supported CRS reprojects it into the workspace CRS; arbitrary
   EPSG codes are not supported and are refused with a clear message.
-- `*_his.nc` station plots are not available in the GUI: `*_his.nc` has no UGRID mesh
-  topology (only `d3d-cli times` reads its time axis/variables; `render`/`animate` exit `3`).
-  The GUI point time-series card plots only the active time-varying map layer's scalar
+- `*_his.nc` files have no UGRID mesh topology: the GUI station explorer plots station
+  variables, static values and model-wide series, and `d3d-cli stations` / `series` / `times`
+  read their metadata/data, but 2D grid rendering/playback/animation remain unsupported
+  (`render`/`animate` exit `3`; CLI render/animate skip `stations` workspace layers). Station
+  markers are point overlays only and their names are hidden above 40 stations. The GUI map
+  point time-series card separately plots only the active time-varying map layer's scalar
   variable for a clicked cell (face variables use the face; node variables use the first node
   of the clicked face; edge time layers have no point series), not multiple variables at once.
+- Unloading a file from the app (group `✕` / right-click **Remove file from app**) clears
+  undo/redo history because snapshots may reference the unloaded source; `Ctrl+Z` cannot
+  restore it — reopen the file from disk, Recents or drag-drop. Per-layer Remove stays
+  undoable while the source remains loaded. Unload never modifies the file on disk.
 - Animation export formats MP4/WebM/GIF require `ffmpeg` with libx264/libvpx-vp9/gif; the GUI
   falls back to PNG sequence (CLI `animate` also falls back to PNG sequence with
   `used_fallback:true`). GeoJSON polygons render as outlines (not filled).

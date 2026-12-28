@@ -255,8 +255,69 @@ def write_utm_grid() -> None:
     print("wrote", dst)
 
 
+def write_stations() -> None:
+    """D-Flow FM style station history fixture (char names, coords, series, static, global)."""
+    p = OUT / "tiny_stations.nc"
+    names = ["alpha", "bravo", "charlie"]
+    xs = [90.0, 90.5, 91.0]
+    ys = [22.0, 22.5, 23.0]
+    nlen = 16
+    nt = 5
+    with Dataset(p, "w", format="NETCDF4") as nc:
+        nc.Conventions = "CF-1.5 Deltares-0.1"
+        nc.createDimension("time", None)
+        nc.createDimension("two", 2)
+        nc.createDimension("name_len", nlen)
+        nc.createDimension("station", len(names))
+        t = nc.createVariable("time", "f8", ("time",))
+        t.units = "seconds since 2025-07-15 00:00:00 +00:00"
+        t.standard_name = "time"
+        t.bounds = "time_bds"
+        t[:] = np.arange(nt) * 600.0
+        tb = nc.createVariable("time_bds", "f8", ("time", "two"))
+        tb[:] = np.stack([np.arange(nt) * 600.0 - 300.0, np.arange(nt) * 600.0 + 300.0], axis=1)
+        wgs = nc.createVariable("wgs84", "i4")
+        wgs.epsg = np.int32(4326)
+        wgs.grid_mapping_name = "latitude_longitude"
+        from netCDF4 import stringtochar
+        sn = nc.createVariable("station_name", "S1", ("station", "name_len"))
+        sn[:] = stringtochar(np.array([n.encode("ascii") for n in names], dtype=f"S{nlen}"))
+        sx = nc.createVariable("station_x_coordinate", "f8", ("station",), fill_value=np.float64(-999.0))
+        sx.units = "degrees_east"
+        sx.standard_name = "longitude"
+        sx[:] = xs
+        sy = nc.createVariable("station_y_coordinate", "f8", ("station",), fill_value=np.float64(-999.0))
+        sy.units = "degrees_north"
+        sy.standard_name = "latitude"
+        sy[:] = ys
+        bl = nc.createVariable("bedlevel", "f4", ("station",), fill_value=np.float32(-999.0))
+        bl.units = "m"
+        bl.long_name = "bottom level"
+        bl[:] = np.array([-5.0, -2.0, -4.0], dtype=np.float32)
+        wl = nc.createVariable("waterlevel", "f4", ("time", "station"), fill_value=np.float32(-999.0))
+        wl.units = "m"
+        wl.long_name = "water level"
+        wl.coordinates = "station_x_coordinate station_y_coordinate station_name"
+        arr = np.empty((nt, 3), dtype=np.float32)
+        for ti in range(nt):
+            for si in range(3):
+                arr[ti, si] = 1.0 + 0.5 * ti + si * 0.1
+        arr[2, 1] = -999.0  # dry/fill sample at station bravo, step 2
+        wl[:] = arr
+        vel = nc.createVariable("velocity", "f4", ("time", "station"), fill_value=np.float32(-999.0))
+        vel.units = "m s-1"
+        vel.long_name = "velocity magnitude"
+        vel[:] = np.arange(nt * 3, dtype=np.float32).reshape(nt, 3) * 0.1
+        gv = nc.createVariable("water_balance_total_volume", "f4", ("time",), fill_value=np.float32(-999.0))
+        gv.units = "m3"
+        gv.long_name = "total volume"
+        gv[:] = np.arange(nt, dtype=np.float32) * 100.0
+    print("wrote", p)
+
+
 if __name__ == "__main__":
     write_map("tiny_map.nc", "NETCDF4")
     write_map("tiny_map_nc3.nc", "NETCDF3_CLASSIC")
     write_his()
+    write_stations()
     write_utm_grid()

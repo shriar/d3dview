@@ -287,6 +287,12 @@ impl SliceCache {
         self.entries.insert(key, values);
     }
 
+    /// Drops all cached slices belonging to an unloaded source.
+    pub fn remove_source(&mut self, source_key: &str) {
+        self.entries.retain(|(k, _, _), _| k != source_key);
+        self.order.retain(|(k, _, _)| k != source_key);
+    }
+
     pub fn cached_flags(&self, source_key: &str, var: &str, n_steps: usize) -> Vec<bool> {
         (0..n_steps)
             .map(|i| self.contains(source_key, var, i))

@@ -293,7 +293,8 @@ All single-key shortcuts are **ignored whenever a text input has focus** (`!ctx.
 | Boundary polylines | `.pli` | **Phase 1** | CRLF/LF, single & multi-block, 2 or 3 columns, comments/blanks (`v4` 1/617, `v5` 2/495) |
 | Saved workspace | `.d3dv.json` | **Phase 1** | `schema_version: 1`, shared with `d3d-cli workspace` |
 | Classic Delft3D grids | `.grd`, `.enc`, `.dep` | Deferred | Explicitly outside Phase 1 scope (user-locked) |
-| Time-varying outputs | `*_map.nc`, `*_his.nc` | Phase 2 (`task117`, `task120`) | Lazy slices, playback, MP4/WebM/GIF/PNG animation export |
+| Time-varying map outputs | `*_map.nc` | Phase 2 (`task117`, `task120`) | Lazy slices, playback, MP4/WebM/GIF/PNG animation export |
+| Station history outputs | `*_his.nc` | Phase 2 (station explorer) | Map station markers, Station tab variable list/filter, series plot + time-range filter, static/model-wide values; CLI `times`/`stations`/`series`; no mesh rendering/playback (`render`/`animate` exit `3`) |
 | Model folders | `.mdu` | Phase 2 (`task117`) | Auto-load mesh, bathy, boundaries |
 | Non-UGRID NetCDF | e.g. `gtsm_bob_subset.nc` | Rejected cleanly | Typed `MissingMeshTopology` modal (CLI exit `3`) |
 | MeshKernel editing | UGRID export | Phase 3 (`task118`) | Linux `libMeshKernelApi.so` primary |

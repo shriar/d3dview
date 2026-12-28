@@ -27,6 +27,13 @@ d3d-cli --json --no-timing inspect grid_net.nc --all-vars   # include Aux/Index/
 d3d-cli --json --no-timing times grid_map.nc | jq '{time, time_variables, variables}'
 d3d-cli --json --no-timing times FlowFM_his.nc | jq '{note, time, time_variables}'
 
+# 3b. Station history (*_his.nc): stations/coords/variables + series (CPU-only, no GPU)
+d3d-cli --json --no-timing stations FlowFM_his.nc
+d3d-cli --json --no-timing series FlowFM_his.nc --station sagarhooghli \
+  --var waterlevel --time-range 0:5
+d3d-cli --json --no-timing series FlowFM_his.nc --station 2 --var bedlevel  # static: kind/value
+d3d-cli --json --no-timing series FlowFM_his.nc --var water_balance_Gravitational_Input
+
 # 4. Statistics
 d3d-cli --json stats grid_net.nc --var z
 d3d-cli --json stats grid_net.nc --var area          # geodesic WGS84 face areas (m2)
@@ -63,6 +70,7 @@ d3d-cli --json workspace add-layer model.d3dv.json --id bathy --source grid_net.
   --kind mesh_fill --scalar z
 d3d-cli --json workspace add-layer model.d3dv.json --id coast --source coast.ldb --kind polyline
 d3d-cli --json workspace add-layer model.d3dv.json --id geo --source basin.geojson --kind polyline
+d3d-cli --json workspace add-layer model.d3dv.json --id stn --source FlowFM_his.nc --kind stations
 d3d-cli --json workspace set-style model.d3dv.json --id bathy --clip false --show-nan-swatch false
 d3d-cli --json workspace validate model.d3dv.json
 d3d-cli --json render model.d3dv.json -o model.png
@@ -84,15 +92,18 @@ opening a `.mdu` / dropping a folder), not by `d3d-cli`; for the CLI pass the `*
   JSON array of per-op results. Logs/progress never touch stdout.
 - Exit codes: `0` ok, `1` IO/runtime, `2` bad args (clap/parse errors, invalid
   colormap/stretch/edges/nodes/quality/format/fps, invalid/out-of-range `--time`, unknown or
-  static map `--var`, bad `--time-range`/`--range`), `3` missing mesh topology / unsupported
-  format (valid NetCDF without UGRID mesh, `*_his.nc` render/animate, `render --time`/`--var`
-  on a file without a CF time axis, `animate` on a static/non-map file, unknown `stats`
-  column), `4` CRS mismatch (reserved; no CLI command currently emits it — CRS compatibility
-  is checked in the GUI), `5` missing file/non-NetCDF/corrupt workspace, `6` no adapter/GPU,
-  `7` validation failed (also out-of-range query ids, duplicate/unknown workspace layer ids,
-  workspace with no eligible mesh layer), `8` timeout/cancelled (`--timeout SECS`, checked at
-  mesh-read checkpoints and per animation frame; `inspect`/`probe`/`times`/`workspace` do not
-  watch it; `animate` cancellation removes partial output/temp files).
+  static map `--var`, bad `--time-range`/`--range`, per-station `series` variable missing
+  `--station`, model-wide variable given `--station`), `3` missing mesh topology / unsupported
+  format (valid NetCDF without UGRID mesh, `*_his.nc` render/animate, non-station file passed
+  to `stations`/`series`, `render --time`/`--var` on a file without a CF time axis, `animate`
+  on a static/non-map file, unknown `stats` column), `4` CRS mismatch (reserved; no CLI command
+  currently emits it — CRS compatibility is checked in the GUI), `5` missing file/non-NetCDF/
+  corrupt workspace, `6` no adapter/GPU, `7` validation failed (also out-of-range query ids,
+  duplicate/unknown workspace layer ids, workspace with no eligible mesh layer, unknown
+  station or variable in `series`), `8` timeout/cancelled (`--timeout SECS`, checked at
+  mesh-read checkpoints and per animation frame; `inspect`/`probe`/`times`/`stations`/
+  `series`/`workspace` do not watch it; `animate` cancellation removes partial output/temp
+  files).
 - Missing `ffmpeg` (or a required codec) is **not** an error for `animate`: it exits `0` and
   falls back to a PNG sequence (`format:"png_sequence"`, `used_fallback:true`, `out` = fallback
   dir, `out_requested` = requested path). Fallback dir is `out.with_extension("frames")` when
@@ -100,6 +111,24 @@ opening a `.mdu` / dropping a folder), not by `d3d-cli`; for the CLI pass the `*
 - `times` is metadata-only (no GPU, no timeout watch) and accepts static grids, `*_map.nc`,
   and `*_his.nc` (no mesh topology → `time` + station `variables`, `mesh_variable:null`,
   `note`); missing/non-NetCDF files exit `5`.
+- `stations` and `series` are CPU-only (no GPU, no timeout watch; `--no-timing` is accepted).
+  `stations <file>` requires a station-history file with a `station`/`stations` dimension
+  (else exit `3`; missing file exit `5`) and returns `stations[{index,id,name,x,y}]`, `crs`,
+  `time`, `station_variables[]`, `static_variables[]`, `global_variables[]` (each variable
+  has `name`, `units`, `long_name`, `standard_name`, `dims`, `station_count`, `time_count`).
+  `series <file> --var <name> [--station <idx|name>] [--time-range a:b]` requires `--var`;
+  per-station variables require `--station` (missing → exit `2`, unknown station/variable →
+  exit `7`); model-wide variables omit `--station` (`kind:"global"`, `station:null`; passing
+  `--station` exits `2`); static variables return `kind:"static"` with `value` (if `--station`
+  given) or all-station `values` (no station), `time:null`, `time_range:null`; time series
+  return `kind:"station"|"global"`, `values`, `times_iso`, `times_seconds`, `stats
+  {count,finite,min,max,mean}`, and `time_range {start_index,end_index,start_iso,end_iso}`
+  (non-finite samples become JSON `null`; `min/max/mean` are `null` if `finite==0`).
+  `--time-range a:b` is inclusive, with 0-based indices or ISO-8601 UTC endpoints (`:` inside
+  timestamps handled; empty side means first/last; `a..b`/`a,b` aliases also accepted).
+  Workspace layer kind `stations` (alias `station`) is accepted by `workspace add-layer` and
+  `validate`; GUI renders those layers as station markers, while CLI `render`/`animate` only
+  consider mesh layers (station-only workspace → no eligible mesh layer, exit `7`).
 - Face/node and timestep indices are **0-based**. Face `z` = mean of finite corner z; `null`
   if none. `render --time` accepts a timestep index or ISO-8601 UTC timestamp (nearest
   timestep); `animate --time-range a:b` is inclusive with 0-based index or ISO-8601 UTC
@@ -130,8 +159,10 @@ opening a `.mdu` / dropping a folder), not by `d3d-cli`; for the CLI pass the `*
 - Workspace `polyline` (alias `pli`) layers accept `.pli`, `.ldb` (land boundary) and
   `.geojson` overlay sources; the GUI draws `.ldb`/GeoJSON vectors (polygons as outlines,
   points as markers); `d3d-cli render`/`animate` skip polyline layers for mesh selection and
-  do not draw them. `workspace set-style` supports `--clip true|false` and
-  `--show-nan-swatch true|false` (both default `true`).
+  do not draw them. `stations` layers reference `*_his.nc` station/history files; the GUI
+  opens the file from the layer, draws station markers/labels and enables the Station tab.
+  `workspace set-style` supports `--clip true|false` and `--show-nan-swatch true|false` (both
+  default `true`).
 - `--no-timing` removes the non-deterministic `timing` field from `inspect`/`stats`/`render`
   (and batch results); `animate` always reports `elapsed_ms`.
 - `--describe --json` is the authoritative machine-readable command/schema reference (also
@@ -146,11 +177,16 @@ opening a `.mdu` / dropping a folder), not by `d3d-cli`; for the CLI pass the `*
   - `tiny_map_nc3.nc` — NETCDF3_CLASSIC equivalent of the same map file.
   - `tiny_his.nc` — no UGRID mesh (station/history); `waterlevel` over 10 half-hour steps;
     `times` works, `render`/`animate` exit `3`.
+  - `tiny_stations.nc` — station/history fixture for `stations`/`series` and GUI QA: 3
+    stations (`alpha`/`bravo`/`charlie`, EPSG:4326), 5 ten-minute steps, station variables
+    `velocity`/`waterlevel`, static `bedlevel` and model-wide `water_balance_total_volume`.
 - Static grid fixture: `crates/d3d-cli/tests/fixtures/tiny_grid.nc` (no CF time axis;
-  `render --time`/`--var` and `animate` exit `3`).
+  `render --time`/`--var` and `animate` exit `3`; passing it to `stations`/`series` exits `3`).
 - Real thesis data under `/mnt/Job/Extra/002 - Research - focus/003 - MSc_Thesis` (override
   with `D3D_THESIS_DATA`; read-only) contains `FlowFM.mdu` files, `.ldb`/`.geojson` overlays,
-  and nested `output/FlowFM_his.nc` (e.g. 2161 steps, 44 station variables). Never modify it.
+  and nested `output/FlowFM_his.nc` station files (e.g. 016: 145 steps/8 station variables;
+  019: 5 stations/12 steps/18 station variables/1 static/37 model-wide; older files up to
+  2161 steps/44 station variables). Never modify it.
 
 ## Development rules for agents
 

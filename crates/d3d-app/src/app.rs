@@ -18,6 +18,10 @@ use d3d_core::mapfile::{
 use d3d_core::overlay::{OverlayKind, read_overlay};
 use d3d_core::pli::read_pli;
 use d3d_core::query::MeshQueryIndex;
+use d3d_core::stations::{
+    inspect_station_file, is_station_file, read_global_series, read_station_series,
+    read_station_static_values,
+};
 use d3d_core::stats::{MeshStats, compute_mesh_stats};
 use d3d_core::transform::{can_transform, transform_point, transform_points};
 use d3d_core::ugrid::{inspect_dataset, read_ugrid};
@@ -48,6 +52,7 @@ use crate::panels::{
     show_toolbar,
 };
 use crate::series::PointSeries;
+use crate::station_ui::{StationSeriesKind, StationSeriesState, StationUiState};
 use crate::theme::{Palette, apply_theme, install_fonts};
 use crate::time_bar::{TimeBarAction, show_time_bar};
 use crate::time_state::{PlaybackState, SliceCache, interpolate_slices};
@@ -96,6 +101,13 @@ struct SeriesReady {
     var_name: String,
     entity_id: usize,
     result: Result<Vec<f64>, String>,
+}
+
+struct StationSeriesReady {
+    source_key: String,
+    station_index: usize,
+    var_name: String,
+    result: Result<(Vec<f64>, Option<f64>), String>,
 }
 
 struct RangeReady {
@@ -326,6 +338,9 @@ pub struct D3dApp {
     range_rx: Receiver<RangeReady>,
     series_tx: mpsc::Sender<SeriesReady>,
     series_rx: Receiver<SeriesReady>,
+    station_tx: mpsc::Sender<StationSeriesReady>,
+    station_rx: Receiver<StationSeriesReady>,
+    station_ui: StationUiState,
     point_series: Option<PointSeries>,
     export_dialog: ExportDialogState,
     ffmpeg_probe_rx: Option<Receiver<bool>>,
@@ -381,6 +396,7 @@ impl D3dApp {
         let (slice_tx, slice_rx) = mpsc::channel();
         let (range_tx, range_rx) = mpsc::channel();
         let (series_tx, series_rx) = mpsc::channel();
+        let (station_tx, station_rx) = mpsc::channel();
 
         let mut app = Self {
             report,
@@ -447,6 +463,9 @@ impl D3dApp {
             range_rx,
             series_tx,
             series_rx,
+            station_tx,
+            station_rx,
+            station_ui: StationUiState::default(),
             point_series: None,
             export_dialog: ExportDialogState::default(),
             ffmpeg_probe_rx: None,
@@ -499,13 +518,17 @@ impl D3dApp {
                     .push(LogLevel::Info, "File already open — activated.", None);
                 return;
             }
+            if is_station_file(&path) {
+                self.load_station_file(&path, true);
+                return;
+            }
             self.load_queue.push_back((path, true));
             return;
         }
         self.show_error(
             "Unsupported file format",
             &path.display().to_string(),
-            "Supported: FM UGRID *_net.nc / *_map.nc (netCDF3/4), .pli, .ldb, .geojson, .mdu / model folder, and .d3dv.json workspaces.",
+            "Supported: FM UGRID *_net.nc / *_map.nc, *_his.nc station histories (netCDF3/4), .pli, .ldb, .geojson, .mdu / model folder, and .d3dv.json workspaces.",
         );
     }
 
@@ -659,6 +682,115 @@ impl D3dApp {
         }
     }
 
+    fn load_station_file(&mut self, path: &Path, add_layer: bool) {
+        let key = canonical_key(path);
+        if self.ws.sources.contains_key(&key) {
+            if add_layer
+                && let Some(lid) = self
+                    .ws
+                    .workspace
+                    .layers
+                    .iter()
+                    .find(|l| l.source == key)
+                    .map(|l| l.id.clone())
+            {
+                self.ws.active_layer_id = Some(lid);
+            }
+            return;
+        }
+        let t0 = Instant::now();
+        match inspect_station_file(path) {
+            Ok(summary) => {
+                let incoming = summary.crs.clone();
+                let mut points: Vec<[f64; 2]> =
+                    summary.stations.iter().map(|s| [s.x, s.y]).collect();
+                if let Some(target) = self.ws.workspace_crs.clone() {
+                    if !matches!(target, Crs::Unknown) && !matches!(incoming, Crs::Unknown) {
+                        let same_kind = target.is_geographic() == incoming.is_geographic();
+                        let same_epsg = match (target.epsg(), incoming.epsg()) {
+                            (Some(a), Some(b)) => a == b,
+                            _ => true,
+                        };
+                        if !(same_kind && same_epsg) {
+                            if !can_transform(&incoming, &target) {
+                                self.show_error(
+                                    "CRS mismatch",
+                                    &path.display().to_string(),
+                                    &format!(
+                                        "CRS mismatch: workspace uses {}, history file uses {}. Built-in reprojection supports EPSG:4326, 3857 and UTM 326xx/327xx.",
+                                        target.label(),
+                                        incoming.label()
+                                    ),
+                                );
+                                return;
+                            }
+                            if let Err(e) = transform_points(&incoming, &target, &mut points) {
+                                self.show_error(
+                                    "CRS mismatch",
+                                    &path.display().to_string(),
+                                    &e.to_string(),
+                                );
+                                return;
+                            }
+                        }
+                    }
+                } else if !matches!(incoming, Crs::Unknown) {
+                    self.ws.workspace_crs = Some(incoming.clone());
+                }
+                let stored_crs = self.ws.workspace_crs.clone().unwrap_or(incoming);
+                let is_geo = self
+                    .ws
+                    .workspace_crs
+                    .as_ref()
+                    .map_or(summary.crs.is_geographic(), |c| c.is_geographic());
+                let name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| key.clone());
+                let n_st = summary.stations.len();
+                let n_steps = summary.time.as_ref().map(|t| t.len()).unwrap_or(0);
+                let n_vars = summary.station_variables.len();
+                self.canvas
+                    .insert_overlay(key.clone(), &[], &points, is_geo);
+                self.ws.sources.insert(
+                    key.clone(),
+                    SourceEntry {
+                        canonical_key: key.clone(),
+                        path: path.to_path_buf(),
+                        display_name: name.clone(),
+                        crs: stored_crs,
+                        load_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        data: SourceData::Stations {
+                            summary: Box::new(summary),
+                            points,
+                            is_geographic: is_geo,
+                        },
+                    },
+                );
+                if add_layer {
+                    self.ws.add_station_layer(&key);
+                }
+                if self.ws.sources.len() == 1 && add_layer {
+                    self.pending_fit = true;
+                    self.auto_fit = true;
+                }
+                self.layout.push_recent(path.display().to_string());
+                self.layout_dirty = true;
+                self.needs_render = true;
+                let msg = format!(
+                    "Loaded {name}: {n_st} station(s), {n_steps} timestep(s), {n_vars} station variable(s)"
+                );
+                self.log.push(LogLevel::Info, msg.clone());
+                self.toasts.push(LogLevel::Info, msg, None);
+            }
+            Err(e) => self.show_error(
+                "Cannot open station history file",
+                &path.display().to_string(),
+                &e.to_string(),
+            ),
+        }
+    }
+
     fn load_mdu_file(&mut self, path: &Path) {
         match parse_mdu(path) {
             Ok(bundle) => self.apply_model_bundle(bundle),
@@ -680,6 +812,10 @@ impl D3dApp {
             loaded += 1;
         } else if let Some(map) = bundle.map_file {
             self.enqueue_path(map);
+            loaded += 1;
+        }
+        if let Some(his) = bundle.his_file {
+            self.enqueue_path(his);
             loaded += 1;
         }
         for ov in bundle.overlays {
@@ -1009,7 +1145,11 @@ impl D3dApp {
                     } else if lower.ends_with(".ldb") || lower.ends_with(".geojson") {
                         self.load_overlay_file(&resolved, false);
                     } else if lower.ends_with(".nc") {
-                        self.load_queue.push_back((resolved, false));
+                        if is_station_file(&resolved) {
+                            self.load_station_file(&resolved, false);
+                        } else {
+                            self.load_queue.push_back((resolved, false));
+                        }
                     }
                 }
                 self.needs_render = true;
@@ -1116,7 +1256,7 @@ impl D3dApp {
         self.error_dialog = Some(ErrorDialog {
             title: title.into(),
             message: format!("{msg}\n\nFile: {path}"),
-            hint: "Supports FM UGRID *_net.nc / *_map.nc (netCDF3/4), .pli/.ldb/.geojson overlays, .mdu/model folders, and .d3dv.json workspaces.".into(),
+            hint: "Supports FM UGRID *_net.nc / *_map.nc, *_his.nc station histories (netCDF3/4), .pli/.ldb/.geojson overlays, .mdu/model folders, and .d3dv.json workspaces.".into(),
             diagnostics: diag,
         });
     }
@@ -1461,6 +1601,13 @@ impl D3dApp {
                         color: [0.98, 0.72, 0.25, l.style.opacity.clamp(0.05, 1.0)],
                     });
                 }
+                LayerKind::Stations => {
+                    draws.push(ResolvedDraw::Polyline {
+                        source_key: l.source.clone(),
+                        layer_id: l.id.clone(),
+                        color: [0.16, 0.78, 1.0, l.style.opacity.clamp(0.05, 1.0)],
+                    });
+                }
                 LayerKind::MeshFill | LayerKind::MeshEdges | LayerKind::MeshNodes => {
                     self.canvas.touch_mesh(&l.source);
                     let domain = self
@@ -1785,6 +1932,95 @@ impl D3dApp {
                         self.ws.active_layer_id =
                             self.ws.workspace.layers.last().map(|l| l.id.clone());
                     }
+                    self.needs_render = true;
+                }
+                ShellAction::UnloadSource { source_key } => {
+                    let display = self
+                        .ws
+                        .sources
+                        .get(&source_key)
+                        .map(|s| s.display_name.clone())
+                        .or_else(|| {
+                            Path::new(&source_key)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                        })
+                        .unwrap_or_else(|| source_key.clone());
+                    if let Some(removed_ids) = self.ws.unload_source(&source_key) {
+                        for id in &removed_ids {
+                            self.canvas.remove_layer_uniforms(id);
+                        }
+                        self.canvas.remove_source(&source_key);
+                        self.slice_cache.remove_source(&source_key);
+                        self.slice_in_flight.retain(|(k, _, _)| k != &source_key);
+                        if self
+                            .selected_face
+                            .as_ref()
+                            .is_some_and(|s| s.source_key == source_key)
+                        {
+                            self.selected_face = None;
+                        }
+                        if self
+                            .point_series
+                            .as_ref()
+                            .is_some_and(|s| s.source_key == source_key)
+                        {
+                            self.point_series = None;
+                        }
+                        if self
+                            .station_ui
+                            .selected
+                            .as_ref()
+                            .is_some_and(|s| s.source_key == source_key)
+                        {
+                            self.station_ui.clear();
+                            if self.layout.right_tab == crate::layout::RightTab::Station {
+                                self.layout.right_tab = crate::layout::RightTab::Inspector;
+                            }
+                        }
+                        if self.stats_in_flight.as_deref() == Some(source_key.as_str()) {
+                            self.stats_rx = None;
+                            self.stats_in_flight = None;
+                        }
+                        if self
+                            .load_timing
+                            .as_ref()
+                            .is_some_and(|lt| lt.source_key == source_key)
+                        {
+                            self.load_timing = None;
+                        }
+                        if self.active_time_context().is_none() {
+                            self.playback.playing = false;
+                        }
+                        self.hover_pick = None;
+                        self.needs_render = true;
+                        let n = removed_ids.len();
+                        let msg = if n == 0 {
+                            format!("Removed {display} from app (file on disk untouched)")
+                        } else {
+                            format!(
+                                "Removed {display} from app: {n} layer(s) unloaded (file on disk untouched)"
+                            )
+                        };
+                        self.log.push(LogLevel::Info, msg.clone());
+                        self.toasts.push(LogLevel::Info, msg, None);
+                    } else {
+                        self.toasts.push(
+                            LogLevel::Warn,
+                            "Nothing to remove — source is not loaded.",
+                            None,
+                        );
+                    }
+                }
+                ShellAction::SelectStationVar {
+                    source_key,
+                    station_index,
+                    var_name,
+                } => {
+                    self.start_station_series(source_key, station_index, var_name);
+                }
+                ShellAction::ClearStationSelection => {
+                    self.station_ui.clear();
                     self.needs_render = true;
                 }
                 ShellAction::AddDerivedLayer { source_key, scalar } => {
@@ -2118,6 +2354,233 @@ impl D3dApp {
         self.layout_dirty = false;
     }
 
+    fn station_hit_at(
+        &self,
+        lx: f64,
+        ly: f64,
+        vw: f64,
+        vh: f64,
+        radius_px: f64,
+    ) -> Option<(String, usize)> {
+        let mut best: Option<(f64, String, usize)> = None;
+        for l in &self.ws.workspace.layers {
+            if !l.visible || l.kind != LayerKind::Stations {
+                continue;
+            }
+            let Some(src) = self.ws.sources.get(&l.source) else {
+                continue;
+            };
+            let SourceData::Stations {
+                points,
+                is_geographic,
+                ..
+            } = &src.data
+            else {
+                continue;
+            };
+            for (i, p) in points.iter().enumerate() {
+                if !p[0].is_finite() || !p[1].is_finite() {
+                    continue;
+                }
+                let world = self.station_world_point(*p, *is_geographic);
+                let s = self.camera.world_to_screen(world, vw, vh);
+                let d = ((s[0] - lx).powi(2) + (s[1] - ly).powi(2)).sqrt();
+                if d <= radius_px && best.as_ref().is_none_or(|(bd, _, _)| d < *bd) {
+                    best = Some((d, l.source.clone(), i));
+                }
+            }
+        }
+        best.map(|(_, k, i)| (k, i))
+    }
+
+    fn station_world_point(&self, p: [f64; 2], is_geographic: bool) -> [f64; 2] {
+        if is_geographic
+            && !self
+                .ws
+                .workspace_crs
+                .as_ref()
+                .is_some_and(|c| !c.is_geographic() && !matches!(c, Crs::Unknown))
+        {
+            web_mercator_xy(p[0].clamp(-180.0, 180.0), p[1].clamp(-85.0, 85.0))
+        } else {
+            p
+        }
+    }
+
+    fn paint_station_markers(&self, ctx: &egui::Context, canvas_rect: egui::Rect, ppp: f32) {
+        let has_station_layer = self
+            .ws
+            .workspace
+            .layers
+            .iter()
+            .any(|l| l.visible && l.kind == LayerKind::Stations);
+        if !has_station_layer {
+            return;
+        }
+        let (vw, vh) = self.last_canvas_px;
+        let painter = ctx
+            .layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("station_markers"),
+            ))
+            .with_clip_rect(canvas_rect);
+        let selected = self
+            .station_ui
+            .selected
+            .as_ref()
+            .map(|s| (s.source_key.clone(), s.station_index));
+        for l in &self.ws.workspace.layers {
+            if !l.visible || l.kind != LayerKind::Stations {
+                continue;
+            }
+            let Some(src) = self.ws.sources.get(&l.source) else {
+                continue;
+            };
+            let SourceData::Stations {
+                summary,
+                points,
+                is_geographic,
+            } = &src.data
+            else {
+                continue;
+            };
+            let show_names = summary.stations.len() <= 40;
+            let op = l.style.opacity.clamp(0.05, 1.0);
+            let alpha = (op * 255.0) as u8;
+            let base_r = (l.style.point_size * 0.9).clamp(2.5, 9.0);
+            for (i, p) in points.iter().enumerate() {
+                if !p[0].is_finite() || !p[1].is_finite() {
+                    continue;
+                }
+                let world = self.station_world_point(*p, *is_geographic);
+                let s = self.camera.world_to_screen(world, vw, vh);
+                let pos = egui::pos2(
+                    canvas_rect.left() + (s[0] / ppp as f64) as f32,
+                    canvas_rect.top() + (s[1] / ppp as f64) as f32,
+                );
+                if !canvas_rect.expand(24.0).contains(pos) {
+                    continue;
+                }
+                let is_sel = selected
+                    .as_ref()
+                    .is_some_and(|(k, si)| k == &l.source && *si == i);
+                let r = if is_sel { base_r + 2.0 } else { base_r };
+                painter.circle_filled(
+                    pos,
+                    r + 2.5,
+                    egui::Color32::from_black_alpha((175.0 * op) as u8),
+                );
+                painter.circle_filled(
+                    pos,
+                    r,
+                    if is_sel {
+                        egui::Color32::from_rgba_unmultiplied(255, 205, 80, alpha)
+                    } else {
+                        egui::Color32::from_rgba_unmultiplied(40, 200, 255, alpha)
+                    },
+                );
+                if is_sel {
+                    painter.circle_stroke(
+                        pos,
+                        r + 4.5,
+                        egui::Stroke::new(1.5, egui::Color32::from_rgb(255, 205, 80)),
+                    );
+                }
+                if show_names || is_sel {
+                    let name = summary
+                        .stations
+                        .get(i)
+                        .map(|st| st.name.clone())
+                        .unwrap_or_default();
+                    if !name.is_empty() {
+                        let text_pos = pos + egui::vec2(9.0, -9.0);
+                        painter.text(
+                            text_pos + egui::vec2(1.0, 1.0),
+                            egui::Align2::LEFT_CENTER,
+                            &name,
+                            egui::FontId::proportional(11.0),
+                            egui::Color32::from_black_alpha(210),
+                        );
+                        painter.text(
+                            text_pos,
+                            egui::Align2::LEFT_CENTER,
+                            &name,
+                            egui::FontId::proportional(11.0),
+                            egui::Color32::from_white_alpha(240),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_station_series(&mut self, source_key: String, station_index: usize, var_name: String) {
+        let Some(src) = self.ws.sources.get(&source_key) else {
+            return;
+        };
+        let SourceData::Stations { summary, .. } = &src.data else {
+            return;
+        };
+        let Some(var) = summary.station_var(&var_name).cloned() else {
+            return;
+        };
+        let kind = if summary.station_variables.iter().any(|v| v.name == var_name) {
+            StationSeriesKind::Station
+        } else if summary.static_variables.iter().any(|v| v.name == var_name) {
+            StationSeriesKind::Static
+        } else {
+            StationSeriesKind::Global
+        };
+        let axis = if kind == StationSeriesKind::Static {
+            None
+        } else {
+            summary.time.clone()
+        };
+        let path = src.path.clone();
+        let sk = source_key.clone();
+        let vn = var_name.clone();
+        self.station_ui.series = Some(StationSeriesState {
+            source_key,
+            station_index,
+            var_name: var_name.clone(),
+            long_name: var.long_name.clone(),
+            units: var.units.clone(),
+            kind,
+            loading: true,
+            error: None,
+            values: Vec::new(),
+            static_value: None,
+            axis,
+            range_in: 0,
+            range_out: 0,
+        });
+        let tx = self.station_tx.clone();
+        std::thread::spawn(move || {
+            let result: Result<(Vec<f64>, Option<f64>), String> = match kind {
+                StationSeriesKind::Station => read_station_series(&path, &vn, station_index)
+                    .map(|v| (v, None))
+                    .map_err(|e| e.to_string()),
+                StationSeriesKind::Global => read_global_series(&path, &vn)
+                    .map(|v| (v, None))
+                    .map_err(|e| e.to_string()),
+                StationSeriesKind::Static => read_station_static_values(&path, &vn)
+                    .map_err(|e| e.to_string())
+                    .and_then(|vals| {
+                        vals.get(station_index)
+                            .copied()
+                            .map(|v| (Vec::new(), Some(v)))
+                            .ok_or_else(|| "station index out of range".to_string())
+                    }),
+            };
+            let _ = tx.send(StationSeriesReady {
+                source_key: sk,
+                station_index,
+                var_name: vn,
+                result,
+            });
+        });
+    }
+
     fn handle_canvas_input(
         &mut self,
         ctx: &egui::Context,
@@ -2204,13 +2667,34 @@ impl D3dApp {
             self.hover_submitted_token = None;
         }
 
-        // Click to select & outline face.
+        // Click a station point first (station layers overlay any mesh), otherwise pick a face.
         if resp.clicked()
             && let Some(pos) = resp.interact_pointer_pos()
         {
-            let lx = ((pos.x - canvas_rect.left()) * ppp).round().max(0.0) as u32;
-            let ly = ((pos.y - canvas_rect.top()) * ppp).round().max(0.0) as u32;
-            if let Some((_, sel)) = self.pick_at(lx, ly, vw as u32, vh as u32, pos) {
+            let lx_f = ((pos.x - canvas_rect.left()) * ppp).max(0.0) as f64;
+            let ly_f = ((pos.y - canvas_rect.top()) * ppp).max(0.0) as f64;
+            let lx = lx_f.round() as u32;
+            let ly = ly_f.round() as u32;
+            if let Some((s_key, s_idx)) = self.station_hit_at(lx_f, ly_f, vw, vh, 12.0 * ppp as f64)
+            {
+                let summary = self.ws.sources.get(&s_key).and_then(|src| match &src.data {
+                    SourceData::Stations { summary, .. } => Some((**summary).clone()),
+                    _ => None,
+                });
+                if let Some(summary) = summary {
+                    self.station_ui.select(s_key, s_idx, summary);
+                    self.selected_face = None;
+                    if let Some(prev) = self.saved_panels.take() {
+                        self.layout.show_left = prev.show_left;
+                        self.layout.show_log = prev.show_log;
+                        self.canvas_only_chip_until = None;
+                    }
+                    self.layout.show_right = true;
+                    self.layout.right_tab = crate::layout::RightTab::Station;
+                    self.layout_dirty = true;
+                    self.needs_render = true;
+                }
+            } else if let Some((_, sel)) = self.pick_at(lx, ly, vw as u32, vh as u32, pos) {
                 let s_key = sel.source_key.clone();
                 let s_face = sel.face_id as usize;
                 self.selected_face = Some(sel);
@@ -2639,6 +3123,9 @@ impl eframe::App for D3dApp {
                 } else if self.selected_face.is_some() {
                     self.selected_face = None;
                     self.needs_render = true;
+                } else if self.station_ui.selected.is_some() {
+                    self.station_ui.clear();
+                    self.needs_render = true;
                 } else if self.active_load.is_some() {
                     actions.push(ShellAction::CancelLoad);
                 }
@@ -2734,9 +3221,9 @@ impl eframe::App for D3dApp {
                             stats.as_ref().clone(),
                             Some(s.load_ms),
                         ),
-                        SourceData::Polyline { .. } | SourceData::Overlay { .. } => {
-                            (false, None, Some(s.load_ms))
-                        }
+                        SourceData::Polyline { .. }
+                        | SourceData::Overlay { .. }
+                        | SourceData::Stations { .. } => (false, None, Some(s.load_ms)),
                     })
                     .unwrap_or((false, None, None));
                 let stats_loading =
@@ -2753,6 +3240,7 @@ impl eframe::App for D3dApp {
                     stats_loading,
                     load_ms,
                     self.point_series.as_ref(),
+                    &mut self.station_ui,
                     cur_t_idx,
                     n_t_steps,
                     &mut actions,
@@ -2880,6 +3368,7 @@ impl eframe::App for D3dApp {
             }
         }
 
+        self.paint_station_markers(&ctx, canvas_rect, ppp);
         if let Some(resp) = &canvas_resp {
             self.handle_canvas_input(&ctx, canvas_rect, resp, ppp, palette);
         }
@@ -2893,7 +3382,9 @@ impl eframe::App for D3dApp {
                 .layers
                 .iter()
                 .filter(|l| {
-                    l.visible && l.kind != LayerKind::Polyline && !self.canvas.has_mesh(&l.source)
+                    l.visible
+                        && !matches!(l.kind, LayerKind::Polyline | LayerKind::Stations)
+                        && !self.canvas.has_mesh(&l.source)
                 })
                 .filter_map(|l| {
                     let src = self.ws.sources.get(&l.source)?;
@@ -3644,6 +4135,29 @@ impl D3dApp {
                 layer.style.range_max = Some(rr.hi);
                 self.needs_render = true;
             }
+        }
+
+        while let Ok(sres) = self.station_rx.try_recv() {
+            if let Some(series) = &mut self.station_ui.series
+                && series.source_key == sres.source_key
+                && series.station_index == sres.station_index
+                && series.var_name == sres.var_name
+            {
+                series.loading = false;
+                match sres.result {
+                    Ok((vals, static_value)) => {
+                        series.static_value = static_value;
+                        series.values = vals;
+                        series.reset_range();
+                        series.clamp_range();
+                    }
+                    Err(e) => series.error = Some(e),
+                }
+                ctx.request_repaint();
+            }
+        }
+        if self.station_ui.series.as_ref().is_some_and(|s| s.loading) {
+            ctx.request_repaint_after(Duration::from_millis(33));
         }
 
         while let Ok(sres) = self.series_rx.try_recv() {

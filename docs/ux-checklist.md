@@ -1,12 +1,14 @@
 # M6 UX-spec checklist (`docs/ux-spec.md` vs code)
 
-**Date:** 2026-12-28 (updated snapshot 03:45 UTC; t23 added `about.rs`, CLI arg/title/icon support
-in `main.rs`, and the rows below while t20/t1z were still landing nearby edits) · **Method:**
+**Date:** 2026-12-28 (updated snapshot; t23 added `about.rs`, CLI arg/title/icon support
+in `main.rs`, and the rows below while t20/t1z were still landing nearby edits; Phase 2c
+station-explorer/file-unload interactive QA addendum appended below) · **Method:**
 read-only review of
 `crates/d3d-app/src/{about,app,panels,layout,ui_state,theme,main,workspace_mgr}.rs` plus the
-requested headless smoke run. **No manual GUI interaction/screenshot review was done**;
-"implemented per code" means the behavior is present in source, not that it was visually
-verified.
+requested headless smoke run. The original M6 pass below was code/smoke review without manual
+GUI interaction/screenshot review; the Phase 2c addendum records later interactive agent QA
+(synthetic pointer/keyboard input + screenshots/OCR). "Implemented per code" means the
+behavior is present in source, not that it was visually verified.
 Paths below: `about.rs`/`app.rs`/`panels.rs`/`layout.rs`/`ui_state.rs`/`theme.rs`/`main.rs`
 are in `crates/d3d-app/src/`; `camera.rs` is in `crates/d3d-render/src/`.
 
@@ -34,7 +36,7 @@ check only; the new `--help`/`--version`/arg paths and icon decode were not runt
 | `Esc` (dialog / zoom box / selection / cancel load) | implemented per code | `app.rs:1891-1905` | Order: error dialog → help → colorbar popover → zoom box → selection → cancel load. Not suppressed while typing in a DragValue. |
 | `Ctrl+S` save workspace | implemented per code | `app.rs:1877-1878`, `584-609`; `panels.rs:144-147` | Uses `rfd` save dialog when no path; native dialog untested. |
 | `Ctrl+Shift+S` export screenshot PNG | implemented per code | `app.rs:1875-1876`, `611-649`; `panels.rs:148-151` | `rfd` save dialog + `canvas.export_png`; native dialog/export untested. |
-| `Ctrl+Z` / `Ctrl+Shift+Z` undo/redo | implemented per code | `app.rs:1880-1884`, `1085-1100`; `workspace_mgr.rs` undo depth 64 | Metadata-only snapshots. Opacity slider does not snapshot (`panels.rs:896-901`); shortcuts not guarded by `typing`/modals. |
+| `Ctrl+Z` / `Ctrl+Shift+Z` undo/redo | implemented per code + interactive QA | `app.rs` key handling + `workspace_mgr.rs` undo depth 64; `unload_source` clears both stacks | Metadata-only snapshots. Opacity slider does not snapshot; shortcuts not guarded by `typing`/modals. Unloading a file clears undo/redo by design (`Ctrl+Z` cannot restore it; reopen from disk/recents). Per-layer Remove + Ctrl+Z verified. |
 | `Alt+←` / `Alt+→` view history | implemented per code | `app.rs:1885-1890`, `1006-1015`, `1073-1084` | 180 ms animation; history capped at 32; shortcuts not guarded by `typing`. |
 | `F` fit workspace | implemented per code | `app.rs:1914-1916`, `1030-1037` | 200 ms animation; guarded by `!typing && !any_modal` (only checks `!command`). |
 | `Ctrl+O` open files | implemented per code | `app.rs:1872-1874`, `1048-1068` | Multi-select `rfd` dialog; native dialog untested. |
@@ -48,11 +50,11 @@ check only; the new `--help`/`--version`/arg paths and icon decode were not runt
 |---|---|---|---|
 | Top toolbar (Open/Fit/Zoom box/Back/Fwd/View/Layers/Inspector/Quality/Theme/Help) | implemented per code | `panels.rs:91-306` | Adds a File menu; top toolbar height 40 (`theme.rs:174`). All icon buttons tooltips via `icons.rs:191-232`. |
 | Left panel Layers/Variables tabs, resizable 180–480 (default 260), close × | implemented per code | `panels.rs:331-661`; `layout.rs:177-180` | `TAB_HEADER_HEIGHT=30` defined (`theme.rs:176`) but header is a normal horizontal row. |
-| Layers: file groups, group checkbox, expand/collapse, per-layer checkbox, active highlight, right-click menu | implemented per code | `panels.rs:406-560`; `workspace_mgr.rs` `file_groups` | Right-click menu has Zoom/Move up/Move down/Duplicate/Remove. |
+| Layers: file groups, group checkbox, expand/collapse, per-layer checkbox, active highlight, right-click menu, file unload | implemented per code + interactive QA | `panels.rs` Layers tree; `workspace_mgr.rs` `file_groups`, `unload_source` (+tests); app `UnloadSource` handler releases canvas/slice/cache resources and clears station/selection state | Per-layer right-click menu has Zoom/Move up/Move down/Duplicate/Remove (undoable). File-group header has `✕` (tooltip "Remove file from app (file on disk untouched)") and right-click menu `Remove file from app (disk file untouched)` + `Zoom to file`. Verified unload for `.nc`/`.his.nc`/`.pli`/`.ldb`/`.geojson`: all layers/markers for that file go, others stay, disk file exists and SHA-256 unchanged, last file shows Welcome; undo/redo cleared. |
 | Zoom to any layer (per-row button, double-click, right-click, Inspector) | implemented per code | `panels.rs` layer row `small_icon_button(Icon::ZoomTo)` + context menu + Inspector "Zoom to layer"; `app.rs` `ZoomToLayer` with CPU `SourceEntry::world_bounds()` fallback (`workspace_mgr.rs`) | Works for hidden, polyline, derived and LRU-evicted layers; warns if source not loaded / no bounds. |
 | Drag-reorder layers | implemented per code + interactive QA | `panels.rs` `dnd_drag_source` per row + 6-dot grip + drop line/opaque preview; `workspace_mgr.rs::move_layer_relative` (+test); app undo snapshot; cross-group drag + Ctrl+Z redo verified | Right-click Move up/down kept. |
 | Variables tab: derived z/area/edge_length `+ Add`, data vars only, show-all toggle | implemented per code | `panels.rs:562-652`; `workspace_mgr.rs:150` | Partial: only z/area/edge_length are addable; other data vars are listed without `+ Add`; toggle label is "Show all NetCDF variables". |
-| Right panel Inspector/Statistics tabs, resizable 220–480 (default 280), close × | implemented per code | `panels.rs:664-993`; `layout.rs:180-183` | — |
+| Right panel Inspector/Statistics tabs, resizable 220–480 (default 280), close × | implemented per code | `panels.rs:664-993`; `layout.rs:180-183` | Adds a third **Station** tab for `*_his.nc` station history (variable list/filter, series plot/stats, time-range filter); marker click auto-switches to it. |
 | Inspector: scalar, colormap, reverse, stretch, min/max, Reset, Sym 0, opacity | implemented per code | `panels.rs:739-913`; `app.rs:925-1000` | Manual DragValues only (no dual slider); Reset is "Reset (p2–p98)". |
 | Inspector: clip toggle, NaN swatch toggle, edge width, node size controls | implemented per code (edge color deferred) | `panels.rs` Inspector: Clip + Show NaN swatch checkboxes, Edge width / Node size sliders bound to `StyleSpec.{clip,show_nan_swatch,edge_width,point_size}`; wired into `ScalarStyle` + preview recolor/export | Edge width / node size persist in `.d3dv.json` (renderer line/point thickness fixed in Phase 1); edge color UI deferred. |
 | Statistics panel: async counts/histogram/CRS/load ms, z stats, edge stats, total area | implemented per code | `panels.rs`; `app.rs` `ensure_stats_for_active` | z shows Min/Max, Median, p5/p95, Mean, Missing/NaN. |
@@ -104,6 +106,34 @@ check only; the new `--help`/`--version`/arg paths and icon decode were not runt
 | `--backend cpu` enforces Cpu adapter in GUI; `D3D_ADAPTER` preserved | implemented per code | `main.rs:85-103` | Passes `prefer_cpu` from `parse_backend` into `pick_adapter_from` (with `D3D_ADAPTER` hint when set); selector also set for `D3D_ADAPTER` alone (prefer_cpu=false); non-cpu backends keep previous default selector behaviour. |
 | Non-UTF-8 positional paths accepted; window icon from embedded PNG | implemented per code | `main.rs:25-31`, `19`, `123-125`, `207-242`; `crates/d3d-app/Cargo.toml` adds `png.workspace = true` | Non-UTF-8 argv treated as positional `PathBuf`; icon decodes `assets/d3dview-128.png` to RGBA8 and skips gracefully on decode failure; icon decode not runtime-exercised. |
 
+## Phase 2c — Station history explorer & file unload (interactive QA 2026-12-28)
+
+**Method:** fresh release `d3dview` (15:24 build with x-axis label fix), Hyprland fullscreen
+1920×1080 (1536×864 logical @ 1.25), fresh `XDG_CONFIG_HOME`/`XDG_DATA_HOME`/`XDG_CACHE_HOME`/
+`XDG_STATE_HOME` per run; synthetic pointer/keyboard input (`wlr-virtual-pointer` + `wtype`)
+with screenshots + OCR. Real thesis files: 019 `FlowFM_his.nc` (5 stations, 12 steps, 18
+station vars, 1 static, 37 model-wide) and 016 `FlowFM_his.nc` (145 steps, 8 station vars).
+CLI checked with `./target/debug/d3d-cli`.
+
+| Requirement | Status | Evidence | QA notes |
+|---|---|---|---|
+| Open `*_his.nc` (CLI arg/Open/drop) | implemented + interactive QA | `app.rs` `is_station_file` / `load_station_file`; `d3d_core::stations::inspect_station_file` | 019 and 016 open as `FlowFM_his.nc — stations` layer (`stn` tag) with 5 cyan map markers + name labels and load toast `Loaded FlowFM_his.nc: 5 station(s), N timestep(s), M station variable(s)` (019 12/18; 016 145/8). |
+| Click station marker → Station tab | implemented + interactive QA | `app.rs` `paint_station_markers`, `station_hit_at`; `panels.rs` right tabs; `station_ui.rs` | Clicking `sagarhooghli` at logical (614,194) in 019 (and 016) auto-switched right panel to **Station**; header `Station: sagarhooghli`, coords `88.04100°E, 21.64460°N`, counts line `18 station var(s) · 1 static · 37 model-wide · 12 timestep(s)` (016: `8 station var(s) · 1 static · 37 model-wide · 145 timestep(s)`). `Clear` clears selection. |
+| Workspace overlay + `stations` kind save/load | implemented + interactive QA | `workspace_mgr.rs` `add_station_layer` (`{display} — stations`, `LayerKind::Stations`, point_size 5.0); `app.rs` restore path; CLI `parse_kind` (`stations`/`station`) | CLI-built `.d3dv.json` with mesh_fill + mesh_edges + `stations` + `.ldb`/`.geojson`/`.pli` layers validated and opened in GUI; clicked station with grid overlays active → Station tab works. GUI save kept `kind:"stations"`; closing and reopening the workspace on fresh profile restored markers and station clicking. |
+| Variable filter + categories | implemented + interactive QA | `station_ui.rs` `show_station_panel` (`Station variables`, `Static`, `Model-wide time series`; `var_matches`) | Typed `waterlevel` → `Station variables (1)`; `bedlevel` → `Static (1)`; `water` → station `waterlevel` + 37 model-wide water-balance rows; `vel` → 7 station matches + static `bedlevel`. Selected row outlined, group counts update. |
+| Station series plot + hover + stats | implemented + interactive QA | `station_ui.rs` `paint_series_plot` / `filtered_stats`; async `read_station_series` | 019 `sagarhooghli`/`waterlevel`: 12 steps 00:00–01:50, min/max `0.0000 / 0.0484 m`, mean/last `0.0245 / 0.0484`, finite `12/12`; hover readout showed `t[6] 2025-07-15T01:00:00Z: 0.0290 m` (within plot). 016 `waterlevel`: 145/145 finite, min/max `-1.5032 / 1.7065`; hover `t[74]` value. x-axis start/end labels initially overlapped at narrow panel width; t1z fixed label shortening at 15:24 and screenshot recaptured (`docs/screenshots/station-series.png`). |
+| Time-range filter | implemented + interactive QA | `station_ui.rs` buttons `All`/`First half`/`Second half`, `DragValue` From/To, `Slider` Start/End, ISO bounds + `Showing ...` | 019: First half → `From 0 to 5`, 6/6 finite, plot 00:00–00:50; Second half → `6..11`, 6/6, 01:00–01:50; All → 0..11; dragging From/To and Start/End yielded e.g. `From 2 to 9`, `From 4 to 9`, `From 4 to 6`, with stats/plot/bounds updating; Start drag alone → `2..11`, 10/10. 016 halves → `0..72` and `72..144` (73 each). 2-step custom ranges clamp correctly. |
+| Static value + model-wide series | implemented + interactive QA | `read_station_static_values` / `read_global_series`; `station_ui.rs` static branch | 019 `bedlevel` at `sagarhooghli` → static `-6.8250 m` (matches CLI `-6.8250`); model-wide global plot/data accessible via Station tab when filtered; CLI/global values verified (`water_balance_Gravitational_Input`, 12 steps). |
+| File unload methods + disk safety | implemented + interactive QA | `panels.rs` group `✕` + `header.container_context_menu`; `app.rs` `UnloadSource`; `workspace_mgr.rs::unload_source`; `canvas.rs::remove_source` | Verified header `✕` on 019 `.his.nc` and header `✕` on `.geojson` + `.ldb`; right-click group menu `Remove file from app (disk file untouched)` on `.nc` (2 layers) and `.pli`; group context also offers `Zoom to file`. Each toast reported `Removed <file> from app: N layer(s) unloaded (file on disk untouched)`; other files/layers stayed; removed station markers/selection cleared; `sha256sum` and existence unchanged for every source (`.his.nc`, `.nc`, `.pli`, `.geojson`, `.ldb`). Removing last file showed Welcome (`No layers loaded` + drop card/recents). |
+| Per-layer Remove / undo vs unload undo clear | implemented + interactive QA | `RemoveLayer` snapshot; `unload_source` clears `undo_stack`/`redo_stack`; `file_groups` orphan fallback | Right-click layer Remove works (`BoB v4 edges` and `Domain LDB` rows removed; Ctrl+Z restored layer). After unload Ctrl+Z does nothing (nothing reappears); later layer Remove + Ctrl+Z works again (new undo entry). Documented limitation: reopen unloaded file from disk/Recents/drag-drop; unload never modifies disk. |
+| CLI `stations` / `series` valid + error cases | implemented + interactive QA | `crates/d3d-cli/src/main.rs` `cmd_stations`/`cmd_series`/`resolve_time_range`; `crates/d3d-cli/tests/phase2c_stations.rs` | 019/016 `stations` exit 0; `series` 019 station/global/static/time-range outputs match schema; missing `--station` for per-station var, model-wide + `--station`, invalid/out-of-range/reversed `--time-range` exit `2`; unknown station/var exit `7`; `stations` on `tiny_grid.nc` exit `3`; missing file exit `5`; `--timeout 0` still exits `0` (CPU-only, no timeout watch). Workspace `--kind stations` add-layer/validate exit 0. |
+| Screenshot | completed after t1z plot-label fix (see note) | `docs/screenshots/station-series.png` | Target 1920×1080 fullscreen: 019 map with 5 station markers/labels (sagarhooghli selected), Station tab with filtered variable list (`water`), `waterlevel` plot + stats + active First-half range filter; pointer parked on blank left panel; no toast/tooltip/notification. Captured after relaunching 15:24 release build (see final QA note). |
+
+**Known accepted limits:** unload clears undo/redo (reopen from disk); station names hidden
+above 40 stations; `*_his.nc` remains non-mesh (no 2D rendering/playback/animation; CLI
+`render`/`animate` exit `3` and skip `stations` workspace layers); human first-time
+discoverability session remains separate.
+
 ## Bottom line
 
 All Phase 1 shortcuts listed in the audit prompt are present in code (`F1`, `?`, `F3`, `Tab`,
@@ -111,3 +141,7 @@ All Phase 1 shortcuts listed in the audit prompt are present in code (`F1`, `?`,
 layer is exposed via per-row button, double-click, right-click menu, and Inspector button with
 CPU-bounds fallback. Accepted/deferred polish: collapse animation, north arrow, metadata shimmer, tabular numerals,
 reduced-motion handling, edge-color picker. Several visual/interaction items still require a human GUI pass.
+
+Phase 2c station history explorer (`*_his.nc`) and unload-file were interactively
+verified on 2026-12-28 (see addendum above); one QA-found issue (overlapping plot x-axis
+endpoint labels) was fixed by t1z before final screenshot recapture.
