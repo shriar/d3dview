@@ -214,10 +214,12 @@ cargo build --release --workspace --bins --examples
 
 The installer verifies prerequisites, builds `d3dview` + `d3d-cli`, installs them to
 `~/.local/bin` (or `--prefix DIR` / `--system` `/usr/local`), installs the desktop entry
-(`d3dview.desktop`), scalable icon and docs, prints a `PATH` hint if needed, and reports the
-installed versions. `--no-desktop` skips the launcher/icon. The GUI needs a Wayland or X11
-session with a Vulkan or OpenGL driver; `d3d-cli` works headless (use `--backend cpu` with
-Mesa lavapipe / `vulkan-swrast`).
+(`d3dview.desktop`), scalable icon, docs and the agent skill, prints a `PATH` hint if needed,
+and reports the installed versions. `--no-desktop` skips the launcher/icon; default `~/.local`
+user installs also symlink the skill into existing agent skill dirs (see
+[Agent skill](#agent-skill)). `--no-skill-links` disables that linking. The GUI needs a
+Wayland or X11 session with a Vulkan or OpenGL driver; `d3d-cli` works headless (use
+`--backend cpu` with Mesa lavapipe / `vulkan-swrast`).
 
 ## Install on Windows
 
@@ -225,8 +227,9 @@ Prebuilt **64-bit Windows 10/11** packages from
 [GitHub Releases](https://github.com/shriar/d3dview/releases/latest):
 
 - `d3dview-0.1.0-windows-x86_64.zip` — **recommended**: portable folder with `d3dview.exe`,
-  `d3d-cli.exe`, all required netCDF/HDF5/VC-runtime DLLs, `README-WINDOWS.txt`, example grid.
-  No installer and no separate NetCDF installation needed.
+  `d3d-cli.exe`, all required netCDF/HDF5/VC-runtime DLLs, `skills\d3dview\SKILL.md`,
+  `README-WINDOWS.txt`, docs and example grid. No installer and no separate NetCDF
+  installation needed.
 - `d3dview.exe` + `.sha256` — standalone GUI executable (same binary as in the zip; it needs
   the DLLs from the zip in its folder to run, so most users should download the zip).
 - `d3dview-0.1.0-windows-x86_64.zip.sha256` — SHA-256 checksum.
@@ -254,6 +257,27 @@ driver for the GUI; `d3d-cli` metadata commands (`inspect`, `times`, `stations`,
 
 Full Windows details, checksum commands and cross-compilation from source:
 [`docs/installation.md`](docs/installation.md#windows-x86_64).
+
+## Agent skill
+
+[`skills/d3dview/SKILL.md`](skills/d3dview/SKILL.md) is a portable Agent Skill that teaches
+coding agents (OpenCode, Claude Code, Codex, and other skill-aware harnesses) to drive
+`d3d-cli`/`d3dview` — inspect, validate, query, render, animate, station series, workspaces
+and batch jobs — using the CLI's JSON contract and exit codes.
+
+- **Linux release tarball / source install**: `install.sh` installs the skill to
+  `~/.local/share/doc/d3dview/skills/d3dview/SKILL.md`. For the default `~/.local` user
+  install it also symlinks that folder into existing agent skill directories
+  (`~/.config/opencode/skills/d3dview`, `~/.agents/skills/d3dview`,
+  `~/.claude/skills/d3dview`); `--uninstall` removes those links, and `--no-skill-links`
+  skips linking. System/custom-prefix installs install the skill under the prefix and print
+  its path; link or copy it into your agent's skills directory manually.
+- **Windows release zip**: the skill is included at `skills\d3dview\SKILL.md`. Copy the
+  `skills\d3dview` folder to `%USERPROFILE%\.config\opencode\skills\d3dview` (OpenCode) or
+  `%USERPROFILE%\.agents\skills\d3dview` (shared agents directory) to enable it.
+- **Repo checkout**: point your agent at `skills/d3dview` (or copy it to your global skills
+  directory). The skill is concise and links to `docs/cli.md` and `d3d-cli --describe --json`
+  for the full reference.
 
 ## Quick start
 
@@ -458,16 +482,17 @@ WIN_TARGET_DIR=... WIN_NETCDF_ROOT=... bash scripts/package_windows.sh 0.1.0
 
 `scripts/package_windows.sh` stages `d3dview.exe`, `d3d-cli.exe`, the minimal transitive
 netcdf/HDF5/VC-runtime DLL closure (computed from PE imports), `README-WINDOWS.txt`,
-`examples/tiny_grid.nc` and docs, then writes
+`examples/tiny_grid.nc`, `skills/d3dview/SKILL.md` and docs, then writes
 `dist/d3dview-<version>-windows-x86_64.zip` + `.sha256` and the standalone
 `dist/d3dview.exe` + `.sha256`. The zip + standalone exe/checksums are attached to
 [GitHub Releases](https://github.com/shriar/d3dview/releases/latest).
 
 The tarball (`dist/d3dview-0.1.0-linux-x86_64.tar.gz` by default) contains `install.sh`,
 `bin/d3dview`, `bin/d3d-cli`, `share/doc/d3dview/{README.md, AGENTS.md, LICENSE,
-RUNTIME-DEPS.md, docs/, examples/tiny_grid.nc}`, `share/applications/d3dview.desktop`, and the
-scalable icon `share/icons/hicolor/scalable/apps/d3dview.svg` (source:
-[`assets/d3dview.svg`](assets/d3dview.svg)). The verified tarball + `.sha256` are attached to
+RUNTIME-DEPS.md, docs/, skills/d3dview/SKILL.md, examples/tiny_grid.nc}`,
+`share/applications/d3dview.desktop`, and the scalable icon
+`share/icons/hicolor/scalable/apps/d3dview.svg` (source: [`assets/d3dview.svg`](assets/d3dview.svg)).
+The verified tarball + `.sha256` are attached to
 [GitHub Releases](https://github.com/shriar/d3dview/releases/latest).
 `bash scripts/clean_env_test.sh [tarball]` accepts an optional tarball path (defaults to
 `dist/d3dview-0.1.0-linux-x86_64.tar.gz`).

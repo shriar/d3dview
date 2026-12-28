@@ -26,6 +26,7 @@ cd d3dview-0.1.0-linux-x86_64
 ./install.sh --prefix "$HOME/.local"
 ./install.sh --system             # installs to /usr/local, uses sudo if needed
 ./install.sh --no-desktop         # skip desktop entry/icon
+./install.sh --no-skill-links     # do not symlink the agent skill into user skill dirs
 ./install.sh --uninstall          # remove default ~/.local install later
 ```
 
@@ -38,9 +39,35 @@ The installer writes:
 | `~/.local/share/applications/d3dview.desktop` | app-launcher entry `d3dview` |
 | `~/.local/share/icons/hicolor/scalable/apps/d3dview.svg` | scalable icon |
 | `~/.local/share/doc/d3dview/` | README, AGENTS.md, LICENSE, RUNTIME-DEPS.md (tarball), docs/, example grid |
+| `~/.local/share/doc/d3dview/skills/d3dview/SKILL.md` | Agent Skill for coding agents (also see [Agent skill](#agent-skill)) |
+
+For the default `~/.local` user install, the installer also creates symlinks
+`~/.config/opencode/skills/d3dview`, `~/.agents/skills/d3dview` and/or
+`~/.claude/skills/d3dview` when the corresponding parent directory already exists, so
+skill-aware agents pick up the d3dview skill automatically. Existing non-installer skill
+entries are left untouched; `--no-skill-links` disables linking; `--uninstall` removes links
+it owns. System (`--system`) and custom-prefix installs install the skill under that prefix
+only and print the path to link/copy into your agent's skills directory.
 
 If `~/.local/bin` is not on your `PATH`, the installer prints the `export PATH=...` line to add
 to your shell profile. You can also launch the GUI from your desktop application menu.
+
+### Agent skill
+
+`skills/d3dview/SKILL.md` teaches coding agents to use `d3d-cli`/`d3dview` (JSON contract,
+exit codes, headless `--backend cpu`, inspect/times/stations/series/stats/validate/query/
+render/animate/workspace/batch recipes). To enable it manually after any install:
+
+```bash
+mkdir -p ~/.config/opencode/skills
+ln -sfn ~/.local/share/doc/d3dview/skills/d3dview ~/.config/opencode/skills/d3dview
+# or for a shared agents directory:
+mkdir -p ~/.agents/skills
+ln -sfn ~/.local/share/doc/d3dview/skills/d3dview ~/.agents/skills/d3dview
+```
+
+Agents load it when a Delft3D/NetCDF task matches; the skill points to
+`d3d-cli --describe --json` and `docs/cli.md` for the full CLI reference.
 
 ### Runtime dependencies
 
@@ -85,8 +112,9 @@ cd d3dview
 ```
 
 The script checks for `cargo`/`pkg-config netcdf`, runs
-`cargo build --release --workspace --bins`, installs both binaries plus desktop entry/icon/docs,
-and prints the installed versions. It is safe to re-run (overwrites the installed binaries).
+`cargo build --release --workspace --bins`, installs both binaries plus desktop entry/icon/
+docs/agent skill, and prints the installed versions. It is safe to re-run (overwrites the
+installed binaries; `--no-skill-links` skips user skill-dir symlinks).
 Manual build without installing:
 
 ```bash
@@ -105,8 +133,10 @@ Use the same prefix/system option you installed with:
 ./install.sh --system --uninstall                  # /usr/local install
 ```
 
-Removes `d3dview`, `d3d-cli`, the desktop entry, icon and installed documentation from that
-prefix. User settings/data (`~/.config/d3dview`, `~/.local/share/d3dview`) are intentionally kept.
+Removes `d3dview`, `d3d-cli`, the desktop entry, icon, installed documentation/agent skill from
+that prefix, and any `d3dview` skill symlinks in `~/.config/opencode/skills`,
+`~/.agents/skills` and `~/.claude/skills` that point into the removed docs directory. User
+settings/data (`~/.config/d3dview`, `~/.local/share/d3dview`) are intentionally kept.
 
 ## 4. Linux — troubleshooting
 
@@ -125,6 +155,11 @@ prefix. User settings/data (`~/.config/d3dview`, `~/.local/share/d3dview`) are i
   `update-desktop-database ~/.local/share/applications`. The installer rewrites `Exec=` and
   `TryExec=` to the absolute installed binary path, so custom prefixes work even if their
   `bin` directory is not on `PATH`; for CLI use, add the prefix `bin` directory to `PATH`.
+- **Agent skill not discovered** — check that `~/.local/share/doc/d3dview/skills/d3dview/SKILL.md`
+  exists (or use the source path `skills/d3dview/SKILL.md`) and symlink/copy that folder into
+  your agent's skills directory (for example `~/.config/opencode/skills/d3dview`). Custom
+  prefix/system installs do not create user symlinks automatically; use `--no-skill-links`
+  only if you want to suppress them for default `~/.local` installs.
 
 ## Windows x86_64
 
@@ -138,7 +173,7 @@ From <https://github.com/shriar/d3dview/releases/latest>:
 
 | Asset | Purpose |
 |---|---|
-| `d3dview-0.1.0-windows-x86_64.zip` | **Recommended** portable bundle: both exes, all required DLLs, docs and `examples/tiny_grid.nc` |
+| `d3dview-0.1.0-windows-x86_64.zip` | **Recommended** portable bundle: both exes, all required DLLs, docs, agent skill and `examples/tiny_grid.nc` |
 | `d3dview-0.1.0-windows-x86_64.zip.sha256` | SHA-256 checksum for the zip |
 | `d3dview.exe` + `d3dview.exe.sha256` | Standalone GUI executable (same binary as in the zip; still needs the bundled DLLs next to it) |
 
@@ -179,9 +214,17 @@ The zip contains:
 | `d3dview.exe` | GUI binary (windowed subsystem) |
 | `d3d-cli.exe` | headless CLI |
 | `*.dll` | minimal dependency closure (`netcdf.dll`, `hdf5.dll`, `hdf5_hl.dll`, `libcurl.dll`, `libcrypto-3-x64.dll`, ICU, zlib, `vcruntime140*.dll`, `msvcp140*.dll`, …) |
-| `README-WINDOWS.txt` | quick start, requirements, uninstall |
+| `README-WINDOWS.txt` | quick start, requirements, agent skill, uninstall |
 | `README.md`, `installation.md`, `LICENSE` | documentation |
+| `skills\d3dview\SKILL.md` | Agent Skill for coding agents |
 | `examples/tiny_grid.nc` | example UGRID grid for smoke tests |
+
+**Agent skill on Windows:** there is no installer, so register the bundled
+`skills\d3dview\SKILL.md` by copying the `skills\d3dview` folder into your agent's skills
+directory — for example `%USERPROFILE%\.config\opencode\skills\d3dview` (OpenCode) or
+`%USERPROFILE%\.agents\skills\d3dview` (shared agents directory) — and skill-aware agents will
+load it when a Delft3D/NetCDF task matches. You can also point your agent directly at the
+extracted `skills\d3dview\SKILL.md`.
 
 ### 3. Requirements
 
@@ -217,8 +260,8 @@ This builds `d3dview.exe` + `d3d-cli.exe`, stages a headers-only copy with LF li
 (conda-forge Windows `H5pubconf.h` is CRLF, which `hdf5-metno-sys`'s build script does not
 parse; `H5_VERSION` is aligned with the host `pkg-config --modversion hdf5` so the build
 script's cross-compile runtime check passes), and runs `scripts/package_windows.sh`, which
-computes the transitive DLL closure from PE imports and writes
-`dist/d3dview-0.1.0-windows-x86_64.zip` (+ `.sha256`) and
+computes the transitive DLL closure from PE imports, bundles `skills/d3dview/SKILL.md` and
+docs, and writes `dist/d3dview-0.1.0-windows-x86_64.zip` (+ `.sha256`) and
 `dist/d3dview.exe` (+ `.sha256`). With binaries already built:
 
 ```bash

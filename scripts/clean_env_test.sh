@@ -26,6 +26,8 @@ test -f "${TINY}" || { echo "missing tiny fixture" >&2; exit 1; }
 test -f "${PKG}/share/applications/d3dview.desktop" || { echo "missing desktop entry" >&2; exit 1; }
 test -f "${PKG}/share/icons/hicolor/scalable/apps/d3dview.svg" || { echo "missing icon" >&2; exit 1; }
 test -f "${PKG}/share/doc/d3dview/README.md" || { echo "missing README" >&2; exit 1; }
+test -f "${PKG}/share/doc/d3dview/skills/d3dview/SKILL.md" || { echo "missing agent skill in tarball" >&2; exit 1; }
+grep -q "^name: d3dview$" "${PKG}/share/doc/d3dview/skills/d3dview/SKILL.md" || { echo "invalid skill frontmatter" >&2; exit 1; }
 
 echo "-- ldd (d3d-cli)"
 ldd "${CLI}" || true
@@ -46,6 +48,7 @@ test -f "${INSTALL_PREFIX}/share/icons/hicolor/scalable/apps/d3dview.svg" || { e
 test -f "${INSTALL_PREFIX}/share/doc/d3dview/README.md" || { echo "installer missing docs" >&2; exit 1; }
 test -f "${INSTALL_PREFIX}/share/doc/d3dview/examples/tiny_grid.nc" || { echo "installer missing examples/tiny_grid.nc" >&2; exit 1; }
 test -f "${INSTALL_PREFIX}/share/doc/d3dview/AGENTS.md" || { echo "installer missing AGENTS.md doc" >&2; exit 1; }
+test -f "${INSTALL_PREFIX}/share/doc/d3dview/skills/d3dview/SKILL.md" || { echo "installer missing agent skill" >&2; exit 1; }
 grep -q "^Exec=${INSTALL_PREFIX}/bin/d3dview %F$" "${INSTALL_PREFIX}/share/applications/d3dview.desktop" || { echo "desktop Exec not rewritten" >&2; exit 1; }
 grep -q "^TryExec=${INSTALL_PREFIX}/bin/d3dview$" "${INSTALL_PREFIX}/share/applications/d3dview.desktop" || { echo "desktop TryExec not rewritten" >&2; exit 1; }
 "${INSTALL_PREFIX}/bin/d3d-cli" --version
@@ -62,6 +65,38 @@ test -x "${INSTALL_PREFIX2}/bin/d3dview" || { echo "prebuilt installer missing d
 test -f "${INSTALL_PREFIX2}/share/doc/d3dview/examples/tiny_grid.nc" || { echo "prebuilt installer missing examples" >&2; exit 1; }
 bash "${PKG}/install.sh" --prefix "${INSTALL_PREFIX2}" --uninstall >/dev/null
 echo "installer + checksum + uninstall ok"
+
+echo "-- default user install auto-links agent skill"
+SKILL_HOME="${WORK}/skill_home"
+mkdir -p "${SKILL_HOME}/.config/opencode" "${SKILL_HOME}/.agents" "${SKILL_HOME}/.claude"
+HOME="${SKILL_HOME}" bash "${PKG}/install.sh" --tarball "${TARBALL}" >/dev/null
+test -f "${SKILL_HOME}/.local/share/doc/d3dview/skills/d3dview/SKILL.md" || { echo "default install missing skill" >&2; exit 1; }
+for base in ".config/opencode/skills" ".agents/skills" ".claude/skills"; do
+  test -L "${SKILL_HOME}/${base}/d3dview" || { echo "missing skill link ${base}/d3dview" >&2; exit 1; }
+  test -f "${SKILL_HOME}/${base}/d3dview/SKILL.md" || { echo "broken skill link ${base}/d3dview" >&2; exit 1; }
+done
+HOME="${SKILL_HOME}" bash "${PKG}/install.sh" --tarball "${TARBALL}" --uninstall >/dev/null
+for base in ".config/opencode/skills" ".agents/skills" ".claude/skills"; do
+  test ! -L "${SKILL_HOME}/${base}/d3dview" || { echo "uninstall left skill link ${base}/d3dview" >&2; exit 1; }
+done
+test ! -e "${SKILL_HOME}/.local/share/doc/d3dview/skills/d3dview" || { echo "uninstall left installed skill" >&2; exit 1; }
+# --no-skill-links leaves existing skill dirs untouched
+SKILL_HOME2="${WORK}/skill_home_nolink"
+mkdir -p "${SKILL_HOME2}/.config/opencode"
+HOME="${SKILL_HOME2}" bash "${PKG}/install.sh" --tarball "${TARBALL}" --no-skill-links >/dev/null
+test -f "${SKILL_HOME2}/.local/share/doc/d3dview/skills/d3dview/SKILL.md" || { echo "no-link install missing skill" >&2; exit 1; }
+test ! -L "${SKILL_HOME2}/.config/opencode/skills/d3dview" || { echo "--no-skill-links still created a link" >&2; exit 1; }
+HOME="${SKILL_HOME2}" bash "${PKG}/install.sh" --tarball "${TARBALL}" --uninstall >/dev/null
+# An existing user-owned skill directory is never overwritten or removed by install/uninstall.
+SKILL_HOME3="${WORK}/skill_home_existing"
+mkdir -p "${SKILL_HOME3}/.config/opencode/skills/d3dview"
+echo "custom user skill" > "${SKILL_HOME3}/.config/opencode/skills/d3dview/SKILL.md"
+HOME="${SKILL_HOME3}" bash "${PKG}/install.sh" --tarball "${TARBALL}" >/dev/null
+test ! -L "${SKILL_HOME3}/.config/opencode/skills/d3dview" || { echo "installer replaced existing user skill with symlink" >&2; exit 1; }
+grep -q "^custom user skill$" "${SKILL_HOME3}/.config/opencode/skills/d3dview/SKILL.md" || { echo "installer overwrote existing user skill" >&2; exit 1; }
+HOME="${SKILL_HOME3}" bash "${PKG}/install.sh" --tarball "${TARBALL}" --uninstall >/dev/null
+grep -q "^custom user skill$" "${SKILL_HOME3}/.config/opencode/skills/d3dview/SKILL.md" || { echo "uninstaller removed existing user skill" >&2; exit 1; }
+echo "agent skill install/link/uninstall ok"
 
 mkdir -p "${WORK}/home" "${WORK}/cfg" "${WORK}/data" "${WORK}/out" "${WORK}/run"
 chmod 700 "${WORK}/run"

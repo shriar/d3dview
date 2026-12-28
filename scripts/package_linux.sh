@@ -19,6 +19,7 @@ cp target/release/d3d-cli "${STAGE}/bin/d3d-cli"
 strip "${STAGE}/bin/d3dview" "${STAGE}/bin/d3d-cli" 2>/dev/null || true
 cp README.md AGENTS.md LICENSE "${STAGE}/share/doc/d3dview/"
 cp -r docs "${STAGE}/share/doc/d3dview/"
+cp -r skills "${STAGE}/share/doc/d3dview/"
 cp assets/d3dview.svg "${STAGE}/share/icons/hicolor/scalable/apps/d3dview.svg"
 cp packaging/d3dview.desktop "${STAGE}/share/applications/d3dview.desktop"
 cp scripts/install.sh "${STAGE}/install.sh"

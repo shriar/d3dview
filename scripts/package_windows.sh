@@ -42,6 +42,7 @@ mkdir -p "${STAGE}/examples"
 cp "${TARGET_DIR}/d3dview.exe" "${STAGE}/d3dview.exe"
 cp "${TARGET_DIR}/d3d-cli.exe" "${STAGE}/d3d-cli.exe"
 cp crates/d3d-cli/tests/fixtures/tiny_grid.nc "${STAGE}/examples/tiny_grid.nc" 2>/dev/null || true
+cp -r skills "${STAGE}/"
 cp README.md LICENSE docs/installation.md "${STAGE}/" 2>/dev/null || true
 
 python3 - "${STAGE}" "${NETCDF_ROOT}" <<'PY'
@@ -147,6 +148,13 @@ Extract this entire folder and run:
 
 Keep the bundled DLL files (netcdf.dll, hdf5.dll, ...) in the same folder as the exes.
 No separate NetCDF installation is required when using this zip.
+
+Agent skill:
+  skills\d3dview\SKILL.md teaches coding agents to drive d3dview.exe / d3d-cli.exe.
+  Copy or symlink the skills\d3dview folder into your agent's skills directory, e.g.
+    %USERPROFILE%\.config\opencode\skills\d3dview
+    %USERPROFILE%\.agents\skills\d3dview
+  and the agent will load it when a Delft3D / NetCDF task matches.
 
 Requirements:
   - 64-bit Windows 10/11.

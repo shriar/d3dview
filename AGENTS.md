@@ -243,8 +243,19 @@ opening a `.mdu` / dropping a folder), not by `d3d-cli`; for the CLI pass the `*
   (default), `--prefix DIR`, or `--system` (`/usr/local`), supports `--tarball FILE` for
   prebuilt release archives and `--uninstall`; it never removes user config/data.
 - `scripts/package_linux.sh <version>` builds `dist/d3dview-<version>-linux-x86_64.tar.gz`
-  (includes `install.sh`) + `.sha256`; `scripts/clean_env_test.sh` extracts it and checks the
-  CLI, tarball installer/uninstaller and GUI smoke when a display is available.
+  (includes `install.sh` + `share/doc/d3dview/skills/d3dview/SKILL.md`) + `.sha256`;
+  `scripts/clean_env_test.sh` extracts it and checks the CLI, tarball installer/uninstaller,
+  agent-skill install/auto-link/uninstall and GUI smoke when a display is available.
+- Portable agent skill: `skills/d3dview/SKILL.md` (YAML frontmatter `name: d3dview`,
+  trigger-rich description; concise d3d-cli JSON contract, exit codes, headless `--backend cpu`
+  rule and inspect/times/stations/series/stats/validate/query/render/animate/workspace/batch
+  recipes). Keep it in sync when CLI flags/contracts change. `install.sh` installs it to
+  `$PREFIX/share/doc/d3dview/skills/d3dview/SKILL.md`; for default `~/.local` non-root
+  installs it symlinks that folder into existing `~/.config/opencode/skills`,
+  `~/.agents/skills` and/or `~/.claude/skills` dirs (`--no-skill-links` disables; uninstall
+  removes only symlinks pointing into the installed docs dir). `package_windows.sh` copies
+  `skills/` into the zip (`skills/d3dview/SKILL.md`) and `README-WINDOWS.txt` + docs explain
+  copying it into `%USERPROFILE%\.config\opencode\skills` or `%USERPROFILE%\.agents\skills`.
 - Windows x86_64 binaries are built with the Rust `x86_64-pc-windows-msvc` target via
   `cargo-xwin` (clang/lld/llvm-rc) against a conda-forge win-64 `libnetcdf` environment
   (`micromamba create -y -p /tmp/opencode/win/netcdf -c conda-forge --platform win-64 libnetcdf`).

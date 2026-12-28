@@ -10,6 +10,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 PREFIX="${D3DVIEW_PREFIX:-${HOME}/.local}"
 TARBALL=""
 DO_DESKTOP=1
+DO_SKILL_LINKS=1
 DO_UNINSTALL=0
 
 usage() {
@@ -24,7 +25,8 @@ Options:
   --tarball FILE   Install from a release tarball
                    (d3dview-<version>-linux-x86_64.tar.gz) instead of building source
   --no-desktop     Do not install the desktop entry/icon
-  --uninstall      Remove installed binaries, desktop entry, icon and docs
+  --no-skill-links Do not symlink the agent skill into existing user agent skill dirs
+  --uninstall      Remove installed binaries, desktop entry, icon, docs and skill links
   -h, --help       Show this help
 
 Source mode installs build prerequisites check → `cargo build --release --workspace --bins`.
@@ -35,6 +37,9 @@ Installed files (default prefix ~/.local):
   share/applications/d3dview.desktop
   share/icons/hicolor/scalable/apps/d3dview.svg
   share/doc/d3dview/ (README, docs, LICENSE, example grid)
+  share/doc/d3dview/skills/d3dview/SKILL.md (agent skill; for a default ~/.local user
+      install it is symlinked into existing ~/.config/opencode/skills, ~/.agents/skills
+      and ~/.claude/skills directories; disable with --no-skill-links)
 USAGE
 }
 
@@ -54,6 +59,8 @@ while [[ $# -gt 0 ]]; do
       TARBALL="${1#*=}"; shift ;;
     --no-desktop)
       DO_DESKTOP=0; shift ;;
+    --no-skill-links)
+      DO_SKILL_LINKS=0; shift ;;
     --uninstall)
       DO_UNINSTALL=1; shift ;;
     -h|--help)
@@ -87,6 +94,7 @@ BIN_DIR="${PREFIX}/bin"
 APP_DIR="${PREFIX}/share/applications"
 ICON_DIR="${PREFIX}/share/icons/hicolor/scalable/apps"
 DOC_DIR="${PREFIX}/share/doc/d3dview"
+SKILL_TARGET="${DOC_DIR}/skills/d3dview"
 
 SUDO=""
 if [[ "$(id -u)" -ne 0 ]]; then
@@ -102,6 +110,60 @@ run_install() {
 run_cmd() {
   # shellcheck disable=SC2086
   ${SUDO} "$@"
+}
+
+remove_skill_links() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    return 0
+  fi
+  local link dest
+  for link in \
+    "${HOME}/.config/opencode/skills/d3dview" \
+    "${HOME}/.agents/skills/d3dview" \
+    "${HOME}/.claude/skills/d3dview"; do
+    if [[ -L "${link}" ]]; then
+      dest="$(readlink "${link}" 2>/dev/null || true)"
+      if [[ "${dest}" == "${SKILL_TARGET}" || "${dest}" == "${DOC_DIR}"/* ]]; then
+        rm -f "${link}" 2>/dev/null || true
+      fi
+    fi
+  done
+}
+
+install_skill_links() {
+  if [[ "${DO_SKILL_LINKS}" -ne 1 || ! -f "${SKILL_TARGET}/SKILL.md" ]]; then
+    return 0
+  fi
+  if [[ "$(id -u)" -eq 0 || "${PREFIX}" != "${HOME}/.local" ]]; then
+    return 0
+  fi
+  local base link dest
+  local -a bases=() linked=() skipped=()
+  if [[ -d "${HOME}/.config/opencode" ]]; then bases+=("${HOME}/.config/opencode/skills"); fi
+  if [[ -d "${HOME}/.agents" ]]; then bases+=("${HOME}/.agents/skills"); fi
+  if [[ -d "${HOME}/.claude" ]]; then bases+=("${HOME}/.claude/skills"); fi
+  for base in "${bases[@]}"; do
+    mkdir -p "${base}" 2>/dev/null || continue
+    link="${base}/d3dview"
+    if [[ -L "${link}" ]]; then
+      dest="$(readlink "${link}" 2>/dev/null || true)"
+      if [[ "${dest}" == "${SKILL_TARGET}" || "${dest}" == "${DOC_DIR}"/* ]]; then
+        if ln -sfn "${SKILL_TARGET}" "${link}"; then linked+=("${link}"); fi
+      else
+        skipped+=("${link}")
+      fi
+    elif [[ -e "${link}" ]]; then
+      skipped+=("${link}")
+    elif ln -s "${SKILL_TARGET}" "${link}"; then
+      linked+=("${link}")
+    fi
+  done
+  if [[ "${#linked[@]}" -gt 0 ]]; then
+    echo "    skill links: ${linked[*]}"
+  fi
+  if [[ "${#skipped[@]}" -gt 0 ]]; then
+    echo "    skill:   kept existing non-installer skill at ${skipped[*]}"
+  fi
 }
 
 print_runtime_deps() {
@@ -134,13 +196,14 @@ DEPS
 
 if [[ "${DO_UNINSTALL}" -eq 1 ]]; then
   echo "==> Uninstalling d3dview from ${PREFIX}"
+  remove_skill_links
   run_cmd rm -f "${BIN_DIR}/d3dview" "${BIN_DIR}/d3d-cli"
   run_cmd rm -f "${APP_DIR}/d3dview.desktop" "${ICON_DIR}/d3dview.svg"
   run_cmd rm -rf "${DOC_DIR}"
   if command -v update-desktop-database >/dev/null 2>&1 && [[ -d "${APP_DIR}" ]]; then
     ${SUDO} update-desktop-database "${APP_DIR}" >/dev/null 2>&1 || true
   fi
-  echo "Removed d3dview, d3d-cli, desktop entry, icon and docs."
+  echo "Removed d3dview, d3d-cli, desktop entry, icon, docs and agent-skill links."
   echo "User configuration/data (e.g. ~/.config/d3dview, ~/.local/share/d3dview) were kept."
   exit 0
 fi
@@ -275,6 +338,21 @@ if [[ -n "${DOC_SRC}" ]]; then
   fi
 fi
 
+# Install the agent skill folder when available (release package or source checkout).
+SKILL_SRC=""
+for cand in \
+  "${SOURCE_ROOT}/share/doc/d3dview/skills/d3dview" \
+  "${SOURCE_ROOT}/skills/d3dview" \
+  "${REPO_ROOT}/skills/d3dview"; do
+  if [[ -f "${cand}/SKILL.md" ]]; then SKILL_SRC="${cand}"; break; fi
+done
+if [[ -n "${SKILL_SRC}" ]]; then
+  run_cmd rm -rf "${SKILL_TARGET}"
+  run_install -d "${SKILL_TARGET}"
+  run_cmd cp -r "${SKILL_SRC}/." "${SKILL_TARGET}/"
+  run_cmd chmod -R a+rX "${DOC_DIR}/skills"
+fi
+
 echo "==> Installed:"
 "${BIN_DIR}/d3dview" --version || true
 "${BIN_DIR}/d3d-cli" --version || true
@@ -282,6 +360,13 @@ echo "    binary:  ${BIN_DIR}/d3dview"
 echo "    CLI:     ${BIN_DIR}/d3d-cli"
 if [[ "${DO_DESKTOP}" -eq 1 ]]; then
   echo "    launcher: ${APP_DIR}/d3dview.desktop (app menu entry 'd3dview')"
+fi
+if [[ -f "${SKILL_TARGET}/SKILL.md" ]]; then
+  echo "    skill:   ${SKILL_TARGET}/SKILL.md"
+  if [[ "${PREFIX}" != "${HOME}/.local" ]] && [[ "$(id -u)" -ne 0 ]]; then
+    echo "             copy or symlink that folder into your agent's skills directory to enable it"
+  fi
+  install_skill_links
 fi
 
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
