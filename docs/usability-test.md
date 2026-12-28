@@ -67,6 +67,6 @@ Automated/agent-executed checks (a human first-time run on a clean profile is st
 
 - Human first-time usability session on a clean profile (steps 1–7 timing/confusions) not yet run;
   agent walkthrough above covers functionality, not human discoverability.
-- Pointer drag-reorder in Layers tree (right-click Move up/down works), collapse animation, north
-  arrow, metadata shimmer, reduced-motion handling and an edge-color picker are deferred polish.
+- Collapse animation, north arrow, metadata shimmer, reduced-motion handling and an edge-color
+  picker are deferred polish (layer drag-and-drop reorder + right-click Move up/down work).
 - Windows port deferred (`task122`); Linux-only acceptance for v0.1.0.

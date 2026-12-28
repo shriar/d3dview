@@ -14,7 +14,8 @@ use d3d_core::pli::PliFile;
 use d3d_core::query::MeshQueryIndex;
 use d3d_core::stats::MeshStats;
 use d3d_core::{
-    Crs, DatasetInfo, LayerKind, LayerSpec, Mesh, SCHEMA_VERSION, StyleSpec, TimeAxis, Workspace,
+    Crs, D3dError, DatasetInfo, LayerKind, LayerSpec, Mesh, SCHEMA_VERSION, StyleSpec, TimeAxis,
+    Workspace,
 };
 use d3d_render::{Colormap, TileAabb, smart_default_range};
 
@@ -406,6 +407,37 @@ impl WorkspaceState {
         Some(id)
     }
 
+    /// Drag-and-drop layer reorder: places `dragged_id` immediately above (`above=true`, higher
+    /// z-order / later list index) or below (`above=false`) `target_id`. No-op when equal.
+    pub fn move_layer_relative(
+        &mut self,
+        dragged_id: &str,
+        target_id: &str,
+        above: bool,
+    ) -> Result<(), D3dError> {
+        if dragged_id == target_id {
+            return Ok(());
+        }
+        let layers = &mut self.workspace.layers;
+        let from = layers
+            .iter()
+            .position(|l| l.id == dragged_id)
+            .ok_or_else(|| D3dError::Validation(format!("layer id `{dragged_id}` not found")))?;
+        if !layers.iter().any(|l| l.id == target_id) {
+            return Err(D3dError::Validation(format!(
+                "layer id `{target_id}` not found"
+            )));
+        }
+        let layer = layers.remove(from);
+        let target_pos = layers
+            .iter()
+            .position(|l| l.id == target_id)
+            .expect("target checked above");
+        let insert = if above { target_pos + 1 } else { target_pos };
+        layers.insert(insert, layer);
+        Ok(())
+    }
+
     /// Adds a scalar-free grid geometry layer: `flat` (flat fill + edges), `edges` (grid lines
     /// only) or `nodes` (mesh nodes). Lets users inspect the mesh itself, not only a scalar field.
     pub fn add_grid_layer(&mut self, source_key: &str, mode: &str) -> Option<String> {
@@ -688,6 +720,44 @@ mod tests {
         // Unsupported projected CRS is still refused clearly
         assert!(check_crs_compatible(Some(&wgs), &other).is_err());
         assert!(check_crs_compatible(None, &utm).is_ok());
+    }
+
+    #[test]
+    fn drag_reorder_relative_positions() {
+        let mut st = WorkspaceState::default();
+        for id in ["a", "b", "c"] {
+            st.workspace
+                .add_layer(LayerSpec {
+                    id: id.into(),
+                    name: id.into(),
+                    source: "g.nc".into(),
+                    kind: LayerKind::MeshFill,
+                    visible: true,
+                    style: StyleSpec::default(),
+                    scalar: None,
+                    time_axis: None,
+                })
+                .unwrap();
+        }
+        // initial z-order bottom->top: a, b, c (display: c, b, a)
+        // drag a above c (top) -> b, c, a
+        st.move_layer_relative("a", "c", true).unwrap();
+        let ids = |st: &WorkspaceState| -> Vec<String> {
+            st.workspace.layers.iter().map(|l| l.id.clone()).collect()
+        };
+        assert_eq!(ids(&st), vec!["b", "c", "a"]);
+        // drag a below b -> a, b, c
+        st.move_layer_relative("a", "b", false).unwrap();
+        assert_eq!(ids(&st), vec!["a", "b", "c"]);
+        // drag a above b -> b, a, c (display c, a, b)
+        st.move_layer_relative("a", "b", true).unwrap();
+        assert_eq!(ids(&st), vec!["b", "a", "c"]);
+        // self drop is a no-op; unknown ids error
+        st.move_layer_relative("a", "a", true).unwrap();
+        assert_eq!(ids(&st), vec!["b", "a", "c"]);
+        assert!(st.move_layer_relative("nope", "a", true).is_err());
+        assert!(st.move_layer_relative("a", "nope", true).is_err());
+        assert_eq!(ids(&st), vec!["b", "a", "c"]);
     }
 
     #[test]

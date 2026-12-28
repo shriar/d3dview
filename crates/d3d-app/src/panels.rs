@@ -75,6 +75,11 @@ pub enum ShellAction {
         source_key: String,
         mode: String,
     },
+    MoveLayerRelative {
+        id: String,
+        target_id: String,
+        above: bool,
+    },
     AddTimeLayer {
         source_key: String,
         var_name: String,
@@ -92,6 +97,33 @@ pub enum ShellAction {
     SymmetricRange,
     ZoomInEdges,
     ForceEdgesToggle,
+}
+
+/// Drag-and-drop payload for reordering layer rows in the Layers tree.
+#[derive(Debug, Clone)]
+struct DraggedLayer {
+    id: String,
+}
+
+/// Small six-dot grip affordance (visual cue that a layer row can be dragged).
+fn drag_grip(ui: &mut egui::Ui, palette: Palette) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(9.0, 16.0), egui::Sense::hover());
+    let painter = ui.painter();
+    let color = if resp.hovered() {
+        palette.text_primary
+    } else {
+        palette.text_disabled
+    };
+    for dy in [-4.0_f32, 0.0, 4.0] {
+        for dx in [-1.8_f32, 1.8] {
+            painter.circle_filled(
+                egui::pos2(rect.center().x + dx, rect.center().y + dy),
+                1.0,
+                color,
+            );
+        }
+    }
+    resp.on_hover_text("Drag to reorder layer");
 }
 
 fn quality_label(q: Quality) -> &'static str {
@@ -503,7 +535,7 @@ pub fn show_left_panel(
                                     continue;
                                 };
                                 let is_active = ws.active_layer_id.as_deref() == Some(lid.as_str());
-                                let mut vis = layer.visible;
+                                let vis0 = layer.visible;
                                 let kind_tag = match layer.kind {
                                     LayerKind::MeshFill => {
                                         if layer.time_axis.is_some() {
@@ -519,94 +551,146 @@ pub fn show_left_panel(
                                         _ => "pli",
                                     },
                                 };
+                                let layer_full_name = layer.name.clone();
+                                let row_label = layer_row_label(&layer.name, &display_name);
+                                let drag_id = egui::Id::unique(("layer_row_drag", &lid));
+                                let is_being_dragged = ui.ctx().is_being_dragged(drag_id);
                                 let row_frame = Frame::NONE
-                                    .fill(if is_active {
+                                    .fill(if is_being_dragged {
+                                        // Opaque elevated card so the floating drag preview does
+                                        // not garble the row text underneath it.
+                                        palette.bg_elevated
+                                    } else if is_active {
                                         palette.bg_selected
                                     } else {
                                         Color32::TRANSPARENT
                                     })
+                                    .stroke(if is_being_dragged {
+                                        Stroke::new(1.0, palette.accent_primary)
+                                    } else {
+                                        Stroke::NONE
+                                    })
                                     .corner_radius(CornerRadius::same(spacing::RADIUS_SM))
                                     .inner_margin(Margin::symmetric(4, 2));
-                                let row_label = layer_row_label(&layer.name, &display_name);
-                                let row = row_frame
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.add_space(12.0);
-                                            if ui.checkbox(&mut vis, "").changed() {
-                                                actions.push(ShellAction::ToggleLayerVisible {
-                                                    id: lid.clone(),
-                                                    shift,
-                                                });
-                                            }
-                                            let lbl = ui.add(
-                                                egui::Button::new(
-                                                    RichText::new(&row_label)
-                                                        .size(12.0)
-                                                        .color(if vis {
-                                                            palette.text_primary
-                                                        } else {
-                                                            palette.text_disabled
-                                                        }),
-                                                )
-                                                .frame(false),
-                                            )
-                                            .on_hover_text(&layer.name);
-                                            if lbl.clicked() {
-                                                actions.push(ShellAction::SelectLayer(lid.clone()));
-                                            }
-                                            if lbl.double_clicked() {
-                                                actions.push(ShellAction::ZoomToLayer(lid.clone()));
-                                            }
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    if small_icon_button(
-                                                        ui,
-                                                        Icon::ZoomTo,
-                                                        "Zoom to layer (double-click)",
+                                let lid_for_row = lid.clone();
+                                let lid_for_menu = lid.clone();
+                                let lid_for_zoom = lid.clone();
+                                let drag_src = ui.dnd_drag_source(
+                                    drag_id,
+                                    DraggedLayer { id: lid.clone() },
+                                    |ui| {
+                                        row_frame.show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(2.0);
+                                                drag_grip(ui, palette);
+                                                let mut vis = vis0;
+                                                if ui.checkbox(&mut vis, "").changed() {
+                                                    actions.push(ShellAction::ToggleLayerVisible {
+                                                        id: lid_for_row.clone(),
+                                                        shift,
+                                                    });
+                                                }
+                                                let lbl = ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new(&row_label)
+                                                                .size(12.0)
+                                                                .color(if vis {
+                                                                    palette.text_primary
+                                                                } else {
+                                                                    palette.text_disabled
+                                                                }),
+                                                        )
+                                                        .frame(false),
                                                     )
-                                                    .clicked()
-                                                    {
-                                                        actions.push(ShellAction::ZoomToLayer(
-                                                            lid.clone(),
-                                                        ));
-                                                    }
-                                                    ui.label(
-                                                        RichText::new(kind_tag)
-                                                            .size(10.0)
-                                                            .color(palette.text_disabled),
-                                                    );
-                                                },
-                                            );
-                                        });
-                                    })
-                                    .response;
+                                                    .on_hover_text(&layer_full_name);
+                                                if lbl.clicked() {
+                                                    actions.push(ShellAction::SelectLayer(
+                                                        lid_for_row.clone(),
+                                                    ));
+                                                }
+                                                if lbl.double_clicked() {
+                                                    actions.push(ShellAction::ZoomToLayer(
+                                                        lid_for_row.clone(),
+                                                    ));
+                                                }
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if small_icon_button(
+                                                            ui,
+                                                            Icon::ZoomTo,
+                                                            "Zoom to layer (double-click)",
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            actions.push(ShellAction::ZoomToLayer(
+                                                                lid_for_zoom.clone(),
+                                                            ));
+                                                        }
+                                                        ui.label(
+                                                            RichText::new(kind_tag)
+                                                                .size(10.0)
+                                                                .color(palette.text_disabled),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        })
+                                    },
+                                );
+                                let row = drag_src.response;
+                                // Drop indicator + reorder action (drop above/below target row
+                                // depending on which half of the row the pointer is over).
+                                let rect = row.rect;
+                                let pointer_y = ui
+                                    .input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()))
+                                    .map(|p| p.y);
+                                let above = pointer_y.is_none_or(|y| y < rect.center().y);
+                                if let Some(payload) = row.dnd_hover_payload::<DraggedLayer>()
+                                    && payload.id != lid
+                                {
+                                    let y = if above { rect.top() } else { rect.bottom() };
+                                    ui.painter().line_segment(
+                                        [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+                                        Stroke::new(2.0, palette.accent_primary),
+                                    );
+                                }
+                                if let Some(payload) = row.dnd_release_payload::<DraggedLayer>()
+                                    && payload.id != lid
+                                {
+                                    actions.push(ShellAction::MoveLayerRelative {
+                                        id: payload.id.clone(),
+                                        target_id: lid.clone(),
+                                        above,
+                                    });
+                                }
                                 row.container_context_menu(|ui| {
                                     if ui.button("Zoom to layer").clicked() {
-                                        actions.push(ShellAction::ZoomToLayer(lid.clone()));
+                                        actions.push(ShellAction::ZoomToLayer(lid_for_menu.clone()));
                                         ui.close();
                                     }
                                     if ui.button("Move up").clicked() {
                                         actions.push(ShellAction::MoveLayer {
-                                            id: lid.clone(),
+                                            id: lid_for_menu.clone(),
                                             delta: 1,
                                         });
                                         ui.close();
                                     }
                                     if ui.button("Move down").clicked() {
                                         actions.push(ShellAction::MoveLayer {
-                                            id: lid.clone(),
+                                            id: lid_for_menu.clone(),
                                             delta: -1,
                                         });
                                         ui.close();
                                     }
                                     if ui.button("Duplicate").clicked() {
-                                        actions.push(ShellAction::DuplicateLayer(lid.clone()));
+                                        actions.push(ShellAction::DuplicateLayer(lid_for_menu.clone()));
                                         ui.close();
                                     }
                                     ui.separator();
                                     if ui.button("Remove").clicked() {
-                                        actions.push(ShellAction::RemoveLayer(lid.clone()));
+                                        actions.push(ShellAction::RemoveLayer(lid_for_menu.clone()));
                                         ui.close();
                                     }
                                 });

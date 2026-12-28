@@ -1726,6 +1726,16 @@ impl D3dApp {
                         self.needs_render = true;
                     }
                 }
+                ShellAction::MoveLayerRelative {
+                    id,
+                    target_id,
+                    above,
+                } => {
+                    self.ws.snapshot();
+                    if self.ws.move_layer_relative(&id, &target_id, above).is_ok() {
+                        self.needs_render = true;
+                    }
+                }
                 ShellAction::ZoomToLayer(id) => {
                     let src = self.ws.workspace.layer(&id).map(|l| l.source.clone());
                     // Prefer cached GPU bounds; fall back to CPU world bounds so hidden,

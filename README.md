@@ -23,7 +23,7 @@ output share the same renderer and overlay code.
   stretch; smart p2–p98 + 0 m-anchored default range; reverse, clip, opacity; colorbar
   with ticks and NaN swatch.
 - **GIS layer workspace** — multi-file Open/drag-drop (`.nc`, `.pli`, `.d3dv.json`),
-  file-grouped Layers tree (visibility, reorder via right-click Move up/Move down, duplicate,
+  file-grouped Layers tree (visibility, drag-and-drop reorder + right-click Move up/Down, duplicate,
   remove, **zoom to any layer** via row button / double-click / right-click / Inspector),
   Variables browser (derived layers, **grid layers** — flat fill+edges / edges / nodes — and
   hidden index/aux vars), Inspector bound to the active
@@ -222,10 +222,10 @@ time-varying map layer and playback focus (canvas or time bar); `L` alone remain
 - Animation export formats MP4/WebM/GIF require `ffmpeg` with libx264/libvpx-vp9/gif; the GUI
   falls back to PNG sequence (CLI `animate` also falls back to PNG sequence with
   `used_fallback:true`). GeoJSON polygons render as outlines (not filled).
-- Layer reorder uses right-click **Move up / Move down**; pointer drag-reorder is deferred for
-  v0.1.0. Other accepted v0.1.0 polish gaps (see `docs/ux-checklist.md`): panel collapse
-  animation, canvas north arrow, metadata preview shimmer, tabular numerals, reduced-motion
-  handling and edge-color picker.
+- Layer reorder supports drag-and-drop (with drop-line indicator and opaque drag preview) as
+  well as right-click **Move up / Move down**. Accepted polish gaps (see `docs/ux-checklist.md`):
+  panel collapse animation, canvas north arrow, metadata preview shimmer, tabular numerals,
+  reduced-motion handling and edge-color picker.
 - `Whole_BoB_v5_net.nc` has `mesh2d_node_z` entirely `_FillValue` (`-999`) in the source data,
   so no depths are invented: `d3d-cli stats --var z` reports `count: 0`, `missing: 71706` and
   `null` quantiles, and `d3d-cli render` falls back to flat fill with `scalar: null` (colorbar

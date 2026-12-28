@@ -50,7 +50,7 @@ check only; the new `--help`/`--version`/arg paths and icon decode were not runt
 | Left panel Layers/Variables tabs, resizable 180–480 (default 260), close × | implemented per code | `panels.rs:331-661`; `layout.rs:177-180` | `TAB_HEADER_HEIGHT=30` defined (`theme.rs:176`) but header is a normal horizontal row. |
 | Layers: file groups, group checkbox, expand/collapse, per-layer checkbox, active highlight, right-click menu | implemented per code | `panels.rs:406-560`; `workspace_mgr.rs` `file_groups` | Right-click menu has Zoom/Move up/Move down/Duplicate/Remove. |
 | Zoom to any layer (per-row button, double-click, right-click, Inspector) | implemented per code | `panels.rs` layer row `small_icon_button(Icon::ZoomTo)` + context menu + Inspector "Zoom to layer"; `app.rs` `ZoomToLayer` with CPU `SourceEntry::world_bounds()` fallback (`workspace_mgr.rs`) | Works for hidden, polyline, derived and LRU-evicted layers; warns if source not loaded / no bounds. |
-| Drag-reorder layers | missing (accepted for v0.1.0) | `panels.rs` context menu Move up/down | Deferred polish. |
+| Drag-reorder layers | implemented per code + interactive QA | `panels.rs` `dnd_drag_source` per row + 6-dot grip + drop line/opaque preview; `workspace_mgr.rs::move_layer_relative` (+test); app undo snapshot; cross-group drag + Ctrl+Z redo verified | Right-click Move up/down kept. |
 | Variables tab: derived z/area/edge_length `+ Add`, data vars only, show-all toggle | implemented per code | `panels.rs:562-652`; `workspace_mgr.rs:150` | Partial: only z/area/edge_length are addable; other data vars are listed without `+ Add`; toggle label is "Show all NetCDF variables". |
 | Right panel Inspector/Statistics tabs, resizable 220–480 (default 280), close × | implemented per code | `panels.rs:664-993`; `layout.rs:180-183` | — |
 | Inspector: scalar, colormap, reverse, stretch, min/max, Reset, Sym 0, opacity | implemented per code | `panels.rs:739-913`; `app.rs:925-1000` | Manual DragValues only (no dual slider); Reset is "Reset (p2–p98)". |
@@ -109,6 +109,5 @@ check only; the new `--help`/`--version`/arg paths and icon decode were not runt
 All Phase 1 shortcuts listed in the audit prompt are present in code (`F1`, `?`, `F3`, `Tab`,
 `L`, `P`, `Esc`, `Ctrl+S`, `Ctrl+Shift+S`, `Ctrl+Z`, `Ctrl+Shift+Z`, `Alt+←/→`). Zoom to any
 layer is exposed via per-row button, double-click, right-click menu, and Inspector button with
-CPU-bounds fallback. Accepted/deferred polish for v0.1.0: pointer drag-reorder, collapse
-animation, north arrow, metadata shimmer, tabular numerals, reduced-motion handling, edge-color
-picker. Several visual/interaction items still require a human GUI pass.
+CPU-bounds fallback. Accepted/deferred polish: collapse animation, north arrow, metadata shimmer, tabular numerals,
+reduced-motion handling, edge-color picker. Several visual/interaction items still require a human GUI pass.
