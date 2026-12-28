@@ -317,8 +317,8 @@ unset; GPU = default GTX 1650.
 | GTX `ab_toggle` | avg ≤ 16.7 ms |
 | CLI tiny CPU render determinism (2 runs) | identical `pixel_hash` (byte-identical PNG also covered by `cli_agents` test) |
 
-Also enforced in CI (`.github/workflows/ci.yml`): `bash scripts/check_deps.sh` keeps
-`d3d-render` and `d3d-cli` free of GUI toolkit crates.
+Also enforced by `bash scripts/check_deps.sh`: `d3d-render` and `d3d-cli` stay free of GUI
+toolkit crates.
 
 Historical regressions caught and fixed during M5: idle offscreen renders 129 → 0 when idle (M3 regression),
 second-grid attach UI block 122 ms → 9.5 ms, `upload_while_pan` 18.5 ms → 2.85 ms, warm first

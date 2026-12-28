@@ -245,9 +245,10 @@ opening a `.mdu` / dropping a folder), not by `d3d-cli`; for the CLI pass the `*
 - `scripts/package_linux.sh <version>` builds `dist/d3dview-<version>-linux-x86_64.tar.gz`
   (includes `install.sh`) + `.sha256`; `scripts/clean_env_test.sh` extracts it and checks the
   CLI, tarball installer/uninstaller and GUI smoke when a display is available.
-- `.github/workflows/ci.yml` runs fmt/clippy/tests/check_deps/CPU CLI smoke;
-  `.github/workflows/release.yml` runs on `v*` tags, packages the tarball, runs the clean-env
-  test and attaches tarball + checksum to the GitHub Release.
+- Release checks before publishing: `cargo fmt --all -- --check`, `cargo clippy --workspace
+  --all-targets -- -D warnings`, `cargo test --workspace`, `bash scripts/check_deps.sh`,
+  `bash scripts/package_linux.sh 0.1.0`, `bash scripts/clean_env_test.sh`; attach the tarball +
+  `.sha256` to the GitHub Release (same version as Cargo.toml).
 
 ## Development rules for agents
 

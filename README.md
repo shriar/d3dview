@@ -159,8 +159,8 @@ output share the same renderer and overlay code.
 | `crates/d3d-cli` | Headless CLI `d3d-cli` (clap) |
 
 Dependency direction: `d3d-core` ← `d3d-render` ← `d3d-cli`; `d3d-app` = core + render + egui/eframe.
-CI enforces that `d3d-render` and `d3d-cli` contain no GUI toolkit crates (`scripts/check_deps.sh`;
-wgpu-hal's internal `raw-window-handle` + `wayland-sys` transitivity is explicitly allowed).
+`scripts/check_deps.sh` enforces that `d3d-render` and `d3d-cli` contain no GUI toolkit crates
+(wgpu-hal's internal `raw-window-handle` + `wayland-sys` transitivity is explicitly allowed).
 
 ## Install on Linux
 
@@ -409,9 +409,8 @@ The tarball (`dist/d3dview-0.1.0-linux-x86_64.tar.gz` by default) contains `inst
 `bin/d3dview`, `bin/d3d-cli`, `share/doc/d3dview/{README.md, AGENTS.md, LICENSE,
 RUNTIME-DEPS.md, docs/, examples/tiny_grid.nc}`, `share/applications/d3dview.desktop`, and the
 scalable icon `share/icons/hicolor/scalable/apps/d3dview.svg` (source:
-[`assets/d3dview.svg`](assets/d3dview.svg)). Pushing a `v*` tag runs
-`.github/workflows/release.yml`, rebuilds the tarball, runs the clean-env test and attaches the
-tarball + `.sha256` to the GitHub Release.
+[`assets/d3dview.svg`](assets/d3dview.svg)). The verified tarball + `.sha256` are attached to
+[GitHub Releases](https://github.com/shriar/d3dview/releases/latest).
 `bash scripts/clean_env_test.sh [tarball]` accepts an optional tarball path (defaults to
 `dist/d3dview-0.1.0-linux-x86_64.tar.gz`).
 
