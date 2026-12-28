@@ -237,18 +237,42 @@ opening a `.mdu` / dropping a folder), not by `d3d-cli`; for the CLI pass the `*
 
 ## Installation and release packaging
 
-- User-facing Linux install steps (release tarball or source build, distro prerequisites,
-  troubleshooting, uninstall): `docs/installation.md` (linked from README).
+- User-facing install steps (Linux release tarball/source build, Windows portable zip/standalone
+  exe, requirements, troubleshooting, uninstall): `docs/installation.md` (linked from README).
 - `scripts/install.sh` installs both binaries plus desktop entry/icon/docs into `~/.local`
   (default), `--prefix DIR`, or `--system` (`/usr/local`), supports `--tarball FILE` for
   prebuilt release archives and `--uninstall`; it never removes user config/data.
 - `scripts/package_linux.sh <version>` builds `dist/d3dview-<version>-linux-x86_64.tar.gz`
   (includes `install.sh`) + `.sha256`; `scripts/clean_env_test.sh` extracts it and checks the
   CLI, tarball installer/uninstaller and GUI smoke when a display is available.
+- Windows x86_64 binaries are built with the Rust `x86_64-pc-windows-msvc` target via
+  `cargo-xwin` (clang/lld/llvm-rc) against a conda-forge win-64 `libnetcdf` environment
+  (`micromamba create -y -p /tmp/opencode/win/netcdf -c conda-forge --platform win-64 libnetcdf`).
+  `crates/d3d-app/src/main.rs` sets `windows_subsystem = "windows"` in non-debug Windows builds
+  (no console window for the GUI); `d3d-cli.exe` stays a console program. The GUI exe still
+  prints `--version`/`--help` when stdout is piped/redirected.
+- `scripts/build_windows_cross.sh [version]` (env `WIN_NETCDF_ROOT`) automates the cross-build
+  and packaging; `scripts/package_windows.sh [version]` (env `WIN_TARGET_DIR`, `WIN_NETCDF_ROOT`)
+  stages `d3dview.exe` + `d3d-cli.exe`, computes the transitive PE-import DLL closure from the
+  conda runtime (netcdf/HDF5/curl/OpenSSL/ICU/zlib + VC runtime; Windows system DLLs excluded),
+  adds `README-WINDOWS.txt`, docs and `examples/tiny_grid.nc`, and writes
+  `dist/d3dview-<version>-windows-x86_64.zip` + `.sha256` and standalone `dist/d3dview.exe` +
+  `.sha256`. Build-script quirk: conda-forge Windows headers use CRLF and `hdf5-metno-sys`
+  0.12's header regex fails on CRLF, and during a Linux cross-build its runtime check cannot
+  load the PE `hdf5.dll` so it validates against the host `libhdf5` and panics on a version
+  mismatch (conda 2.3.1 vs host 2.3.0). `build_windows_cross.sh` therefore stages LF-normalized
+  headers in `$D3D_WIN_CACHE/hdf5-include` (`HDF5_DIR`) with `H5_VERSION` aligned to the host
+  `pkg-config --modversion hdf5` when available; runtime DLLs still come from the conda env.
+- Windows smoke check under Wine (Wine 11 works with a fresh prefix; `wineboot -u` can hang in
+  setupapi headless, so skip it and run the exe directly with a 60s timeout):
+  `WINEPREFIX=/tmp/opencode/win/wineprefix WINEDEBUG=-all wine ./d3d-cli.exe --version`,
+  `... --json --no-timing inspect examples/tiny_grid.nc`, `wine ./d3dview.exe --version`.
 - Release checks before publishing: `cargo fmt --all -- --check`, `cargo clippy --workspace
   --all-targets -- -D warnings`, `cargo test --workspace`, `bash scripts/check_deps.sh`,
-  `bash scripts/package_linux.sh 0.1.0`, `bash scripts/clean_env_test.sh`; attach the tarball +
-  `.sha256` to the GitHub Release (same version as Cargo.toml).
+  `bash scripts/package_linux.sh 0.1.0`, `bash scripts/clean_env_test.sh`; for Windows also
+  `WIN_NETCDF_ROOT=... bash scripts/build_windows_cross.sh 0.1.0` + Wine smoke; attach Linux
+  tarball + Windows zip/standalone exe + `.sha256` files to the GitHub Release (same version as
+  Cargo.toml).
 
 ## Development rules for agents
 

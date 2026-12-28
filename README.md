@@ -7,7 +7,8 @@ output share the same renderer and overlay code.
 
 ![d3dview — multi-layer workspace with scalar bathymetry, colorbar and Inspector](docs/screenshots/overview.png)
 
-> Phase 2 target: **Linux only** for now (Windows port deferred to `task122`).
+> Supported platforms: **Linux x86_64** (release tarball or source build) and **Windows x86_64**
+> (portable release zip with bundled netCDF/HDF5 DLLs + standalone `d3dview.exe`).
 > Scope: FM UGRID `*_net.nc` / time-varying `*_map.nc` / station-history `*_his.nc`
 > (NETCDF3_CLASSIC + NETCDF4/HDF5), `.pli` / `.ldb` / `.geojson` overlays, `.mdu` / model
 > folders, and `.d3dv.json` workspaces.
@@ -218,6 +219,42 @@ installed versions. `--no-desktop` skips the launcher/icon. The GUI needs a Wayl
 session with a Vulkan or OpenGL driver; `d3d-cli` works headless (use `--backend cpu` with
 Mesa lavapipe / `vulkan-swrast`).
 
+## Install on Windows
+
+Prebuilt **64-bit Windows 10/11** packages from
+[GitHub Releases](https://github.com/shriar/d3dview/releases/latest):
+
+- `d3dview-0.1.0-windows-x86_64.zip` — **recommended**: portable folder with `d3dview.exe`,
+  `d3d-cli.exe`, all required netCDF/HDF5/VC-runtime DLLs, `README-WINDOWS.txt`, example grid.
+  No installer and no separate NetCDF installation needed.
+- `d3dview.exe` + `.sha256` — standalone GUI executable (same binary as in the zip; it needs
+  the DLLs from the zip in its folder to run, so most users should download the zip).
+- `d3dview-0.1.0-windows-x86_64.zip.sha256` — SHA-256 checksum.
+
+PowerShell:
+
+```powershell
+# Optional: verify the download
+Get-FileHash .\d3dview-0.1.0-windows-x86_64.zip -Algorithm SHA256
+# (compare with the hash in d3dview-0.1.0-windows-x86_64.zip.sha256)
+
+Expand-Archive .\d3dview-0.1.0-windows-x86_64.zip -DestinationPath .
+cd .\d3dview-0.1.0-windows-x86_64
+.\d3dview.exe                                              # GUI (or double-click d3dview.exe)
+.\d3dview.exe C:\path\to\FlowFM_his.nc                   # open a file directly
+.\d3d-cli.exe --help
+.\d3d-cli.exe --json --no-timing inspect examples\tiny_grid.nc
+```
+
+Keep all bundled DLL files next to `d3dview.exe` / `d3d-cli.exe` (extract the whole folder;
+don't copy just the exe out). Requirements: 64-bit Windows 10/11; a Vulkan or DirectX 12 GPU
+driver for the GUI; `d3d-cli` metadata commands (`inspect`, `times`, `stations`, `series`,
+`stats`, `query`, `validate`) work without a GPU, while `render`/`animate` need a GPU adapter
+(or a software Vulkan driver with `--backend cpu`). Uninstall by deleting the folder.
+
+Full Windows details, checksum commands and cross-compilation from source:
+[`docs/installation.md`](docs/installation.md#windows-x86_64).
+
 ## Quick start
 
 GUI:
@@ -321,11 +358,14 @@ time-varying map layer and playback focus (canvas or time bar); `L` alone remain
   style `clip`/`show_nan_swatch`, optional time-layer metadata, and `stations` layers for
   `*_his.nc` station histories).
 - Out of scope: classic structured `.grd/.enc/.dep`, grid editing via MeshKernel (Phase 3,
-  `task118`), Windows port/packaging (`task122`).
+  `task118`).
 
 ## Known limits (Phase 2)
 
-- Linux desktop only (Wayland; X11/XWayland works). Windows deferred to `task122`.
+- Linux desktop (Wayland; X11/XWayland works) and Windows 10/11 x86_64. macOS/ARM builds are
+  not provided. On Windows the GUI is built as a windowed executable (no console window) and
+  all netCDF/HDF5 DLLs are bundled in the release zip; the standalone `d3dview.exe` asset still
+  needs those DLLs beside it.
 - CRS handling: built-in reprojection supports `EPSG:4326` (WGS84 lon/lat), `EPSG:3857`
   (Web Mercator) and UTM `EPSG:326xx`/`327xx` (WGS84). Adding a mesh/overlay in one of these
   CRSs to a workspace in another supported CRS reprojects it into the workspace CRS; arbitrary
@@ -398,12 +438,30 @@ Real thesis grids live under `/mnt/Job/Extra/002 - Research - focus/003 - MSc_Th
 (override with `D3D_THESIS_DATA`); fixture parity JSONs are generated directly from `.nc` with
 `scripts/make_m1_fixtures.py` (never from stale `*_grid_stats.json`).
 
-## Packaging (Linux v0.1.0)
+## Packaging (v0.1.0)
+
+Linux:
 
 ```bash
 bash scripts/package_linux.sh 0.1.0       # dist/d3dview-0.1.0-linux-x86_64.tar.gz (+ .sha256)
 bash scripts/clean_env_test.sh            # extract tarball, run clean-env CLI/GUI smoke
 ```
+
+Windows x86_64 (cross-compiled on Linux with `cargo-xwin` + a conda-forge win-64 `libnetcdf`
+environment; see `docs/installation.md#windows-x86_64`):
+
+```bash
+WIN_NETCDF_ROOT=/path/to/netcdf-win bash scripts/build_windows_cross.sh 0.1.0
+# or, with binaries already built:
+WIN_TARGET_DIR=... WIN_NETCDF_ROOT=... bash scripts/package_windows.sh 0.1.0
+```
+
+`scripts/package_windows.sh` stages `d3dview.exe`, `d3d-cli.exe`, the minimal transitive
+netcdf/HDF5/VC-runtime DLL closure (computed from PE imports), `README-WINDOWS.txt`,
+`examples/tiny_grid.nc` and docs, then writes
+`dist/d3dview-<version>-windows-x86_64.zip` + `.sha256` and the standalone
+`dist/d3dview.exe` + `.sha256`. The zip + standalone exe/checksums are attached to
+[GitHub Releases](https://github.com/shriar/d3dview/releases/latest).
 
 The tarball (`dist/d3dview-0.1.0-linux-x86_64.tar.gz` by default) contains `install.sh`,
 `bin/d3dview`, `bin/d3d-cli`, `share/doc/d3dview/{README.md, AGENTS.md, LICENSE,
