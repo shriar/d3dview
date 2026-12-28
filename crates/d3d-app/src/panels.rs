@@ -527,6 +527,7 @@ pub fn show_left_panel(
                                     })
                                     .corner_radius(CornerRadius::same(spacing::RADIUS_SM))
                                     .inner_margin(Margin::symmetric(4, 2));
+                                let row_label = layer_row_label(&layer.name, &display_name);
                                 let row = row_frame
                                     .show(ui, |ui| {
                                         ui.horizontal(|ui| {
@@ -539,7 +540,7 @@ pub fn show_left_panel(
                                             }
                                             let lbl = ui.add(
                                                 egui::Button::new(
-                                                    RichText::new(truncate_str(&layer.name, 20))
+                                                    RichText::new(&row_label)
                                                         .size(12.0)
                                                         .color(if vis {
                                                             palette.text_primary
@@ -548,7 +549,8 @@ pub fn show_left_panel(
                                                         }),
                                                 )
                                                 .frame(false),
-                                            );
+                                            )
+                                            .on_hover_text(&layer.name);
                                             if lbl.clicked() {
                                                 actions.push(ShellAction::SelectLayer(lid.clone()));
                                             }
@@ -1463,6 +1465,18 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
     } else {
         s.to_string()
     }
+}
+
+/// Row label inside a file group: the group header already names the source file, so show
+/// only the distinguishing layer suffix (e.g. "grid edges", "grid fill + edges", "mesh2d_s1")
+/// instead of truncating the repeated file name away.
+fn layer_row_label(name: &str, display_name: &str) -> String {
+    let trimmed = name.trim();
+    let rest = trimmed.strip_prefix(display_name).unwrap_or(trimmed).trim();
+    let rest = rest.trim_start_matches(['—', '-', '·', ':']).trim();
+    let rest = rest.trim_matches('(').trim_matches(')').trim();
+    let label = if rest.is_empty() { trimmed } else { rest };
+    truncate_str(label, 22)
 }
 
 pub fn show_welcome_overlay(

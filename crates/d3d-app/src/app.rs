@@ -282,6 +282,10 @@ pub struct D3dApp {
     show_help: bool,
     show_about: bool,
     pending_fit: bool,
+    /// Keep the view fitted to the visible workspace as the window/panels resize, until the
+    /// user pans or zooms manually.
+    auto_fit: bool,
+    fit_canvas_px: (f64, f64),
     window_title: String,
     show_perf_hud: bool,
     colorbar_edit_open: bool,
@@ -402,6 +406,8 @@ impl D3dApp {
             show_help: false,
             show_about: false,
             pending_fit: false,
+            auto_fit: false,
+            fit_canvas_px: initial_canvas_px,
             window_title: about::window_title(None),
             show_perf_hud: false,
             colorbar_edit_open: false,
@@ -624,12 +630,16 @@ impl D3dApp {
                     self.ws.add_overlay_layer(&key, &ovl.source_format);
                 }
                 if self.ws.sources.len() == 1
-                    && let Some(b) = self.ws.sources.get(&key).and_then(|s| s.world_bounds())
+                    && add_layer
+                    && self
+                        .ws
+                        .sources
+                        .get(&key)
+                        .and_then(|s| s.world_bounds())
+                        .is_some()
                 {
-                    let fit =
-                        Camera2D::fit_bounds(b, self.last_canvas_px.0, self.last_canvas_px.1, 0.05);
-                    self.camera = fit;
-                    self.cam_anim = None;
+                    self.pending_fit = true;
+                    self.auto_fit = true;
                 }
                 self.layout.push_recent(path.display().to_string());
                 self.layout_dirty = true;
@@ -939,6 +949,10 @@ impl D3dApp {
                 if add_layer {
                     self.ws.add_polyline_layer(&key);
                 }
+                if self.ws.sources.len() == 1 && add_layer {
+                    self.pending_fit = true;
+                    self.auto_fit = true;
+                }
                 self.layout.push_recent(path.display().to_string());
                 self.layout_dirty = true;
                 self.needs_render = true;
@@ -968,8 +982,10 @@ impl D3dApp {
                     && (ws.view.pixels_per_meter - 1.0).abs() < 1e-9;
                 if view_default && !ws.layers.is_empty() {
                     self.pending_fit = true;
+                    self.auto_fit = true;
                 } else {
                     self.pending_fit = false;
+                    self.auto_fit = false;
                     self.camera = Camera2D::from(ws.view);
                 }
                 self.layout.show_colorbar = ws.overlays.colorbar;
@@ -1189,7 +1205,6 @@ impl D3dApp {
             let faces = cpu.face_count;
             let nodes = cpu.node_count;
             let tiles = cpu.tiles.len();
-            let bounds = cpu.bounds;
             let crs = mesh.crs.clone();
             let short = path
                 .file_name()
@@ -1261,17 +1276,10 @@ impl D3dApp {
             self.layout.push_recent(path.display().to_string());
             self.layout_dirty = true;
             if self.ws.sources.len() == 1 && add_default {
-                let fit = Camera2D::fit_bounds(
-                    bounds,
-                    self.last_canvas_px.0,
-                    self.last_canvas_px.1,
-                    0.05,
-                );
-                self.camera = fit;
-                self.cam_anim = None;
-                self.view_history.clear();
-                self.view_history.push(fit);
-                self.view_hist_idx = 0;
+                // Defer fit until the canvas size for this frame is known (avoids fitting to
+                // a stale/default window size on startup or after maximize/fullscreen).
+                self.pending_fit = true;
+                self.auto_fit = true;
             }
             self.needs_render = true;
             let msg = format!(
@@ -1507,7 +1515,11 @@ impl D3dApp {
                         draw_edges: l.kind == LayerKind::MeshEdges
                             || (l.kind == LayerKind::MeshFill && l.scalar.is_none()),
                         draw_nodes: l.kind == LayerKind::MeshNodes,
-                        force_edges: self.force_edges,
+                        // Explicit scalar-free grid geometry layers must show the whole mesh at
+                        // overview zoom instead of dropping dense tiles via edge/node LOD.
+                        force_edges: self.force_edges
+                            || (l.kind == LayerKind::MeshEdges && l.scalar.is_none()),
+                        force_nodes: l.kind == LayerKind::MeshNodes && l.scalar.is_none(),
                         use_preview: l.kind == LayerKind::MeshFill
                             && scalar_active
                             && domain == ScalarLocation::Node
@@ -1560,6 +1572,8 @@ impl D3dApp {
             let target =
                 Camera2D::fit_bounds(b, self.last_canvas_px.0, self.last_canvas_px.1, 0.05);
             self.push_history(self.camera);
+            self.auto_fit = true;
+            self.fit_canvas_px = self.last_canvas_px;
             self.animate_to(target, 200);
         }
     }
@@ -1627,12 +1641,14 @@ impl D3dApp {
                 }
                 ShellAction::HistoryBack => {
                     if self.view_hist_idx > 0 {
+                        self.auto_fit = false;
                         self.view_hist_idx -= 1;
                         self.animate_to(self.view_history[self.view_hist_idx], 180);
                     }
                 }
                 ShellAction::HistoryForward => {
                     if self.view_hist_idx + 1 < self.view_history.len() {
+                        self.auto_fit = false;
                         self.view_hist_idx += 1;
                         self.animate_to(self.view_history[self.view_hist_idx], 180);
                     }
@@ -1725,6 +1741,7 @@ impl D3dApp {
                     match bounds {
                         Some(b) => {
                             self.ws.active_layer_id = Some(id);
+                            self.auto_fit = false;
                             let t = Camera2D::fit_bounds(
                                 b,
                                 self.last_canvas_px.0,
@@ -1912,6 +1929,7 @@ impl D3dApp {
                     }
                 }
                 ShellAction::ZoomInEdges => {
+                    self.auto_fit = false;
                     let target = Camera2D {
                         center_x: self.camera.center_x,
                         center_y: self.camera.center_y,
@@ -2228,6 +2246,7 @@ impl D3dApp {
                         min_y: w0[1].min(w1[1]),
                         max_y: w0[1].max(w1[1]),
                     };
+                    self.auto_fit = false;
                     self.push_history(self.camera);
                     let target = Camera2D::fit_bounds(box_b, vw, vh, 0.0);
                     self.animate_to(target, 200);
@@ -2243,6 +2262,7 @@ impl D3dApp {
         {
             let d = resp.drag_delta();
             if d.x != 0.0 || d.y != 0.0 {
+                self.auto_fit = false;
                 self.cam_anim = None;
                 self.camera
                     .pan_by_pixels([(d.x * ppp) as f64, (d.y * ppp) as f64]);
@@ -2258,10 +2278,12 @@ impl D3dApp {
                     ((pos.y - canvas_rect.top()) * ppp) as f64,
                 ];
                 if (pinch - 1.0).abs() > 1e-4 {
+                    self.auto_fit = false;
                     self.cam_anim = None;
                     self.camera = self.camera.zoomed_at_cursor(cursor, vw, vh, pinch as f64);
                     self.needs_render = true;
                 } else if scroll.y.abs() > 0.01 {
+                    self.auto_fit = false;
                     let factor = (scroll.y as f64 * 0.0025).exp();
                     let base = self
                         .cam_anim
@@ -2491,19 +2513,6 @@ impl eframe::App for D3dApp {
         self.pump_load_queue();
         self.poll_loader(&ctx);
         self.poll_phase2_channels(&ctx);
-        if self.pending_fit && self.active_load.is_none() && self.load_queue.is_empty() {
-            if let Some(b) = self.workspace_bounds() {
-                let fit =
-                    Camera2D::fit_bounds(b, self.last_canvas_px.0, self.last_canvas_px.1, 0.05);
-                self.camera = fit;
-                self.cam_anim = None;
-                self.view_history.clear();
-                self.view_history.push(fit);
-                self.view_hist_idx = 0;
-                self.needs_render = true;
-            }
-            self.pending_fit = false;
-        }
         self.ensure_stats_for_active(&ctx);
 
         // Use a larger upload budget during solo initial load (no existing mesh being panned)
@@ -2827,6 +2836,39 @@ impl eframe::App for D3dApp {
                 );
                 canvas_resp = Some(img);
             });
+
+        // Apply pending / automatic workspace fits with this frame's actual canvas size.
+        // Auto-fit stays active through window/panel resizing until the user pans/zooms.
+        let fit_idle = self.active_load.is_none() && self.load_queue.is_empty();
+        if fit_idle && (self.pending_fit || self.auto_fit) {
+            let size_changed = (self.last_canvas_px.0 - self.fit_canvas_px.0).abs() > 0.5
+                || (self.last_canvas_px.1 - self.fit_canvas_px.1).abs() > 0.5;
+            if self.pending_fit || size_changed {
+                if let Some(b) = self.workspace_bounds() {
+                    let fit =
+                        Camera2D::fit_bounds(b, self.last_canvas_px.0, self.last_canvas_px.1, 0.05);
+                    self.camera = fit;
+                    self.cam_anim = None;
+                    if self.pending_fit {
+                        self.view_history.clear();
+                        self.view_history.push(fit);
+                        self.view_hist_idx = 0;
+                    } else if self.view_history.is_empty() {
+                        self.view_history.push(fit);
+                        self.view_hist_idx = 0;
+                    } else if self.view_hist_idx == self.view_history.len().saturating_sub(1)
+                        && let Some(top) = self.view_history.last_mut()
+                    {
+                        *top = fit;
+                    }
+                    self.fit_canvas_px = self.last_canvas_px;
+                    self.needs_render = true;
+                }
+                if self.pending_fit {
+                    self.pending_fit = false;
+                }
+            }
+        }
 
         if let Some(resp) = &canvas_resp {
             self.handle_canvas_input(&ctx, canvas_rect, resp, ppp, palette);

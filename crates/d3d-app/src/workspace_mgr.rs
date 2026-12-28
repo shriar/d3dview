@@ -352,7 +352,13 @@ impl WorkspaceState {
                 Some(hi),
             )
         } else {
-            (None, format!("{display} — grid"), String::new(), None, None)
+            (
+                None,
+                format!("{display} — grid fill + edges"),
+                String::new(),
+                None,
+                None,
+            )
         };
         let layer = LayerSpec {
             id: id.clone(),
@@ -407,7 +413,7 @@ impl WorkspaceState {
         self.snapshot();
         let id = self.next_layer_id("grid");
         let (kind, label) = match mode {
-            "flat" => (LayerKind::MeshFill, "grid (flat fill + edges)"),
+            "flat" => (LayerKind::MeshFill, "grid fill + edges"),
             "edges" => (LayerKind::MeshEdges, "grid edges"),
             "nodes" => (LayerKind::MeshNodes, "grid nodes"),
             _ => return None,
