@@ -1783,32 +1783,70 @@ pub fn show_welcome_overlay(
                                 .file_name()
                                 .map(|s| s.to_string_lossy().to_string())
                                 .unwrap_or_else(|| path.clone());
-                            ui.horizontal(|ui| {
-                                let txt = RichText::new(&name).size(12.5).color(if exists {
+                            let (rect, row_resp) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 28.0),
+                                egui::Sense::click(),
+                            );
+                            let hovered = ui.rect_contains_pointer(rect);
+                            if hovered {
+                                let fill = if row_resp.is_pointer_button_down_on() {
+                                    palette.bg_selected
+                                } else {
+                                    palette.bg_hover
+                                };
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(spacing::RADIUS_SM),
+                                    fill,
+                                );
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            // Reserve the right edge for the remove button (and optional
+                            // "missing" tag), keeping the filename text clear of them.
+                            let close_rect = egui::Rect::from_center_size(
+                                egui::pos2(rect.right() - 16.0, rect.center().y),
+                                Vec2::splat(20.0),
+                            );
+                            let close_clicked = {
+                                let mut close_ui = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(close_rect)
+                                        .layout(Layout::left_to_right(Align::Center)),
+                                );
+                                close_button(&mut close_ui, "Remove from recent").clicked()
+                            };
+                            let mut text_right = close_rect.left() - 8.0;
+                            if !exists {
+                                ui.painter().text(
+                                    egui::pos2(text_right, rect.center().y),
+                                    Align2::RIGHT_CENTER,
+                                    "missing",
+                                    egui::FontId::proportional(11.0),
+                                    palette.status_warn,
+                                );
+                                text_right -= 52.0;
+                            }
+                            let max_chars = (((text_right - rect.left() - 10.0) / 6.8)
+                                .floor()
+                                .max(8.0)) as usize;
+                            let shown = truncate_str(&name, max_chars);
+                            ui.painter().text(
+                                egui::pos2(rect.left() + 8.0, rect.center().y),
+                                Align2::LEFT_CENTER,
+                                shown,
+                                egui::FontId::proportional(12.5),
+                                if exists {
                                     palette.text_primary
                                 } else {
                                     palette.text_disabled
-                                });
-                                if ui
-                                    .add(egui::Button::new(txt).frame(false))
-                                    .on_hover_text(path)
-                                    .clicked()
-                                {
-                                    actions.push(ShellAction::OpenRecent(path.clone()));
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if close_button(ui, "Remove from recent").clicked() {
-                                        actions.push(ShellAction::RemoveRecent(path.clone()));
-                                    }
-                                    if !exists {
-                                        ui.label(
-                                            RichText::new("missing")
-                                                .size(11.0)
-                                                .color(palette.status_warn),
-                                        );
-                                    }
-                                });
-                            });
+                                },
+                            );
+                            let row_resp = row_resp.on_hover_text(path);
+                            if close_clicked {
+                                actions.push(ShellAction::RemoveRecent(path.clone()));
+                            } else if row_resp.clicked() {
+                                actions.push(ShellAction::OpenRecent(path.clone()));
+                            }
                         }
                     }
                 });
