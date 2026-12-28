@@ -132,19 +132,28 @@
 | **Modal error dialog** | Reserved for blocking open/parse failures (unsupported, corrupt, CRS mismatch). Plain-language explanation + suggested fix + **Copy diagnostics** (app version, adapter/backend, log path, file path, error code). | On error only |
 | **Shortcut sheet** (`F1`) | Clean two-column modal grouping active Phase 1 keys and clearly marked Phase 2 reserved keys. `Esc` closes. | On `F1` / `?` |
 
-**Phase 2d comparison plot:** the toolbar line-chart **Plot** button toggles the centered,
-resizable `Time-series comparison` pop-up (~820×560 logical, stable across repaints, dark/light
-themed). Series can be added from the Station tab (`+ Add to comparison plot`; static values
-have no Add), the Statistics point-series card, or right-clicking a grid cell on the active
-time-varying map layer (`Add to plot: <var> · face/node #N` + `Cancel`; hover-pick tooltip
-suppressed while menu open). Each series gets a palette color and legend card
-(label/subtitle/min/max/mean/finite/last) with a remove `×`; duplicates show an `already in
-comparison plot` toast; `Normalize (0–1)` appears with ≥2 series; hover shows a crosshair and
-tooltip with timestamp + values; `Clear all` shows the empty state; `Maximize` fills the app
-content area and `Restore` returns to the exact saved size/position (series preserved); the
-title-bar `×` hides the pop-up while keeping series in session memory. Station markers/labels
-stay behind the opaque pop-up. Comparison state is in-memory only (not workspace-saved), stores
-full-series snapshots (not cropped by the Station range filter), and has no CSV/plot export.
+**Phase 2d/2e comparison plot:** the toolbar line-chart **Plot** button toggles the centered,
+resizable `Time-series comparison` pop-up (~860×590 logical, min 640×420, stable across
+repaints, dark/light themed). Series can be added from the Station tab (`+ Add to comparison
+plot`; static values have no Add), the Statistics point-series card, or right-clicking a grid
+cell on the active time-varying map layer (`Add to plot: <var> · face/node #N` + `Cancel`;
+hover-pick tooltip suppressed while menu open). One integrated chart frame holds plot left +
+**Legend** panel right: derived title (`<station> — <var>, <var>` for same-station series,
+else `Time-series comparison`), subtitle (`N series · start → end UTC`, `normalized 0–1` when
+enabled), y-axis label (`Value [unit]`, `Normalized value (0–1)`, `Value (mixed units)`),
+x-axis `Time (UTC)`, nice y ticks and span-adapted time ticks. Legend rows have line swatch,
+label, subtitle, 3 stat lines (`min/max`, `mean <unit>`, `last · finite/total`) and remove `×`;
+duplicates show an `already in comparison plot` toast. `Normalize (0–1)` appears with ≥2
+series; hover draws crosshair/markers and a compact readout box inside the plot (timestamp +
+colored values; no floating tooltip over chrome). Header controls: `Clear all`, `Export PNG…`
+(1600×1000 CPU-rendered PNG with title/subtitle/axes/ticks/units/grid/series/legend/footer;
+native save dialog default `comparison-time-series.png`; toast/log success/error; Cancel no-op),
+`Maximize`/`Restore` (exact saved size/position, series preserved), and header `×`; title-bar
+`×` also closes retaining series in session memory. At min size title/subtitle/y label
+ellipsize and legend text truncates with full hover text while remove `×` stays visible.
+Station markers/labels stay behind the opaque pop-up. Comparison state is in-memory only (not
+workspace-saved), stores full-series snapshots (not cropped by the Station range filter), and
+PNG is the only export format (no CSV/SVG).
 
 ### Panel Hide/Show Rules
 - Every panel hides via its **`×`** button, the **View ▾** menu checkbox, or its shortcut (`L` left, `P` right).

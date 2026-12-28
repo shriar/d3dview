@@ -42,6 +42,15 @@ Goal: a first-time user can complete a scripted Delft3D grid-viewer session with
 | 14 | Mixed station + grid comparison, remove one, Clear all, close/reopen | Legend lists both entries/colors/stats; hover tooltip lists both values in original units; legend `×` removes one; `Clear all` shows empty state; close/reopen retains cleared state |
 | 15 | Maximize/Restore/close/themes; toolbar widths; screenshot | Default popup stable ~820×560 centered through hover/repaints; Maximize fills content area (`Restore`), Restore returns exact size/position with series preserved; close X hides/reopens; dark/light legible; markers never paint over popup; toolbar not clipped at 1280×800 or 1536×864; `docs/screenshots/comparison-plot.png` clean |
 
+### Phase 2e addendum — proper comparison plot, PNG export, header X (task141)
+
+| # | Task | Pass criterion |
+|---|---|---|
+| 16 | Open multi-day 15-day `FlowFM_his.nc` (2161 steps), add `x_velocity` + `y_velocity` at `sagarhooghli` | Derived title `sagarhooghli — x_velocity, y_velocity`; subtitle `2 series · 2025-07-15 00:00 → 2025-07-30 00:00 UTC`; y-axis `Value [m s-1]`; x-axis `Time (UTC)`; nice y ticks and date ticks adapted to span; integrated Legend panel with line swatches/labels/subtitles/3-line stats/remove X; crosshair + compact hover readout inside plot (no floating tooltip over chrome) |
+| 17 | Default/min size, Maximize/Restore, header X + titlebar X, Normalize, 1 vs 2 titles, mixed units, themes | Default ~860×590 centered and stable over repaint; min 640×420 keeps title/subtitle readable (ellipsis if needed), legend text truncated with ellipsis and remove X visible; Maximize fills content area (`Restore`), Restore returns exact size/position preserving series/Normalize; header X and titlebar X close retaining series; 1-series title `x_velocity @ sagarhooghli`; Normalize adds `normalized 0–1` subtitle + `Normalized value (0–1)` axis; mixed units y-axis `Value (mixed units)`; dark/light legible |
+| 18 | Export PNG success, Cancel, failure | `Export PNG…` opens native save dialog default `comparison-time-series.png`; saved 1600×1000 PNG with title/subtitle/axes/ticks/units/grid/series/legend stats/footer, no clipping; success toast/log; Cancel no-op; unwritable path shows error toast/log |
+| 19 | Capture clean screenshot + update docs | `docs/screenshots/comparison-plot.png` 1920×1080 clean proper plot (derived title/axes/ticks/legend, no toasts/tooltips); optional exported sample `docs/screenshots/comparison-plot-export.png`; docs updated, links valid |
+
 ## Recorded agent walkthrough (2026-12-28)
 
 Automated/agent-executed checks (a human first-time run on a clean profile is still recommended):
@@ -147,6 +156,47 @@ Automated/agent-executed checks (a human first-time run on a clean profile is st
     `sagarhooghli`, centered ~820×560 popup, `2 series`, Normalize checked, cyan `waterlevel`
     + orange `velocity_magnitude` lines, both legend cards/stats, no toasts/tooltips/hover.
     SHA-256 `94b67566568e6ae494bc5ff2c9a23d09f1451c4165978d537ccee84eca203cc4`.
+- Phase 2e proper comparison plot + Export PNG + header X (task141, release `d3dview` 20:29:54,
+  isolated headless Wayland 1920×1080 scale 1, fresh XDG profile, synthetic pointer/keyboard +
+  OCR/screenshots; private D-Bus session with nested `XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY`/
+  `XDG_CURRENT_DESKTOP=sway` for xdg-desktop-portal-gtk dialog):
+  - Multi-day 15-day `019-coupled-15d-fric020/.../FlowFM_his.nc` (5 stations, 2161 steps,
+    `2025-07-15T00:00:00Z` → `2025-07-30T00:00:00Z`, 18 station variables): added
+    `x_velocity` + `y_velocity` at `sagarhooghli`. Chart title `sagarhooghli — x_velocity,
+    y_velocity`, subtitle `2 series · 2025-07-15 00:00 → 2025-07-30 00:00 UTC`, y-axis
+    `Value [m s-1]`, x-axis `Time (UTC)`, y ticks `-0.50..0.75`, x ticks after polish
+    `07-15, 07-19, 07-23, 07-27` (4-day step), integrated `Legend` panel (`2 series`) with
+    swatches, subtitles `FlowFM_his.nc · sagarhooghli`, 3 stat lines per series (`min -0.2706
+    · max 0.1533`, `mean 0.0274 m s-1`, `last 0.1178 · finite 2161/2161`; y_velocity `min
+    -0.3598 · max 0.4771`, `mean 0.0182 m s-1`, `last -0.2448 · finite 2161/2161`). Hover
+    readout box inside plot at `2025-07-21 02:29:36.606 UTC`: `x_velocity @ sagarhooghli:
+    -0.0250 m s-1`, `y_velocity @ sagarhooghli: 0.0357 m s-1`; crosshair/markers; no
+    floating tooltip over title/chrome.
+  - Titles/Normalize: 1 series `x_velocity @ sagarhooghli`; mixed units with `waterlevel`
+    → `sagarhooghli — x_velocity, waterlevel` + `Value (mixed units)`; Normalize checked →
+    subtitle `normalized 0–1`, y-axis `Normalized value (0–1)`, y ticks 0.00..1.00. Default
+    popup 860×590 stable over hover/repaint; Maximize fills content area (`Restore`), Restore
+    returns exact centered rect preserving series/Normalize. Header `×` and titlebar `×` both
+    close and toolbar Plot reopen retains series/count badge. Dark (bg `22,28,36`) and light
+    (bg `247,249,251`) themes legible.
+  - Min size: old 20:09/20:20 build clipped title/subtitle/legend stats and hid remove X at
+    480×340 (screenshots `/tmp/opencode/qa-t141/41_small_window.png`,
+    `55_small_polish.png`); reported with repro; final 20:29 release has min 640×420 with
+    ellipsized title/subtitle/y label and fixed-width truncated legend rows + reserved remove
+    `×` (verified `61_new_min.png`: title fit, `finite 216...` ellipsis, both X visible).
+  - Export PNG: portal dialog opened in isolated sway (default `comparison-time-series.png`);
+    saved 1600×1000 PNG (618752 B, SHA-256 `5111c1757371c30c2834143d7f25ffac1ef28fbe45c967
+    805e0dbbb22b86ec51`, identical hash on 20:09 and 20:29 builds) — verified title/subtitle/
+    y-axis `Value [m s-1]`/y+time ticks/series/Legend stats/footer `d3dview · time-series
+    comparison` visually with no clipping; success toast + log. Cancel closed dialog with no
+    toast and unchanged plot. Unwritable root path `/qa-t141-fail.png.png` produced error
+    toast `Failed to write comparison plot PNG '/qa-t141-fail.png.png': Permission denied (os
+    error 13)` with series retained.
+  - Screenshot `docs/screenshots/comparison-plot.png` (1920×1080, 344558 B, SHA-256
+    `719556385cdb1108f588213bc52dd7022439b5e4e0cd6ff11fbbaf4a5ed84b36`): clean default
+    860×590 popup over 019 map/Station tab with derived x/y_velocity title, axes/ticks, Legend
+    3-line stats, no toasts/tooltips. Exported sample saved as
+    `docs/screenshots/comparison-plot-export.png` (1600×1000).
 - Findings/fixes during M4–M6: negative `--range-min/-30` clap parsing; batch render `input`/`file`;
   CLI-created workspace default view now auto-fits instead of showing origin; status-bar overlap on
   narrow/tiled windows; unstyled workspace layers opacity=0.05 default; `.pli` huge-count overflow
@@ -178,6 +228,8 @@ Automated/agent-executed checks (a human first-time run on a clean profile is st
 - Comparison plot state is in-memory only (not saved in workspaces or across app restarts),
   snapshots are not cropped by the Station range filter or updated by playback, static station
   variables have no Add, grid-cell add requires the active time-varying map layer (edge time
-  layers cannot add from a clicked cell), and no CSV/plot export exists. Clear all keeps a
-  checked Normalize checkbox visible if it was enabled.
+  layers cannot add from a clicked cell), and PNG export is the only export format (fixed
+  1600×1000; no CSV/SVG). Clear all keeps a checked Normalize checkbox visible if it was
+  enabled. At the 640×420 minimum popup size long titles/labels and legend stats truncate with
+  ellipsis (full legend text on hover).
 - Windows port deferred (`task122`); Linux-only acceptance for v0.1.0.

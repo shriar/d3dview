@@ -52,7 +52,8 @@ use crate::panels::{
     show_toolbar,
 };
 use crate::plot_window::{
-    AddSeriesResult, ComparisonPlotState, GridSeriesRequest, show_comparison_window,
+    AddSeriesResult, ComparisonPlotState, GridSeriesRequest, export_comparison_png,
+    show_comparison_window,
 };
 use crate::series::PointSeries;
 use crate::station_ui::{StationSeriesKind, StationSeriesState, StationUiState};
@@ -3968,7 +3969,10 @@ impl eframe::App for D3dApp {
 
         self.show_grid_context_menu(&ctx, palette, &mut actions);
         self.handle_actions(&ctx, palette, quality, actions);
-        show_comparison_window(&ctx, palette, &mut self.plot_window);
+        let plot_actions = show_comparison_window(&ctx, palette, &mut self.plot_window);
+        if plot_actions.export_png {
+            self.export_comparison_png(palette);
+        }
         self.save_layout_if_dirty();
 
         // Scripted M5 benchmark / idle smoke drivers.
@@ -4712,6 +4716,53 @@ impl D3dApp {
                 result,
             });
         });
+    }
+
+    fn export_comparison_png(&mut self, palette: Palette) {
+        if self.plot_window.series.is_empty() {
+            self.toasts.push(
+                LogLevel::Warn,
+                "No series to export — add a series first.",
+                None,
+            );
+            return;
+        }
+        let Some(mut path) = rfd::FileDialog::new()
+            .add_filter("PNG image", &["png"])
+            .set_file_name("comparison-time-series.png")
+            .save_file()
+        else {
+            return;
+        };
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_none_or(|e| !e.eq_ignore_ascii_case("png"))
+        {
+            path.set_extension("png");
+        }
+        match export_comparison_png(&self.plot_window, palette) {
+            Ok(bytes) => match std::fs::write(&path, bytes) {
+                Ok(()) => {
+                    let msg = format!("Exported comparison plot PNG: {}", path.display());
+                    self.log.push(LogLevel::Info, msg.clone());
+                    self.toasts.push(LogLevel::Info, msg, None);
+                }
+                Err(e) => {
+                    let msg = format!(
+                        "Failed to write comparison plot PNG `{}`: {e}",
+                        path.display()
+                    );
+                    self.log.push(LogLevel::Error, msg.clone());
+                    self.toasts.push(LogLevel::Error, msg, None);
+                }
+            },
+            Err(e) => {
+                let msg = format!("Failed to render comparison plot PNG: {e}");
+                self.log.push(LogLevel::Error, msg.clone());
+                self.toasts.push(LogLevel::Error, msg, None);
+            }
+        }
     }
 
     fn default_export_filename(&self) -> String {

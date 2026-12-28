@@ -2,8 +2,8 @@
 
 **Date:** 2026-12-28 (updated snapshot; t23 added `about.rs`, CLI arg/title/icon support
 in `main.rs`, and the rows below while t20/t1z were still landing nearby edits; Phase 2c
-station-explorer/file-unload and Phase 2d comparison-plot interactive QA addenda appended
-below) · **Method:**
+station-explorer/file-unload, Phase 2d comparison-plot, and Phase 2e proper-plot/PNG-export
+interactive QA addenda appended below) · **Method:**
 read-only review of
 `crates/d3d-app/src/{about,app,panels,layout,ui_state,theme,main,workspace_mgr}.rs` plus the
 requested headless smoke run. The original M6 pass below was code/smoke review without manual
@@ -177,6 +177,42 @@ workspaces/app restart), snapshots not cropped by Station range filter or update
 no CSV/plot export, static variables have no Add, grid-cell add requires the active
 time-varying map layer (edge time layers cannot add from a clicked cell).
 
+## Phase 2e — Proper comparison plot, PNG export, header X (interactive QA 2026-12-28)
+
+**Method:** final release `d3dview` built 20:29:54 (min-size/ellipsis fix + polish), isolated
+Wayland headless compositor 1920×1080 at scale 1 (ppp 1.00), fresh XDG profile, synthetic
+pointer/keyboard + OCR/screenshots. 15-day multi-day data: `019 - Integrated Model - Grid cut
+out/runs/019-coupled-15d-fric020/dflowfm/output/FlowFM_his.nc` — 5 stations, **2161 steps**
+(`2025-07-15T00:00:00Z` → `2025-07-30T00:00:00Z`), 18 station variables including
+`x_velocity`/`y_velocity` (`m s-1`). Native export dialog exercised with a private D-Bus
+session whose `XDG_RUNTIME_DIR`/`WAYLAND_DISPLAY`/`XDG_CURRENT_DESKTOP=sway` matched the
+isolated compositor, allowing xdg-desktop-portal-gtk to open in that sway instance.
+
+| Requirement | Status | Evidence | QA notes |
+|---|---|---|---|
+| Multi-day 2161-step plot: title, axes/ticks/units, clarity, integrated legend, no floating tooltip, hover readout | implemented + interactive QA | `plot_window.rs` `chart_title`/`chart_subtitle`/`y_axis_label`/`value_ticks_for`/`time_ticks`, `show_plot`/`show_legend`; `app.rs` `add_station_series_to_plot` | Added `x_velocity @ sagarhooghli` + `y_velocity @ sagarhooghli`; derived title `sagarhooghli — x_velocity, y_velocity`, subtitle `2 series · 2025-07-15 00:00 → 2025-07-30 00:00 UTC`, y-axis `Value [m s-1]`, x-axis `Time (UTC)`, y ticks `-0.50..0.75`, span-adapted x ticks `07-15, 07-19, 07-23, 07-27` (4-day step), grid+ticks; integrated `Legend` panel right (`2 series`) with line swatches, labels/subtitles, 3 stat lines (`min -0.2706 · max 0.1533`, `mean 0.0274 m s-1`, `last 0.1178 · finite 2161/2161`; y_velocity `min -0.3598 · max 0.4771`, `mean 0.0182 m s-1`, `last -0.2448 · finite 2161/2161`). Hover readout box **inside plot** at `2025-07-21 02:29:36.606 UTC`: cyan `x_velocity @ sagarhooghli: -0.0250 m s-1`, orange `y_velocity @ sagarhooghli: 0.0357 m s-1`; crosshair + markers; no floating tooltip over chrome. |
+| Normalize / 1 vs 2 titles / mixed units | implemented + interactive QA | `plot_window.rs` `chart_title`, `y_axis_label`, subtitle unit note; `ComparisonPlotState::normalize` | 2 same-station series derive `<station> — var1, var2`; 1 series title is `x_velocity @ sagarhooghli`; Normalize checked → subtitle adds ` · normalized 0–1`, y-axis `Normalized value (0–1)`, y ticks `0.00, 0.25, 0.50, 0.75, 1.00`. Added `waterlevel` (`m`) to `x_velocity` (`m s-1`) → title `sagarhooghli — x_velocity, waterlevel`, y-axis `Value (mixed units)`. |
+| Default/min size, Maximize/Restore, header X + titlebar X, themes, no growth | implemented + interactive QA | `plot_window.rs` `default_outer` (500..860 × 340..590; min 640×420), header `close_button`, titlebar `open`, `maximized`/`pending_restore`; layout ellipsize + `.truncate()` legend | Default stable ~860×590 centered (`x530..1389`, title bg `531..1388, 246..287`) across hover/repaints; Maximize fills content area (`11..1908, 11..52`, button `Restore`), Restore returns exact `531..1388, 246..287` preserving 2 series+normalize. Header `×` (row right at ~1365,312) and titlebar `×` (~1368,267) both close; toolbar Plot reopen retains series/normalize; toolbar count badge stays `2`. After min fix, drag corner to min gives 640×420 (`title bbox 531..1168, 246..287`): title/subtitle/y label ellipsized or fit, legend rows show ellipsis (`finite 216...`) with remove `×` visible on both rows; no clipping. Dark (bg `22,28,36`) and light (bg `247,249,251`) legible. |
+| Export PNG… success | implemented + interactive QA | `app.rs` `export_comparison_png` (rfd save dialog, default `comparison-time-series.png`, `.png` extension normalization, toast+log); `plot_window.rs` `export_comparison_png`/`render_comparison_rgba` (1600×1000 fontdue+png) | Isolated-sway portal dialog opened (`xdg-desktop-portal-gtk` tiled right 960×1080); saved `/tmp/opencode/qa-t141-export.png` (1600×1000, 618752 B, SHA-256 `5111c1757371c30c2834143d7f25ffac1ef28fbe45c967805e0dbbb22b86ec51`; identical hash on 20:09 and 20:29 runs). Visual check: title `sagarhooghli — x_velocity, y_velocity`, subtitle `2 series · 2025-07-15 00:00 → 2025-07-30 00:00 UTC`, y label `Value [m s-1]`, y ticks -0.50..0.75, x ticks `07-17, 07-20, 07-23, 07-26, 07-29`, `Time (UTC)`, both series, Legend with FlowFM_his.nc/sagarhooghli subtitles + stats, footer `d3dview · time-series comparison`; no clipping. Success toast `Exported comparison plot PNG: /tmp/omp-shell-snapshots-1000/qa-t141-export.png` (dialog export copied to `/tmp/opencode/qa-t141-export.png` for QA) and log path. |
+| Export Cancel / failure path | implemented + interactive QA | `app.rs` `if let Some(mut path) = rfd::FileDialog…save_file() else { return; }`; `std::fs::write` error branch pushes error toast + log | Clicking dialog Cancel closed it, returned to unchanged 2-series plot with no toast/log error. Save to unwritable root `/qa-t141-fail.png.png` closed dialog and showed error toast `Failed to write comparison plot PNG '/qa-t141-fail.png.png': Permission denied (os error 13)` (plot/series retained). Export button is present/enabled with series (disabled in code when empty). |
+| Screenshot | completed (final release 20:29) | `docs/screenshots/comparison-plot.png` + exported sample `docs/screenshots/comparison-plot-export.png` | `comparison-plot.png` 1920×1080 clean fullscreen: 15-day 019, Station tab `sagarhooghli`, default 860×590 popup showing derived title, subtitle, axes/ticks/units, integrated Legend 3-line stats, no toast/tooltip; SHA-256 `719556385cdb1108f588213bc52dd7022439b5e4e0cd6ff11fbbaf4a5ed84b36`. Exported sample 1600×1000 SHA-256 above. |
+
+**QA-found bug (fixed in 20:29:54 release, re-verified):**
+- At the old 480×340 minimum popup size the chart title was clipped (`agarhooghli —
+  x_velocity, waterleve`), subtitle clipped, legend labels and last stats clipped and legend
+  remove `×` not visible. Repro on 20:09/20:20 builds: fresh 15d `FlowFM_his.nc`, add
+  `x_velocity` + `y_velocity` at sagarhooghli, drag bottom-right corner to minimum; screenshot
+  `/tmp/opencode/qa-t141/41_small_window.png` (20:09) and `55_small_polish.png`/`56_...` (20:20).
+  Reported with exact repro; t1z raised min size to 640×420, ellipsized title/subtitle/y label
+  and fixed-width truncated legend rows with reserved remove `×` + hover full text; final
+  `61_new_min.png` verified 640×420 layout with no clipping/X visible.
+
+**Known accepted limits:** comparison state is session-memory only; snapshots not cropped by
+Station range filter; static values no Add; grid-cell add requires active time-varying map
+layer; PNG is only export format; Clear all leaves checked Normalize visible if enabled;
+exported PNG uses the deterministic fixed 1600×1000 CPU layout (independent of window size;
+uses the current dark/light palette), while the interactive plot is the live themed view.
+
 ## Bottom line
 
 All Phase 1 shortcuts listed in the audit prompt are present in code (`F1`, `?`, `F3`, `Tab`,
@@ -192,3 +228,8 @@ endpoint labels) was fixed by t1z before final screenshot recapture.
 Phase 2d multi-series comparison plot was interactively verified on 2026-12-28 (final release
 19:28); three QA-found popup sizing/restore issues were fixed by t1z with regression tests and
 re-verified before capturing `docs/screenshots/comparison-plot.png`.
+
+Phase 2e proper comparison chart, header X, and PNG export were interactively verified on
+2026-12-28 on the 20:29 release; one QA-found min-window clipping issue was fixed by raising
+the minimum to 640×420 with ellipsis/truncated legend rows and re-verified; exported 1600×1000
+PNG visually checked and saved as `docs/screenshots/comparison-plot-export.png`.
