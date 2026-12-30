@@ -10,7 +10,7 @@
 //! reserved for protocol messages; logs go to the log file, diagnostics to stderr.
 
 use std::io::{self, BufRead, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode as ProcExitCode, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -38,6 +38,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "validate",
     "query",
     "render",
+    "screenshot",
     "animate",
     "workspace",
     "batch",
@@ -316,6 +317,10 @@ struct CliRun {
 fn run_cli(args: &[String], stdin: Option<&str>) -> Result<CliRun, String> {
     let exe = std::env::current_exe()
         .map_err(|e| format!("cannot locate d3d-cli executable for MCP tool call: {e}"))?;
+    run_exe(&exe, args, stdin)
+}
+
+fn run_exe(exe: &Path, args: &[String], stdin: Option<&str>) -> Result<CliRun, String> {
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .stdout(Stdio::piped())
@@ -328,11 +333,11 @@ fn run_cli(args: &[String], stdin: Option<&str>) -> Result<CliRun, String> {
     let output = if let Some(input) = stdin {
         let mut child = cmd
             .spawn()
-            .map_err(|e| format!("failed to start d3d-cli: {e}"))?;
+            .map_err(|e| format!("failed to start {}: {e}", exe.display()))?;
         let mut child_in = child
             .stdin
             .take()
-            .ok_or_else(|| "failed to open d3d-cli stdin".to_string())?;
+            .ok_or_else(|| "failed to open child stdin".to_string())?;
         let data = input.to_string();
         let writer = std::thread::spawn(move || {
             let _ = child_in.write_all(data.as_bytes());
@@ -340,18 +345,56 @@ fn run_cli(args: &[String], stdin: Option<&str>) -> Result<CliRun, String> {
         });
         let out = child
             .wait_with_output()
-            .map_err(|e| format!("d3d-cli failed: {e}"))?;
+            .map_err(|e| format!("{} failed: {e}", exe.display()))?;
         let _ = writer.join();
         out
     } else {
         cmd.output()
-            .map_err(|e| format!("failed to start d3d-cli: {e}"))?
+            .map_err(|e| format!("failed to start {}: {e}", exe.display()))?
     };
     Ok(CliRun {
         status: output.status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     })
+}
+
+fn find_d3dview_binary() -> Result<PathBuf, String> {
+    if let Some(v) = std::env::var_os("D3DVIEW_BIN") {
+        let p = PathBuf::from(v);
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(format!(
+            "D3DVIEW_BIN does not exist or is not a file: {}",
+            p.display()
+        ));
+    }
+    let names = ["d3dview.exe", "d3dview"];
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for name in names {
+            let p = dir.join(name);
+            if p.is_file() {
+                return Ok(p);
+            }
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            for name in names {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Ok(p);
+                }
+            }
+        }
+    }
+    Err(
+        "d3dview GUI executable not found next to d3d-cli or on PATH (set D3DVIEW_BIN to its path)"
+            .into(),
+    )
 }
 
 struct ToolOutput {
@@ -429,7 +472,7 @@ fn run_cli_tool(global: Vec<String>, cmd: Vec<String>, stdin: Option<String>) ->
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn temp_render_path() -> PathBuf {
+fn temp_output_path(kind: &str) -> PathBuf {
     let dir = std::env::temp_dir().join("d3dview-mcp");
     let _ = std::fs::create_dir_all(&dir);
     let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -437,7 +480,20 @@ fn temp_render_path() -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    dir.join(format!("render-{}-{ms}-{n}.png", std::process::id()))
+    dir.join(format!("{kind}-{}-{ms}-{n}.png", std::process::id()))
+}
+
+fn attach_png_image(out: &mut ToolOutput, path: &Path, include: bool) {
+    if out.is_error || !include {
+        return;
+    }
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.is_file()
+        && meta.len() <= MAX_IMAGE_BYTES
+        && let Ok(data) = std::fs::read(path)
+    {
+        out.image = Some((base64_encode(&data), "image/png".into()));
+    }
 }
 
 fn base64_encode(data: &[u8]) -> String {
@@ -659,6 +715,25 @@ fn tool_definitions() -> Vec<Value> {
             false,
         ),
         tool_def(
+            "screenshot",
+            "Capture a full-window screenshot of the d3dview GUI (toolbar, panels, status bar and rendered map) as a PNG. Launches d3dview with the given files, waits for load/upload/render + settle delay, writes the PNG and returns the screenshot JSON (out, width, height, png_bytes, pixel_hash, adapter) plus the PNG image content. Needs a desktop display (Wayland/X11); pass backend \"cpu\" if no GPU adapter is available. Screenshot mode hides transient toasts and does not persist layout/recent changes.",
+            schema(
+                json!({
+                    "out": {"type": "string", "description": "Output PNG path; if omitted a temp path under <tmp>/d3dview-mcp is generated and reported"},
+                    "inputs": {"type": "array", "items": {"type": "string"}, "description": "Files/folders to open in d3dview: grids (*_net.nc), maps (*_map.nc), histories (*_his.nc), overlays (.pli/.ldb/.geojson), .mdu/model folders, workspaces (.d3dv.json). Omit to capture the welcome screen."},
+                    "width": {"type": "integer", "minimum": 320, "maximum": 16384, "description": "Window inner width in logical pixels (default 1280; values below the 720 minimum may be clamped by the window manager)"},
+                    "height": {"type": "integer", "minimum": 240, "maximum": 16384, "description": "Window inner height in logical pixels (default 800; values below the 480 minimum may be clamped)"},
+                    "delay": {"type": "number", "minimum": 0, "description": "Settle delay in seconds after load/render is ready before capture (default 0.75)"},
+                    "timeout": {"type": "number", "exclusiveMinimum": 0, "description": "Maximum seconds to wait for load/render/capture (default 60)"},
+                    "quality": {"type": "string", "enum": ["auto", "high", "balanced", "fast"], "description": "Initial GUI quality mode (default auto)"},
+                    "backend": backend_prop(),
+                    "include_image": {"type": "boolean", "description": "Embed the screenshot PNG as MCP image content (default true; PNGs over 8 MiB are omitted)"}
+                }),
+                &[],
+            ),
+            false,
+        ),
+        tool_def(
             "animate",
             "Create a deterministic animation (MP4/WebM/GIF or PNG sequence) from a time-varying *_map.nc file or workspace. If ffmpeg or a codec is missing it exits 0 with a PNG sequence fallback (check format/used_fallback/out). Headless/CI: pass backend \"cpu\".",
             schema(
@@ -770,6 +845,7 @@ fn handle_tools_call(params: &Value) -> Result<Value, RpcError> {
         "validate" => tool_validate(&a),
         "query" => tool_query(&a),
         "render" => tool_render(&a),
+        "screenshot" => tool_screenshot(&a),
         "animate" => tool_animate(&a),
         "workspace" => tool_workspace(&a),
         "batch" => tool_batch(&a),
@@ -911,7 +987,7 @@ fn tool_render(a: &Args) -> Result<ToolOutput, String> {
     let input = a.req_str("input")?;
     let out_path = match a.str("out") {
         Some(s) if !s.is_empty() => s,
-        _ => temp_render_path().to_string_lossy().into_owned(),
+        _ => temp_output_path("render").to_string_lossy().into_owned(),
     };
     let mut cmd = vec!["render".into(), input, "-o".into(), out_path.clone()];
     if let Some(w) = a.u64("width") {
@@ -947,16 +1023,81 @@ fn tool_render(a: &Args) -> Result<ToolOutput, String> {
         Ok(run) => tool_output_from_cli(run),
         Err(e) => return Ok(ToolOutput::error("internal", 1, e)),
     };
-    if !out.is_error && a.bool("include_image") != Some(false) {
-        let path = PathBuf::from(&out_path);
-        if let Ok(meta) = std::fs::metadata(&path)
-            && meta.is_file()
-            && meta.len() <= MAX_IMAGE_BYTES
-            && let Ok(data) = std::fs::read(&path)
-        {
-            out.image = Some((base64_encode(&data), "image/png".into()));
-        }
+    attach_png_image(
+        &mut out,
+        Path::new(&out_path),
+        a.bool("include_image") != Some(false),
+    );
+    Ok(out)
+}
+
+fn tool_screenshot(a: &Args) -> Result<ToolOutput, String> {
+    let out_path = match a.str("out") {
+        Some(s) if !s.is_empty() => s,
+        _ => temp_output_path("screenshot")
+            .to_string_lossy()
+            .into_owned(),
+    };
+    let mut cmd = vec!["--screenshot".to_string(), out_path.clone()];
+    let width = a.u64("width");
+    let height = a.u64("height");
+    if width.is_some() || height.is_some() {
+        let w = width.unwrap_or(1280);
+        let h = height.unwrap_or(800);
+        cmd.push("--window-size".into());
+        cmd.push(format!("{w}x{h}"));
     }
+    if let Some(delay) = a.number("delay") {
+        if !delay.is_finite() || delay < 0.0 {
+            return Err("`delay` must be a finite number of seconds >= 0".into());
+        }
+        cmd.push("--screenshot-delay".into());
+        cmd.push(format!("{delay}"));
+    }
+    if let Some(timeout) = a.number("timeout") {
+        if !timeout.is_finite() || timeout <= 0.0 {
+            return Err("`timeout` must be a finite number of seconds > 0".into());
+        }
+        cmd.push("--screenshot-timeout".into());
+        cmd.push(format!("{timeout}"));
+    }
+    a.opt("quality", "--quality", &mut cmd);
+    a.opt("backend", "--backend", &mut cmd);
+    if let Some(inputs) = a.value("inputs") {
+        match inputs {
+            Value::Array(arr) => {
+                for item in arr {
+                    match item {
+                        Value::String(s) if !s.is_empty() => cmd.push(s.clone()),
+                        _ => {
+                            return Err(
+                                "`inputs` must be an array of non-empty path strings".into()
+                            );
+                        }
+                    }
+                }
+            }
+            Value::String(s) if !s.is_empty() => cmd.push(s.clone()),
+            _ => return Err("`inputs` must be an array of path strings".into()),
+        }
+    } else if let Some(input) = a.str("input")
+        && !input.is_empty()
+    {
+        cmd.push(input);
+    }
+    let exe = match find_d3dview_binary() {
+        Ok(e) => e,
+        Err(e) => return Ok(ToolOutput::error("d3dview_not_found", 1, e)),
+    };
+    let mut out = match run_exe(&exe, &cmd, None) {
+        Ok(run) => tool_output_from_cli(run),
+        Err(e) => return Ok(ToolOutput::error("internal", 1, e)),
+    };
+    attach_png_image(
+        &mut out,
+        Path::new(&out_path),
+        a.bool("include_image") != Some(false),
+    );
     Ok(out)
 }
 

@@ -503,7 +503,9 @@ server `instructions`. Tools wrap the CLI JSON contract by invoking the current 
 
 - Tools: `describe`, `self_check`, `adapters`, `inspect`, `probe`, `times`, `stations`,
   `series`, `stats`, `validate`, `query`, `render` (returns JSON + PNG image content; `out`
-  optional, temp path if omitted), `animate`, `workspace`, `batch`.
+  optional, temp path if omitted), `screenshot` (full-window `d3dview` GUI capture via
+  `d3dview --screenshot`; returns JSON + PNG image content; needs a desktop display),
+  `animate`, `workspace`, `batch`.
 - Resources: `d3dview://docs/skill`, `d3dview://docs/cli`, `d3dview://describe`.
 - Prompts: `inspect_grid`, `extract_series`, `render_preview`, `animate_map`.
 

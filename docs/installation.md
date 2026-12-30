@@ -73,9 +73,10 @@ Agents load it when a Delft3D/NetCDF task matches; the skill points to
 
 The installed `d3d-cli` also runs a built-in **Model Context Protocol** stdio server, so
 MCP-aware agents get d3dview as native tools (`inspect`, `times`, `stations`, `series`,
-`stats`, `validate`, `query`, `render` with PNG image content, `animate`, `workspace`,
-`batch`), resources (`d3dview://docs/skill`, `d3dview://docs/cli`, `d3dview://describe`) and
-workflow prompts (`inspect_grid`, `extract_series`, `render_preview`, `animate_map`):
+`stats`, `validate`, `query`, `render` with PNG image content, `screenshot` full-window GUI
+capture via `d3dview --screenshot` with PNG image content, `animate`, `workspace`, `batch`),
+resources (`d3dview://docs/skill`, `d3dview://docs/cli`, `d3dview://describe`) and workflow
+prompts (`inspect_grid`, `extract_series`, `render_preview`, `animate_map`):
 
 ```bash
 opencode mcp add d3dview --global -- d3d-cli mcp

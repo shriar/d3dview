@@ -81,24 +81,37 @@ directory (OpenCode starts local servers in the workspace directory by default).
 | `validate` | Mesh validation report (`file`, `strict?`) |
 | `query` | Point/face/node/many-point CPU spatial query (`file`, `lon`+`lat`/`face`/`node`/`points`) |
 | `render` | Deterministic PNG render of grid/map slice/workspace (`input`, `out?`, `width?`, `height?`, `time?`, `var?`, `colormap?`, `stretch?`, `range?`, `auto_percentile?`, `bbox?`, `layers?`, `colorbar?`, `scale_bar?`, `graticule?`, `edges?`, `nodes?`, `theme?`, `quality?`, `save_workspace?`, `include_image?`, `backend?`, `adapter?`, `timeout?`) |
+| `screenshot` | Full-window **d3dview GUI** screenshot (toolbar, panels, canvas, status bar) by launching `d3dview --screenshot` (`out?`, `inputs?` array of files/folders/workspaces, `width?`, `height?`, `delay?`, `timeout?`, `quality?`, `backend?`, `include_image?`). Needs a desktop display; returns JSON + PNG image content; screenshot mode hides transient toasts and does not save layout/recent changes. Use `render` for headless map-only images. |
 | `animate` | Deterministic animation (`input`, `out`, `width?`, `height?`, `fps?`, `format?`, `crf?`, `time_range?`, `stride?`, `var?`, `colormap?`, `stretch?`, `range?`, `auto_percentile?`, `colorbar?`, `scale_bar?`, `graticule?`, `title?`, `no_timestamp?`, `edges?`, `nodes?`, `quality?`, `layers?`, `backend?`, `adapter?`, `timeout?`) |
 | `workspace` | `.d3dv.json` workspace ops (`action`: `create`, `add_layer`, `set_style`, `remove_layer`, `list`, `validate`, `inspect`; `workspace`; action-specific fields `id`, `source`, `name`, `kind`, `scalar`, `colormap`, `range_min`, `range_max`, `stretch`, `reverse`, `opacity`, `edge_width`, `point_size`, `clip`, `show_nan_swatch`, `hidden`, `force`) |
 | `batch` | Many ops with one file load: `ops` array (inspect/stats/validate/query/render) or `script` path |
 
-### Render image content
+### Image content (`render` and `screenshot`)
 
-`render` returns two MCP content blocks on success when `include_image` is not `false`:
+`render` and `screenshot` return two MCP content blocks on success when `include_image` is not
+`false`:
 
-1. `text`: the CLI render JSON (`out`, `png_bytes`, `pixel_hash`, `adapter`, `style`,
-   `scalar`, `time`, ...).
-2. `image`: base64 `image/png` data (up to 8 MiB) so the agent can visually inspect the map.
+1. `text`: the CLI JSON (`render`: `out`, `png_bytes`, `pixel_hash`, `adapter`, `style`,
+   `scalar`, `time`, ...; `screenshot`: `command:"screenshot"`, `out`, `width`, `height`,
+   `png_bytes`, `pixel_hash`, `adapter`, `files`, `delay_s`).
+2. `image`: base64 `image/png` data (up to 8 MiB) so the agent can visually inspect the map or
+   the full GUI window.
 
-If `out` is omitted, the server renders to a unique temporary path under
+If `out` is omitted, the server writes to a unique temporary path under
 `<system-temp>/d3dview-mcp/` and reports it in `out` (the file is left for the user/agent).
 
-Rendering/animation needs a GPU adapter; on headless or CI machines pass `"backend": "cpu"`
-(requires a `Cpu` software adapter such as Mesa llvmpipe/lavapipe; the call fails with an error
-rather than silently using a GPU if none exists).
+**`screenshot`** wraps `d3dview --screenshot` (the GUI binary must be next to `d3d-cli` or on
+`PATH`, or set `D3DVIEW_BIN`). It opens the real app with the supplied `inputs`, waits for
+loading/upload/first render plus `delay` (default 0.75 s), captures the whole window via
+egui/wgpu, and closes. It needs a desktop display (Wayland/X11) — on headless machines run the
+MCP server under a compositor/Xvfb or use `render` for map-only PNGs. Screenshot mode hides
+transient toasts and never persists layout/recent-file changes. The actual captured pixel size
+is reported in `width`/`height` (window managers may clamp/resize the requested window).
+
+Rendering/animation/screenshot needs a GPU adapter; on headless or CI machines pass `"backend":
+"cpu"` for `render`/`animate`/`screenshot` (requires a `Cpu` software adapter such as Mesa
+llvmpipe/lavapipe; the call fails with an error rather than silently using a GPU if none
+exists).
 
 ## Resources
 

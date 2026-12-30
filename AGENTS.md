@@ -79,6 +79,12 @@ d3d-cli --json animate model.d3dv.json -o model_anim --format png --time-range 0
 # 11. Batch many ops with a single file load (inspect/stats/validate/query/render)
 # render ops also accept "time" (string idx/ISO) and "var"
 d3d-cli --json batch script.json      # or: cat script.json | d3d-cli --json batch -
+
+# 12. Full-window d3dview GUI screenshot for agents/QA (needs a display; hides toasts,
+#     does not persist layout/recent changes; prints JSON summary and exits)
+d3dview --screenshot shot.png --window-size 1280x800 grid_net.nc
+d3dview --screenshot shot.png --screenshot-delay 1.0 --screenshot-timeout 60 --backend cpu model.d3dv.json
+# MCP: call tool `screenshot` (inputs?, out?, width?, height?, delay?, timeout?, quality?, backend?)
 ```
 
 `.mdu` files and model folders are resolved by the GUI (`File → Open model folder… (.mdu)` /
@@ -97,12 +103,21 @@ opening a `.mdu` / dropping a folder), not by `d3d-cli`; for the CLI pass the `*
   `server/discover` returns `-32601` so OpenCode's default `auto` probe falls back to legacy
   (config `"protocol":"legacy"` skips the probe process).
 - Tools: `describe`, `self_check`, `adapters`, `inspect`, `probe`, `times`, `stations`,
-  `series`, `stats`, `validate`, `query`, `render`, `animate`, `workspace`, `batch`. Each tool
-  invokes the current `d3d-cli` executable with `--json` (plus `--no-timing` for
-  inspect/stats/render) and returns CLI JSON text; non-zero exits become `isError:true` with
-  the CLI error JSON; argument errors use `kind:"invalid_arguments"` code 2. `render` returns
-  text JSON + base64 PNG image content (<=8 MiB, disable with `include_image:false`); if `out`
-  is omitted it renders to `<tmp>/d3dview-mcp/render-<pid>-<ms>-<n>.png`.
+  `series`, `stats`, `validate`, `query`, `render`, `screenshot`, `animate`, `workspace`,
+  `batch`. Each tool invokes the current `d3d-cli` executable with `--json` (plus
+  `--no-timing` for inspect/stats/render) and returns CLI JSON text; non-zero exits become
+  `isError:true` with the CLI error JSON; argument errors use `kind:"invalid_arguments"` code
+  2. `render` returns text JSON + base64 PNG image content (<=8 MiB, disable with
+  `include_image:false`); if `out` is omitted it renders to
+  `<tmp>/d3dview-mcp/render-<pid>-<ms>-<n>.png`. `screenshot` invokes the sibling/PATH
+  `d3dview` binary (override with `D3DVIEW_BIN`) as `d3dview --screenshot OUT [--window-size
+  WxH] [--screenshot-delay S] [--screenshot-timeout S] [--quality ...] [--backend ...] inputs...`
+  with a temp `screenshot-<pid>-<ms>-<n>.png` if `out` is omitted, then returns the JSON
+  summary + PNG image content; needs a desktop display and fails with `d3dview_not_found` if
+  the GUI binary is missing. `d3dview --screenshot` waits for load/upload/first render + delay
+  (default 0.75 s, timeout 60 s), hides toasts, skips layout/recent saves, and prints JSON
+  (`command:"screenshot"`, `out`, `width`, `height`, `png_bytes`, `pixel_hash`, `adapter`,
+  `files`, `delay_s`).
 - Resources: `d3dview://docs/skill` (embeds `skills/d3dview/SKILL.md`), `d3dview://docs/cli`
   (embeds `docs/cli.md`), `d3dview://describe` (live `--describe --json`). Prompts:
   `inspect_grid`, `extract_series`, `render_preview`, `animate_map`. Rebuild the binary when

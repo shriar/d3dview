@@ -38,15 +38,21 @@ struct McpClient {
 
 impl McpClient {
     fn spawn() -> Self {
-        let mut child = Command::new(bin())
-            .arg("mcp")
+        Self::spawn_with_env(&[])
+    }
+
+    fn spawn_with_env(envs: &[(&str, &str)]) -> Self {
+        let mut cmd = Command::new(bin());
+        cmd.arg("mcp")
             .env_remove("DISPLAY")
             .env_remove("WAYLAND_DISPLAY")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn d3d-cli mcp");
+            .stderr(Stdio::null());
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn d3d-cli mcp");
         let stdin = child.stdin.take().expect("stdin");
         let stdout = BufReader::new(child.stdout.take().expect("stdout"));
         Self {
@@ -173,6 +179,7 @@ fn mcp_handshake_tools_resources_prompts() {
         "validate",
         "query",
         "render",
+        "screenshot",
         "animate",
         "workspace",
         "batch",
@@ -193,6 +200,22 @@ fn mcp_handshake_tools_resources_prompts() {
         render["inputSchema"]["properties"]
             .get("include_image")
             .is_some()
+    );
+    let screenshot = tool_list
+        .iter()
+        .find(|t| t["name"] == "screenshot")
+        .unwrap();
+    assert_eq!(screenshot["annotations"]["readOnlyHint"], false);
+    assert!(
+        screenshot["inputSchema"]["properties"]
+            .get("inputs")
+            .is_some()
+    );
+    assert!(
+        screenshot["description"]
+            .as_str()
+            .unwrap()
+            .contains("d3dview")
     );
 
     let resources = c.request("resources/list", Some(json!({})))["result"]["resources"].clone();
@@ -408,6 +431,27 @@ fn mcp_tools_inspect_series_query_batch_workspace_and_errors() {
     assert_eq!(v["ok"], true);
     let _ = std::fs::remove_dir_all(&dir);
 
+    c.finish();
+}
+
+#[test]
+fn mcp_screenshot_reports_missing_d3dview_binary() {
+    let mut c = McpClient::spawn_with_env(&[("D3DVIEW_BIN", "/tmp/d3dview-missing-xyz")]);
+    c.initialize();
+    let res = c.call_tool(
+        "screenshot",
+        json!({"inputs": [tiny_grid()], "backend": "cpu"}),
+    );
+    assert_eq!(res["isError"], true);
+    let v: Value = serde_json::from_str(&tool_text(&res)).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["error"]["kind"], "d3dview_not_found");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("D3DVIEW_BIN")
+    );
     c.finish();
 }
 

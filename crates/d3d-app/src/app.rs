@@ -287,6 +287,63 @@ impl BenchState {
     }
 }
 
+/// Options for the non-interactive full-window screenshot mode (`d3dview --screenshot OUT.png`).
+#[derive(Clone, Debug)]
+pub struct ScreenshotOptions {
+    pub path: PathBuf,
+    /// Settle time after workspaces finish loading/uploading and the first frame renders.
+    pub delay: Duration,
+    /// Maximum time to wait for loading + capture before failing.
+    pub timeout: Duration,
+}
+
+/// Result of a full-window screenshot written by `d3dview --screenshot`.
+#[derive(Clone, Debug)]
+pub struct ScreenshotInfo {
+    pub width: u32,
+    pub height: u32,
+    pub png_bytes: u64,
+    pub pixel_hash: String,
+    pub adapter_name: String,
+    pub adapter_backend: String,
+    pub adapter_device_type: String,
+}
+
+/// Shared hand-off from the GUI app back to `main` after a scripted screenshot.
+#[derive(Clone, Default)]
+pub struct ScreenshotOutcome {
+    inner: Arc<std::sync::Mutex<Option<Result<ScreenshotInfo, String>>>>,
+}
+
+impl ScreenshotOutcome {
+    pub fn set(&self, result: Result<ScreenshotInfo, String>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = Some(result);
+        }
+    }
+
+    pub fn take(&self) -> Option<Result<ScreenshotInfo, String>> {
+        self.inner.lock().ok().and_then(|mut guard| guard.take())
+    }
+}
+
+struct ShotSaved {
+    width: u32,
+    height: u32,
+    png_bytes: u64,
+    pixel_hash: String,
+}
+
+struct ScreenshotState {
+    options: ScreenshotOptions,
+    outcome: ScreenshotOutcome,
+    started: Instant,
+    ready_since: Option<Instant>,
+    requested: bool,
+    rx: Option<Receiver<Result<ShotSaved, String>>>,
+    done: bool,
+}
+
 pub struct D3dApp {
     report: AdapterReport,
     canvas: CanvasHost,
@@ -340,6 +397,7 @@ pub struct D3dApp {
     error_dialog: Option<ErrorDialog>,
     smoke_start: Option<Instant>,
     smoke_secs: Option<f32>,
+    screenshot: Option<ScreenshotState>,
     app_start: Instant,
     startup_logged: bool,
     load_timing: Option<PendingLoadTiming>,
@@ -373,6 +431,8 @@ impl D3dApp {
         cli_files: Vec<PathBuf>,
         cli_quality: Option<Quality>,
         process_start: Instant,
+        screenshot: Option<ScreenshotOptions>,
+        screenshot_outcome: ScreenshotOutcome,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         install_fonts(&cc.egui_ctx);
 
@@ -471,6 +531,15 @@ impl D3dApp {
             error_dialog: None,
             smoke_start: Some(Instant::now()),
             smoke_secs,
+            screenshot: screenshot.map(|options| ScreenshotState {
+                options,
+                outcome: screenshot_outcome,
+                started: Instant::now(),
+                ready_since: None,
+                requested: false,
+                rx: None,
+                done: false,
+            }),
             app_start: process_start,
             startup_logged: false,
             load_timing: None,
@@ -2374,7 +2443,7 @@ impl D3dApp {
     }
 
     fn save_layout_if_dirty(&mut self) {
-        if !self.layout_dirty {
+        if self.screenshot.is_some() || !self.layout_dirty {
             return;
         }
         if let Err(e) = save_layout(&self.layout_path, &self.layout) {
@@ -3293,6 +3362,42 @@ impl D3dApp {
     }
 }
 
+fn fnv1a64_hex(data: &[u8]) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+fn save_screenshot_image(path: &Path, image: &egui::ColorImage) -> Result<ShotSaved, String> {
+    let [w, h] = image.resolution();
+    if w == 0 || h == 0 {
+        return Err("captured screenshot has zero size".into());
+    }
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for p in image.pixels() {
+        let [r, g, b, a] = p.to_srgba_unmultiplied();
+        rgba.extend_from_slice(&[r, g, b, a]);
+    }
+    let png = d3d_render::write_png(w as u32, h as u32, &rgba)
+        .map_err(|e| format!("PNG encode failed: {e}"))?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(path, &png).map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    Ok(ShotSaved {
+        width: w as u32,
+        height: h as u32,
+        png_bytes: png.len() as u64,
+        pixel_hash: fnv1a64_hex(&rgba),
+    })
+}
+
 impl eframe::App for D3dApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let frame_start = Instant::now();
@@ -3939,9 +4044,12 @@ impl eframe::App for D3dApp {
             );
         }
 
-        let hovered_toast = show_toasts(&ctx, palette, &self.toasts, &mut actions);
-        if let Some(wake) = self.toasts.tick(hovered_toast) {
-            ctx.request_repaint_after(wake);
+        // Scripted screenshots capture a clean UI: skip transient toasts/hover noise.
+        if self.screenshot.is_none() {
+            let hovered_toast = show_toasts(&ctx, palette, &self.toasts, &mut actions);
+            if let Some(wake) = self.toasts.tick(hovered_toast) {
+                ctx.request_repaint_after(wake);
+            }
         }
 
         if let Some(dialog) = &self.error_dialog {
@@ -3991,6 +4099,7 @@ impl eframe::App for D3dApp {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
         }
+        self.tick_screenshot(&ctx);
     }
 
     fn on_exit(&mut self) {
@@ -3999,6 +4108,117 @@ impl eframe::App for D3dApp {
 }
 
 impl D3dApp {
+    fn tick_screenshot(&mut self, ctx: &egui::Context) {
+        let ready = self.active_load.is_none()
+            && self.load_queue.is_empty()
+            && self.canvas.all_uploaded()
+            && self.stats_in_flight.is_none()
+            && !self.needs_render;
+        let adapter_name = self.report.name.clone();
+        let adapter_backend = self.report.backend.clone();
+        let adapter_device_type = self.report.device_type.clone();
+        let Some(shot) = self.screenshot.as_mut() else {
+            return;
+        };
+        if shot.done {
+            return;
+        }
+        let now = Instant::now();
+        if shot.requested {
+            let Some(rx) = shot.rx.as_ref() else {
+                shot.outcome
+                    .set(Err("screenshot result channel missing".into()));
+                shot.done = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            };
+            match rx.try_recv() {
+                Ok(Ok(saved)) => {
+                    eprintln!(
+                        "screenshot: saved {} ({}x{}, {} bytes, pixel_hash {})",
+                        shot.options.path.display(),
+                        saved.width,
+                        saved.height,
+                        saved.png_bytes,
+                        saved.pixel_hash
+                    );
+                    shot.outcome.set(Ok(ScreenshotInfo {
+                        width: saved.width,
+                        height: saved.height,
+                        png_bytes: saved.png_bytes,
+                        pixel_hash: saved.pixel_hash,
+                        adapter_name,
+                        adapter_backend,
+                        adapter_device_type,
+                    }));
+                    shot.done = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Ok(Err(e)) => {
+                    eprintln!("screenshot: failed: {e}");
+                    shot.outcome.set(Err(e));
+                    shot.done = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    if now.duration_since(shot.started) >= shot.options.timeout {
+                        let msg = format!(
+                            "screenshot timed out after {:.1}s waiting for GPU readback",
+                            shot.options.timeout.as_secs_f32()
+                        );
+                        eprintln!("screenshot: {msg}");
+                        shot.outcome.set(Err(msg));
+                        shot.done = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    } else {
+                        ctx.request_repaint_after(Duration::from_millis(20));
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let msg = "screenshot capture callback ended without a result".to_string();
+                    eprintln!("screenshot: {msg}");
+                    shot.outcome.set(Err(msg));
+                    shot.done = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            return;
+        }
+        if now.duration_since(shot.started) >= shot.options.timeout {
+            let msg = format!(
+                "screenshot timed out after {:.1}s waiting for load/upload/first render",
+                shot.options.timeout.as_secs_f32()
+            );
+            eprintln!("screenshot: {msg}");
+            shot.outcome.set(Err(msg));
+            shot.done = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if !ready {
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        let ready_since = *shot.ready_since.get_or_insert(now);
+        let delay = shot.options.delay;
+        let elapsed = now.duration_since(ready_since);
+        if elapsed < delay {
+            ctx.request_repaint_after(delay - elapsed);
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        shot.rx = Some(rx);
+        shot.requested = true;
+        let path = shot.options.path.clone();
+        let callback_ctx = ctx.clone();
+        ctx.request_screenshot(move |image| {
+            let res = save_screenshot_image(&path, &image);
+            let _ = tx.send(res);
+            callback_ctx.request_repaint();
+        });
+        ctx.request_repaint();
+    }
+
     fn tick_bench(&mut self, ctx: &egui::Context, frame_start: Instant, ui_exec_ms: f64) {
         let Some(mut b) = self.bench.take() else {
             return;

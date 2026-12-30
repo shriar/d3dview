@@ -17,7 +17,8 @@ tools named `d3dview_<tool>` / namespace `d3dview`), prefer those tools over she
 
 - Tools: `describe`, `self_check`, `adapters`, `inspect`, `probe`, `times`, `stations`,
   `series`, `stats`, `validate`, `query`, `render` (returns JSON + PNG image content; `out`
-  optional), `animate`, `workspace`, `batch`.
+  optional), `screenshot` (full-window `d3dview` GUI capture; returns JSON + PNG image
+  content; needs a desktop display; `out` optional), `animate`, `workspace`, `batch`.
 - Resources: `d3dview://docs/skill`, `d3dview://docs/cli`, `d3dview://describe`.
 - Prompts: `inspect_grid`, `extract_series`, `render_preview`, `animate_map`.
 
@@ -174,6 +175,30 @@ d3d-cli --json --backend cpu animate grid_map.nc -o frames/ --format png \
   "png_sequence"`, `used_fallback:true`; check `out`/`out_requested` rather than assuming the
   requested container path exists). Frame pixel `hash` (`fnv1a64_rgba_frames`) is identical
   across containers on the same adapter.
+
+## Full-window GUI screenshots (`d3dview --screenshot`)
+
+To show the actual **d3dview UI** (toolbar, panels, canvas, status bar), not just a map canvas:
+
+```bash
+d3dview --screenshot shot.png --window-size 1280x800 path/to/grid_net.nc
+d3dview --screenshot shot.png --screenshot-delay 1.0 --backend cpu model.d3dv.json
+```
+
+- Waits for files to load, GPU upload + first render, then a settle delay (`--screenshot-delay
+  SECS`, default 0.75; `--screenshot-timeout SECS`, default 60), captures the whole window,
+  writes the PNG, prints a JSON summary (`ok`, `command:"screenshot"`, `out`, `width`, `height`,
+  `png_bytes`, `pixel_hash`, `adapter`, `files`, `delay_s`) and exits 0 (1 runtime/timeout,
+  2 bad args).
+- Needs a desktop display (Wayland/X11; on headless machines run under a compositor/Xvfb).
+  Pass `--backend cpu` if no hardware GPU adapter is available. Window managers may
+  resize/clamp `--window-size`; trust the reported `width`/`height`.
+- Screenshot mode hides transient toasts and does not persist layout/recent changes. Omit
+  input files to capture the welcome screen. `Ctrl+Shift+S` / the GUI export dialog only
+  exports the map canvas, not the full UI.
+- Via MCP, call the `screenshot` tool (`inputs` array, optional `out`/`width`/`height`/
+  `delay`/`timeout`/`quality`/`backend`/`include_image`) — it launches `d3dview --screenshot`
+  and returns the JSON plus the PNG image content.
 
 ## Workspace (`.d3dv.json`, shared with the GUI)
 

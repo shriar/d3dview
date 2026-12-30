@@ -209,6 +209,36 @@ if [[ (-n "${WAYLAND_DISPLAY:-}" && -n "${XDG_RUNTIME_DIR:-}") || -n "${DISPLAY:
   else
     echo "GUI smoke failed:" >&2; cat "${GUI_LOG}" >&2; exit 1
   fi
+
+  echo "-- full-window GUI screenshot (--screenshot)"
+  SHOT_ENV=(env -i "HOME=${WORK}/home" "PATH=/usr/bin:/bin" "XDG_CONFIG_HOME=${WORK}/cfg"
+    "XDG_DATA_HOME=${WORK}/data")
+  if [[ -n "${WAYLAND_DISPLAY:-}" && -n "${XDG_RUNTIME_DIR:-}" ]]; then
+    SHOT_ENV+=("XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR}" "WAYLAND_DISPLAY=${WAYLAND_DISPLAY}")
+  fi
+  if [[ -n "${DISPLAY:-}" ]]; then
+    SHOT_ENV+=("DISPLAY=${DISPLAY}")
+  fi
+  SHOT_JSON="${WORK}/out/gui_shot.json"
+  SHOT_PNG="${WORK}/out/gui_shot.png"
+  if timeout 30s "${SHOT_ENV[@]}" "${GUI}" --screenshot "${SHOT_PNG}" \
+      --window-size 960x640 --screenshot-delay 0.3 --screenshot-timeout 20 \
+      --backend cpu "${TINY}" >"${SHOT_JSON}" 2>"${WORK}/out/gui_shot.err"; then
+    python3 - "${SHOT_JSON}" "${SHOT_PNG}" <<'PY'
+import json, pathlib, struct, sys
+data = json.loads(pathlib.Path(sys.argv[1]).read_text())
+assert data["ok"] and data["command"] == "screenshot", data
+png = pathlib.Path(sys.argv[2]).read_bytes()
+assert png[:8] == b"\x89PNG\r\n\x1a\n", "not a PNG"
+w, h = struct.unpack(">II", png[16:24])
+assert (w, h) == (data["width"], data["height"]), (w, h, data)
+assert len(png) == data["png_bytes"], (len(png), data["png_bytes"])
+assert len(data["pixel_hash"]) == 16, data["pixel_hash"]
+print(f"screenshot ok: {w}x{h} {data['png_bytes']} bytes hash {data['pixel_hash']}")
+PY
+  else
+    echo "GUI screenshot failed:" >&2; cat "${SHOT_JSON}" "${WORK}/out/gui_shot.err" >&2; exit 1
+  fi
 else
   echo "-- GUI smoke skipped (no display in clean env)"
 fi

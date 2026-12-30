@@ -310,7 +310,9 @@ Manual config (`~/.config/opencode/opencode.json` or a project config):
 
 - **Tools**: `describe`, `self_check`, `adapters`, `inspect`, `probe`, `times`, `stations`,
   `series`, `stats`, `validate`, `query`, `render` (returns render JSON **plus the PNG image**
-  for the agent to look at; `out` optional), `animate`, `workspace`, `batch`.
+  for the agent to look at; `out` optional), `screenshot` (full d3dview GUI window capture via
+  `d3dview --screenshot`; returns JSON + PNG image; needs a desktop display; `out` optional),
+  `animate`, `workspace`, `batch`.
 - **Resources**: `d3dview://docs/skill`, `d3dview://docs/cli`, `d3dview://describe`.
 - **Prompts**: `inspect_grid`, `extract_series`, `render_preview`, `animate_map` (OpenCode:
   `/d3dview:<prompt>`).
@@ -334,6 +336,9 @@ GUI:
 ./target/release/d3dview --quality fast --backend cpu path/to/grid_net.nc
 ./target/release/d3dview --help                   # CLI options, examples, exit codes
 ./target/release/d3dview --version                # d3dview 0.1.0
+# full-window UI screenshot for agents/QA (needs a display):
+./target/release/d3dview --screenshot shot.png --window-size 1280x800 path/to/grid_net.nc
+./target/release/d3dview --screenshot shot.png --screenshot-delay 1.0 model.d3dv.json
 # optional smoke/bench drivers:
 D3D_SMOKE_SECS=3 ./target/release/d3dview
 D3D_BENCH_FRAMES=120 D3D_BENCH_SCENARIO=pan D3D_BENCH_SIZE=2560x1440 ./target/release/d3dview grid_net.nc
@@ -343,6 +348,16 @@ D3D_ADAPTER=Intel ./target/release/d3dview grid_net.nc   # force adapter by name
 `d3dview` validates `--quality` (`auto|high|balanced|fast`) and `--backend`
 (`auto|vulkan|gl|dx12|cpu`, comma-separated lists allowed); invalid values or unknown flags
 print a message and exit `2`. `--backend cpu` enforces a Cpu software adapter.
+
+**Full-window screenshots (`--screenshot OUT.png`)** launch the app with the given files,
+wait for loading/GPU upload/first render plus a settle delay (`--screenshot-delay SECS`,
+default `0.75`), capture the whole window (toolbar, panels, canvas, status bar) through
+egui/wgpu, write the PNG, print a JSON summary (`ok`, `out`, `width`, `height`, `png_bytes`,
+`pixel_hash`, `adapter`, `files`, `delay_s`) and exit `0`. Use `--window-size WxH` for the
+initial window size and `--screenshot-timeout SECS` (default `60`) to bound loading. Screenshot
+mode hides transient toasts and does not save layout/recent changes. It needs a desktop display
+(Wayland/X11); on headless machines run under a compositor/Xvfb. Agents can also call the MCP
+`screenshot` tool, which returns the JSON plus the PNG image content.
 
 Headless CLI (no display; works via software Vulkan with `--backend cpu`):
 
@@ -371,7 +386,7 @@ Full CLI contract, exit codes, workspace/batch recipes: [`docs/cli.md`](docs/cli
 |---|---|
 | `Ctrl+O` | Open file(s) or workspace |
 | `Ctrl+S` | Save workspace (`.d3dv.json`) |
-| `Ctrl+Shift+S` | Export screenshot PNG |
+| `Ctrl+Shift+S` | Export canvas screenshot PNG (map only; use `--screenshot` / MCP `screenshot` for the full window) |
 | `Ctrl+Z` / `Ctrl+Shift+Z` | Undo / Redo layer edits |
 | `F` | Zoom to fit |
 | `Shift+drag` | Zoom box |
