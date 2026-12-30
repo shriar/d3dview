@@ -76,8 +76,13 @@ If `d3d-cli` is missing, install d3dview or use the release package; do not inve
 ## Discover the data first
 
 File roles: `*_net.nc` static UGRID grid, `*_map.nc` time-varying map, `*_his.nc` station
-history (no UGRID mesh). `inspect`/`probe` classify any NetCDF file by content, so don't rely
-only on names.
+history (no UGRID mesh), `*.xyz` ASCII `x y z` point/bathymetry files. `inspect`/`probe`
+classify NetCDF files by content, so don't rely only on names. `.xyz` files are auto-binned
+into a sparse grid mesh (mean z per cell, ~300k-cell cap, static/no time axis); `inspect`
+returns `container:"XYZ"` plus `xyz{points,skipped_lines,occupied_cells,grid_cols,grid_rows,
+cell_size_x,cell_size_y,min_z,max_z,mean_z}` and `stats`/`validate`/`query`/`render`/
+`workspace` work normally (`animate` exits 3). In the GUI, open `.xyz` like any grid
+(drag-drop, `Ctrl+O`, or `d3dview file.xyz`).
 
 ```bash
 d3d-cli --json --no-timing inspect grid.nc | jq '{counts,crs,bbox,data_variables}'

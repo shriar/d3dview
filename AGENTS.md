@@ -22,6 +22,9 @@ d3d-cli --json adapters                     # lists all adapters; Cpu = software
 # 2. Inspect a grid/map without loading the full mesh (~20 ms on 99 MB)
 d3d-cli --json --no-timing inspect grid_net.nc | jq '{counts,crs,bbox,data_variables}'
 d3d-cli --json --no-timing inspect grid_net.nc --all-vars   # include Aux/Index/GridMapping
+# ASCII XYZ bathymetry/point files (.xyz: x y z lines) are auto-binned into a sparse grid
+d3d-cli --json --no-timing inspect bathymetry.xyz | jq '{container,counts,crs,xyz}'
+d3d-cli --json --no-timing --backend cpu render bathymetry.xyz -o bathy.png --colorbar
 
 # 3. Time axis and variables (*_map.nc, *_his.nc, static grids; metadata only, no GPU)
 d3d-cli --json --no-timing times grid_map.nc | jq '{time, time_variables, variables}'
@@ -91,6 +94,18 @@ d3dview --screenshot shot.png --screenshot-delay 1.0 --screenshot-timeout 60 --b
 `.mdu` files and model folders are resolved by the GUI (`File → Open model folder… (.mdu)` /
 opening a `.mdu` / dropping a folder), not by `d3d-cli`; for the CLI pass the `*_net.nc` /
 `*_map.nc` and overlays/workspace directly.
+
+ASCII XYZ point/bathymetry files (`*.xyz`) are handled by `d3d-core/src/xyz.rs`: parse
+`x y z` lines (whitespace/comma/semicolon, comments/header skipped, malformed lines counted),
+auto-bin into a sparse regular grid mesh (`DEFAULT_XYZ_MAX_CELLS = 300_000`, scaled down for
+small point sets; mean z per occupied cell, node z averaged from adjacent cells, compact grid
+corners + undirected edge dedup; CRS EPSG:4326 when bounds fit lon/lat else Unknown; static
+`time_axis: None`). GUI `pump_load_queue` branches to `read_xyz_mesh` (info/map_summary None)
+and `enqueue_path`/workspace load accept `.xyz`; CLI `read_mesh_path`/`is_xyz_path` route
+stats/validate/query/render/workspace/batch; `inspect`/`probe`/`times` have XYZ branches
+(`container:"XYZ"` + `xyz` bin stats); `animate` exits 3. On the user's
+`12_BoB_bathy_merged.xyz` (3.79M points) it bins to ~248k faces / 250k nodes / 578x472 grid
+and loads/screenshot in a few seconds.
 
 Boundary / polyline layers (`.pli`, `.ldb`, `.geojson` → `LayerKind::Polyline`) get distinct
 default colors from `d3d_core::color::POLYLINE_PALETTE` (12 colors, amber first) and are

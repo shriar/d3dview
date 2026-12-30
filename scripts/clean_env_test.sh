@@ -120,6 +120,19 @@ echo "-- headless inspect"
 "${CLI_ENV[@]}" "${CLI}" --json --no-timing inspect "${TINY}" \
   | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['ok'] and d['counts']['faces']==4, d; print('inspect ok:', d['counts'])"
 
+echo "-- ASCII XYZ point file inspect"
+cat > "${WORK}/out/tiny.xyz" <<'EOF'
+x y z
+# tiny bathymetry grid
+0 0 10
+1 0 20
+0 1 30
+1 1 40
+0.5 0.5 25
+EOF
+"${CLI_ENV[@]}" "${CLI}" --json --no-timing inspect "${WORK}/out/tiny.xyz" \
+  | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['ok'] and d['container']=='XYZ' and d['xyz']['points']==5 and d['counts']['faces']>=1, d; print('xyz inspect ok:', d['counts'], d['xyz']['occupied_cells'], 'cells')"
+
 echo "-- headless CPU render (no display)"
 "${CLI_ENV[@]}" "${CLI}" --json --no-timing --backend cpu render "${TINY}" \
   -o "${WORK}/out/tiny1.png" --width 320 --height 240 --colorbar > "${WORK}/out/r1.json"

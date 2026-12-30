@@ -629,6 +629,102 @@ fn render_command_deterministic_and_workspace_batch() {
 }
 
 #[test]
+fn xyz_point_file_cli_support() {
+    let dir = temp_dir("xyz");
+    let f = dir.join("bathy.xyz");
+    std::fs::write(
+        &f,
+        "x y z\n# comment\n0 0 10\n1 0 20\n0 1 30\n1 1 40\n2 2 50\nbad line\n",
+    )
+    .unwrap();
+    let s = f.to_str().unwrap();
+
+    let out = run(&["--json", "--no-timing", "inspect", s]);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
+    let v = json_out(&out);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["container"], "XYZ");
+    assert_eq!(v["xyz"]["points"], 5);
+    assert_eq!(v["xyz"]["skipped_lines"], 2); // header + malformed data line
+    assert_eq!(v["counts"]["faces"], v["xyz"]["occupied_cells"]);
+    assert!(v["counts"]["faces"].as_u64().unwrap() >= 1);
+
+    let out = run(&["--json", "stats", s, "--var", "z"]);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
+    let v = json_out(&out);
+    assert_eq!(v["ok"], true);
+    assert!(v["count"].as_u64().unwrap() >= 4);
+
+    let out = run(&["--json", "validate", s]);
+    assert_eq!(code(&out), 0);
+    assert_eq!(json_out(&out)["report"]["valid"], true);
+
+    let out = run(&["--json", "query", s, "--face", "0"]);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
+    let v = json_out(&out);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["mode"], "face");
+    assert_eq!(v["face"]["face_id"], 0);
+
+    let png = dir.join("xyz.png");
+    let out = run(&[
+        "--json",
+        "--no-timing",
+        "--backend",
+        "cpu",
+        "render",
+        s,
+        "-o",
+        png.to_str().unwrap(),
+        "--width",
+        "320",
+        "--height",
+        "240",
+        "--colorbar",
+    ]);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(json_out(&out)["ok"], true);
+    assert!(png.is_file());
+
+    let ws = dir.join("xyz.d3dv.json");
+    let out = run(&["--json", "workspace", "create", ws.to_str().unwrap()]);
+    assert_eq!(code(&out), 0);
+    let out = run(&[
+        "--json",
+        "workspace",
+        "add-layer",
+        ws.to_str().unwrap(),
+        "--id",
+        "bathy",
+        "--source",
+        s,
+        "--kind",
+        "mesh_fill",
+        "--scalar",
+        "z",
+    ]);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
+    let out = run(&[
+        "--json",
+        "--no-timing",
+        "--backend",
+        "cpu",
+        "render",
+        ws.to_str().unwrap(),
+        "-o",
+        dir.join("ws.png").to_str().unwrap(),
+        "--width",
+        "320",
+        "--height",
+        "240",
+    ]);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(json_out(&out)["ok"], true);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn tiny_fixture_render_headless_and_deterministic() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny_grid.nc");
     assert!(fixture.exists());

@@ -65,7 +65,10 @@ variables or arguments are required.
 All tools return a text block containing the CLI JSON result (success or error). On a CLI
 failure, `isError` is `true` and the CLI error JSON is returned. `inspect`, `stats` and
 `render` use `--no-timing` for stable output. Paths are resolved in the server's working
-directory (OpenCode starts local servers in the workspace directory by default).
+directory (OpenCode starts local servers in the workspace directory by default). Static ASCII
+`.xyz` bathymetry/point files (`x y z`) are accepted by `inspect` (`container:"XYZ"` + `xyz`
+binning stats), `probe`, `times` (static), `stats`, `validate`, `query`, `render` and
+workspace layers; they are auto-binned into a sparse grid mesh (capped ~300k cells).
 
 | Tool | Purpose / key arguments |
 |---|---|

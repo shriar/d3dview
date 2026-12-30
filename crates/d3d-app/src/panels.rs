@@ -540,7 +540,7 @@ pub fn show_left_panel(
                             );
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new("Drop a *_net.nc, *_his.nc, .pli/.ldb/.geojson, or .d3dv.json onto the window, or press Ctrl+O.")
+                                RichText::new("Drop a *_net.nc, *_his.nc, .xyz, .pli/.ldb/.geojson, or .d3dv.json onto the window, or press Ctrl+O.")
                                     .color(palette.text_disabled)
                                     .size(11.5),
                             );
@@ -1878,7 +1878,7 @@ pub fn show_welcome_overlay(
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "Supports FM UGRID *_net.nc, *_his.nc stations, .pli/.ldb/.geojson & .d3dv.json",
+                                "Supports FM UGRID *_net.nc, *_his.nc stations, .xyz bathymetry, .pli/.ldb/.geojson & .d3dv.json",
                             )
                             .size(11.5)
                             .color(palette.text_disabled),

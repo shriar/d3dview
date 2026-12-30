@@ -454,7 +454,107 @@ fn cmd_self_check(cli: &Cli) -> Result<Value, D3dError> {
     }))
 }
 
+fn is_xyz_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("xyz"))
+}
+
+fn read_mesh_path(cli: &Cli, path: &Path) -> Result<Mesh, D3dError> {
+    if is_xyz_path(path) {
+        d3d_core::xyz::read_xyz_mesh(path)
+    } else {
+        read_ugrid(path, &read_opts(cli))
+    }
+}
+
+fn xyz_inspect_json(file: &Path, no_timing: bool) -> Result<Value, D3dError> {
+    let t0 = Instant::now();
+    let xyz = d3d_core::xyz::read_xyz_with_stats(file, d3d_core::xyz::DEFAULT_XYZ_MAX_CELLS)?;
+    let m = &xyz.mesh;
+    let s = &xyz.stats;
+    let vars = json!([
+        {"name": "mesh2d_node_x", "dtype": "Float(F64)", "dimensions": ["mesh2d_nNodes"], "classification": "data", "attributes": {"units": "degrees_east"}},
+        {"name": "mesh2d_node_y", "dtype": "Float(F64)", "dimensions": ["mesh2d_nNodes"], "classification": "data", "attributes": {"units": "degrees_north"}},
+        {"name": "mesh2d_node_z", "dtype": "Float(F64)", "dimensions": ["mesh2d_nNodes"], "classification": "data", "attributes": {"units": "m"}},
+        {"name": "mesh2d_face_nodes", "dtype": "Int(I32)", "dimensions": ["mesh2d_nFaces", "four"], "classification": "data", "attributes": {"cf_role": "face_node_connectivity"}}
+    ]);
+    let mut out = json!({
+        "schema_version": SCHEMA_VERSION,
+        "ok": true,
+        "command": "inspect",
+        "file": file.display().to_string(),
+        "container": "XYZ",
+        "counts": {"nodes": m.node_count(), "faces": m.face_count(), "edges": m.edge_count()},
+        "crs": s.crs,
+        "bbox": {"min_x": m.bbox.min_x, "max_x": m.bbox.max_x, "min_y": m.bbox.min_y, "max_y": m.bbox.max_y},
+        "bbox_order": ["min_x", "max_x", "min_y", "max_y"],
+        "fill_values": {},
+        "time_axis": null,
+        "mesh_variable": "mesh2d",
+        "node_x_variable": "mesh2d_node_x",
+        "node_y_variable": "mesh2d_node_y",
+        "face_nodes_variable": "mesh2d_face_nodes",
+        "edge_nodes_variable": "mesh2d_edge_nodes",
+        "node_z_variable": "mesh2d_node_z",
+        "data_variables": ["mesh2d_node_x", "mesh2d_node_y", "mesh2d_node_z"],
+        "hidden_variables": {"aux": 0, "index": 1, "grid_mapping": 0},
+        "variables": vars,
+        "xyz": {
+            "points": s.points,
+            "skipped_lines": s.skipped_lines,
+            "occupied_cells": s.occupied_cells,
+            "grid_cols": s.grid_cols,
+            "grid_rows": s.grid_rows,
+            "cell_size_x": s.cell_size_x,
+            "cell_size_y": s.cell_size_y,
+            "min_z": s.min_z,
+            "max_z": s.max_z,
+            "mean_z": s.mean_z
+        }
+    });
+    if !no_timing {
+        out["timing"] = json!({"load_ms": t0.elapsed().as_secs_f64() * 1000.0});
+    }
+    Ok(out)
+}
+
 fn cmd_probe(_cli: &Cli, file: &Path, all_vars: bool) -> Result<Value, D3dError> {
+    if is_xyz_path(file) {
+        let xyz = d3d_core::xyz::read_xyz_with_stats(file, d3d_core::xyz::DEFAULT_XYZ_MAX_CELLS)?;
+        let s = &xyz.stats;
+        return Ok(json!({
+            "schema_version": SCHEMA_VERSION,
+            "ok": true,
+            "command": "probe",
+            "metadata": {
+                "path": file.display().to_string(),
+                "container": "XYZ",
+                "dimensions": [
+                    {"name": "points", "len": s.points},
+                    {"name": "cells", "len": s.occupied_cells}
+                ],
+                "variables": [
+                    {"name": "x", "dtype": "Float(F64)", "dimensions": ["points"], "attributes": {}},
+                    {"name": "y", "dtype": "Float(F64)", "dimensions": ["points"], "attributes": {}},
+                    {"name": "z", "dtype": "Float(F64)", "dimensions": ["points"], "attributes": {}}
+                ],
+                "attributes": {
+                    "points": s.points,
+                    "skipped_lines": s.skipped_lines,
+                    "occupied_cells": s.occupied_cells,
+                    "grid_cols": s.grid_cols,
+                    "grid_rows": s.grid_rows,
+                    "cell_size_x": s.cell_size_x,
+                    "cell_size_y": s.cell_size_y,
+                    "min_x": s.min_x, "max_x": s.max_x,
+                    "min_y": s.min_y, "max_y": s.max_y,
+                    "min_z": s.min_z, "max_z": s.max_z, "mean_z": s.mean_z,
+                    "crs": s.crs
+                }
+            }
+        }));
+    }
     let meta = probe_netcdf(file)?;
     let mut val = serde_json::to_value(&meta).map_err(|e| D3dError::Other(e.to_string()))?;
     if !all_vars && let Some(vars) = val.get_mut("variables").and_then(|v| v.as_array_mut()) {
@@ -501,6 +601,9 @@ fn parse_fill_value(attrs: &std::collections::BTreeMap<String, String>) -> Optio
 }
 
 fn cmd_inspect(cli: &Cli, file: &Path, all_vars: bool) -> Result<Value, D3dError> {
+    if is_xyz_path(file) {
+        return xyz_inspect_json(file, cli.no_timing);
+    }
     let t0 = Instant::now();
     let info = inspect_dataset(file)?;
     let (node_count, bbox) = read_node_bbox(file)?;
@@ -675,7 +778,7 @@ fn stats_from_mesh(cli: &Cli, mesh: &Mesh, file: &Path, var: &str) -> Result<Val
 fn cmd_stats(cli: &Cli, file: &Path, var: &str) -> Result<Value, D3dError> {
     // area/edge_length need mesh anyway; reading the mesh once is simplest and uniform.
     let t0 = Instant::now();
-    let mesh = read_ugrid(file, &read_opts(cli))?;
+    let mesh = read_mesh_path(cli, file)?;
     let mut out = stats_from_mesh(cli, &mesh, file, var)?;
     if !cli.no_timing {
         out["timing"] = json!({ "load_ms": t0.elapsed().as_secs_f64() * 1000.0 });
@@ -784,7 +887,7 @@ fn validate_report(mesh: &Mesh, file: &Path) -> Value {
 }
 
 fn cmd_validate(cli: &Cli, file: &Path, strict: bool) -> Result<Outcome, D3dError> {
-    let mesh = read_ugrid(file, &read_opts(cli))?;
+    let mesh = read_mesh_path(cli, file)?;
     let report = validate_report(&mesh, file);
     let valid = report["valid"].as_bool().unwrap_or(false);
     if strict && !valid {
@@ -974,7 +1077,7 @@ fn cmd_query(
     node: Option<usize>,
     points: Option<&str>,
 ) -> Result<Value, D3dError> {
-    let mesh = read_ugrid(file, &read_opts(cli))?;
+    let mesh = read_mesh_path(cli, file)?;
     let index = MeshQueryIndex::build(&mesh);
     let body = execute_query(&mesh, &index, lon, lat, face, node, points)?;
     let mut out = json!({
@@ -1337,7 +1440,7 @@ impl Cache {
         if let Some(m) = self.meshes.get(&key) {
             return Ok(m.clone());
         }
-        let mesh = Arc::new(read_ugrid(path, &read_opts(cli))?);
+        let mesh = Arc::new(read_mesh_path(cli, path)?);
         let index = Arc::new(MeshQueryIndex::build(&mesh));
         self.indices.insert(key.clone(), index);
         self.meshes.insert(key.clone(), mesh.clone());
@@ -1365,6 +1468,11 @@ fn batch_inspect(
     file: &Path,
     all_vars: bool,
 ) -> Result<Value, D3dError> {
+    if is_xyz_path(file) {
+        let mut v = xyz_inspect_json(file, cli.no_timing)?;
+        v["op"] = json!("inspect");
+        return Ok(v);
+    }
     let t0 = Instant::now();
     let info = cache.info(file)?.clone();
     let (node_count, bbox) = read_node_bbox(file)?;
@@ -1722,14 +1830,10 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
                 )
             })?;
         let src = resolve_workspace_source(&spec.input, &layer.source);
-        let mesh = read_ugrid(&src, &read_opts(cli))?;
+        let mesh = read_mesh_path(cli, &src)?;
         (mesh, Some(layer), src)
     } else {
-        (
-            read_ugrid(&spec.input, &read_opts(cli))?,
-            None,
-            spec.input.clone(),
-        )
+        (read_mesh_path(cli, &spec.input)?, None, spec.input.clone())
     };
     let _ = &layer;
 
@@ -2264,6 +2368,22 @@ fn cmd_times(file: &Path) -> Result<Value, D3dError> {
             file.display()
         )));
     }
+    if is_xyz_path(file) {
+        return Ok(json!({
+            "schema_version": SCHEMA_VERSION,
+            "ok": true,
+            "command": "times",
+            "file": file.display().to_string(),
+            "container": "XYZ",
+            "mesh_variable": "mesh2d",
+            "time": null,
+            "time_variables": [],
+            "variables": [
+                {"name": "mesh2d_node_z", "location": "node", "units": "m", "is_time_varying": false}
+            ],
+            "note": "XYZ point file is static (no CF time axis)"
+        }));
+    }
     match inspect_map_file(file) {
         Ok(m) => {
             let time = m.time.as_ref().map(time_axis_json);
@@ -2593,11 +2713,17 @@ fn cmd_animate(cli: &Cli) -> Result<Value, D3dError> {
                 )
             })?;
         let src = resolve_workspace_source(input, &layer.source);
-        let mesh = read_ugrid(&src, &read_opts(cli))?;
+        let mesh = read_mesh_path(cli, &src)?;
         (mesh, Some(layer), src)
     } else {
-        (read_ugrid(input, &read_opts(cli))?, None, input.clone())
+        (read_mesh_path(cli, input)?, None, input.clone())
     };
+    if is_xyz_path(&base_src) {
+        return Err(D3dError::UnsupportedFormat(
+            "animate requires a time-varying *_map.nc file with a CF time axis; XYZ is static"
+                .into(),
+        ));
+    }
 
     let map = inspect_map_file(&base_src)?;
     let axis = map.time.as_ref().ok_or_else(|| {
@@ -3023,6 +3149,7 @@ fn describe_value() -> Value {
         },
         "contract": {
             "stdout": "single JSON object with --json; logs/progress only stderr/file",
+            "input_formats": "UGRID NetCDF (*_net.nc/*_map.nc/*_his.nc, NETCDF3/4), ASCII XYZ point files (*.xyz, auto-binned static grid), .d3dv.json workspaces",
             "workspace_schema_version": SCHEMA_VERSION,
             "workspace_file": ".d3dv.json (shared d3d-core serde schema; atomic writes)",
             "batch_script": "JSON array of {op,file,...} or {\"ops\":[...]}; ops: inspect|stats|validate|query|render; files loaded once",

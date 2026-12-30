@@ -595,6 +595,26 @@ impl D3dApp {
             self.load_pli_file(&path, true);
             return;
         }
+        if lower.ends_with(".xyz") {
+            let key = canonical_key(&path);
+            if self.ws.sources.contains_key(&key) {
+                if let Some(lid) = self
+                    .ws
+                    .workspace
+                    .layers
+                    .iter()
+                    .find(|l| l.source == key)
+                    .map(|l| l.id.clone())
+                {
+                    self.ws.active_layer_id = Some(lid);
+                }
+                self.toasts
+                    .push(LogLevel::Info, "File already open — activated.", None);
+                return;
+            }
+            self.load_queue.push_back((path, true));
+            return;
+        }
         if lower.ends_with(".nc") {
             let key = canonical_key(&path);
             if self.ws.sources.contains_key(&key) {
@@ -623,7 +643,7 @@ impl D3dApp {
         self.show_error(
             "Unsupported file format",
             &path.display().to_string(),
-            "Supported: FM UGRID *_net.nc / *_map.nc, *_his.nc station histories (netCDF3/4), .pli, .ldb, .geojson, .mdu / model folder, and .d3dv.json workspaces.",
+            "Supported: FM UGRID *_net.nc / *_map.nc, *_his.nc station histories (netCDF3/4), .xyz ASCII bathymetry/point files, .pli, .ldb, .geojson, .mdu / model folder, and .d3dv.json workspaces.",
         );
     }
 
@@ -959,8 +979,20 @@ impl D3dApp {
             .push(LogLevel::Info, format!("Loading {}", path.display()));
         std::thread::spawn(move || {
             let t0 = Instant::now();
-            let mut info = inspect_dataset(&path_bg).ok();
-            let mut map_summary = inspect_map_file(&path_bg).ok();
+            let is_xyz = path_bg
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("xyz"));
+            let mut info = if is_xyz {
+                None
+            } else {
+                inspect_dataset(&path_bg).ok()
+            };
+            let mut map_summary = if is_xyz {
+                None
+            } else {
+                inspect_map_file(&path_bg).ok()
+            };
             let meta_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let t_read = Instant::now();
             let opts = ReadOptions::new()
@@ -971,7 +1003,21 @@ impl D3dApp {
                         fraction: ev.fraction * 0.75,
                     });
                 });
-            match read_ugrid(&path_bg, &opts) {
+            let read_result = if is_xyz {
+                let _ = tx.send(LoadEvent::Progress {
+                    stage: "reading XYZ".into(),
+                    fraction: 0.15,
+                });
+                let res = d3d_core::xyz::read_xyz_mesh(&path_bg);
+                let _ = tx.send(LoadEvent::Progress {
+                    stage: "tiling".into(),
+                    fraction: 0.75,
+                });
+                res
+            } else {
+                read_ugrid(&path_bg, &opts)
+            };
+            match read_result {
                 Ok(mut mesh) => {
                     // Phase 2: reproject into the workspace CRS when supported (EPSG:4326/3857/
                     // UTM 326xx/327xx); unsupported mismatches fail with a clear message.
@@ -1242,6 +1288,8 @@ impl D3dApp {
                         self.load_pli_file(&resolved, false);
                     } else if lower.ends_with(".ldb") || lower.ends_with(".geojson") {
                         self.load_overlay_file(&resolved, false);
+                    } else if lower.ends_with(".xyz") {
+                        self.load_queue.push_back((resolved, false));
                     } else if lower.ends_with(".nc") {
                         if is_station_file(&resolved) {
                             self.load_station_file(&resolved, false);
@@ -1354,7 +1402,7 @@ impl D3dApp {
         self.error_dialog = Some(ErrorDialog {
             title: title.into(),
             message: format!("{msg}\n\nFile: {path}"),
-            hint: "Supports FM UGRID *_net.nc / *_map.nc, *_his.nc station histories (netCDF3/4), .pli/.ldb/.geojson overlays, .mdu/model folders, and .d3dv.json workspaces.".into(),
+            hint: "Supports FM UGRID *_net.nc / *_map.nc, *_his.nc station histories (netCDF3/4), .xyz ASCII bathymetry/point files, .pli/.ldb/.geojson overlays, .mdu/model folders, and .d3dv.json workspaces.".into(),
             diagnostics: diag,
         });
     }
@@ -1841,8 +1889,8 @@ impl D3dApp {
                 ShellAction::OpenFiles => {
                     if let Some(paths) = rfd::FileDialog::new()
                         .add_filter(
-                            "Delft3D / GeoJSON / Workspace",
-                            &["nc", "pli", "ldb", "geojson", "mdu", "json"],
+                            "Delft3D / XYZ / GeoJSON / Workspace",
+                            &["nc", "xyz", "pli", "ldb", "geojson", "mdu", "json"],
                         )
                         .pick_files()
                     {
@@ -2175,7 +2223,7 @@ impl D3dApp {
                 }
                 ShellAction::LocateMissing(old) => {
                     if let Some(new_p) = rfd::FileDialog::new()
-                        .add_filter("Delft3D", &["nc", "pli"])
+                        .add_filter("Delft3D / XYZ", &["nc", "xyz", "pli", "ldb", "geojson"])
                         .pick_file()
                     {
                         self.ws.relink_source(&old, &new_p);

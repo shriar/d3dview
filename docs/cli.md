@@ -47,18 +47,33 @@ d3d-cli [--json] [--quiet] [--backend auto|vulkan|gl|dx12|cpu] [--adapter NAME|I
 - `--describe --json` prints the full machine-readable command/schema description; running
   with no command prints the same description.
 
+## Input formats
+
+- UGRID NetCDF: `*_net.nc` static grids, `*_map.nc` time-varying maps, `*_his.nc` station
+  histories (NETCDF3_CLASSIC and NETCDF4/HDF5).
+- ASCII XYZ point/bathymetry files (`*.xyz`): `x y z` per line (whitespace, comma or
+  semicolon separated; optional `#`/`%`/`//` comments and non-numeric header; extra columns
+  ignored; malformed lines skipped). Points are auto-binned into a sparse regular grid mesh
+  (mean z per occupied cell, node z = mean of adjacent cells; grid capped at ~300k cells and
+  scaled down for small point sets). CRS is detected as EPSG:4326 when coordinates fit
+  lon/lat bounds, otherwise Unknown. XYZ is static (no CF time axis). `inspect`/`probe`/`times`/
+  `stats`/`validate`/`query`/`render`/`workspace` support `.xyz`; `animate` exits `3`.
+  `inspect` reports `container:"XYZ"` plus `xyz{points,skipped_lines,occupied_cells,grid_cols,
+  grid_rows,cell_size_x,cell_size_y,min_z,max_z,mean_z}`.
+- `.d3dv.json` workspaces (shared with the GUI), plus `.pli`/`.ldb`/`.geojson` overlay layers.
+
 ## Commands
 
 | Command | Purpose |
 |---|---|
-| `inspect <file> [--all-vars] --json` | Classification (Data/Aux/Index/GridMapping), counts, CRS, bbox, fill values, time axis, variables, timing.load_ms |
+| `inspect <file> [--all-vars] --json` | Classification (Data/Aux/Index/GridMapping), counts, CRS, bbox, fill values, time axis, variables, timing.load_ms; for `*.xyz` returns `container:"XYZ"` + `xyz` binning stats |
 | `times <file> --json` | CF time axis + time-varying variables for `*_map.nc`, `*_his.nc` and static NetCDF; metadata-only, no GPU |
 | `stations <file> --json` | `*_his.nc` station/history metadata: CRS, CF time axis, `stations[{index,id,name,x,y}]`, station/static/model-wide variable metadata; CPU-only |
 | `series <file> --var <name> [--station <idx\|name>] [--time-range a:b] --json` | Station/static/model-wide series (or static value) + stats from a `*_his.nc` file; CPU-only |
 | `stats <file> [--var z\|area\|edge_length\|<column>] [--percentiles] --json` | count/missing/min/p5/mean/median/p90/p95/max; location node/face/edge. `--percentiles` is accepted but all percentiles are always emitted. `face_area` aliases `area`; any other name reads a 1-D numeric variable and infers location by length (else exit 3) |
 | `validate <file> [--strict] --json` | Issue kinds: `isolated_nodes`, `degenerate_faces`, `missing_node_z`, `unknown_crs`, `edge_self_loops`, `no_faces`; non-strict always exits 0 with `ok:true`; `--strict` exits 7 with `ok:false` + `report` when invalid |
 | `query <file> --lon X --lat Y` / `--face ID` / `--node ID` / `--points ...` | CPU-only spatial queries (uniform face grid + nearest-node ring search); 0-based ids; out-of-range face/node exits 7 |
-| `render <file\|workspace.d3dv.json> -o out.png [flags]` | Deterministic headless PNG render (same path as GUI), including `--time idx\|ISO` / `--var` map slices; see `render` below |
+| `render <file\|workspace.d3dv.json> -o out.png [flags]` | Deterministic headless PNG render (same path as GUI), including `--time idx\|ISO` / `--var` map slices and static `.xyz` binned grids; see `render` below |
 | `animate <file\|workspace.d3dv.json> -o out [flags]` | Deterministic headless 2D map animation to MP4/WebM/GIF or PNG sequence; see `animate` below |
 | `workspace create\|add-layer\|set-style\|remove-layer\|list\|validate\|inspect` | Build `.d3dv.json` workspaces shared with the GUI |
 | `batch <script.json\|-> --json` | Run many ops (inspect/stats/validate/query/render; render accepts `time`/`var`) while loading each file only once; stdout is a JSON array |

@@ -10,8 +10,8 @@ output share the same renderer and overlay code.
 > Supported platforms: **Linux x86_64** (release tarball or source build) and **Windows x86_64**
 > (portable release zip with bundled netCDF/HDF5 DLLs + standalone `d3dview.exe`).
 > Scope: FM UGRID `*_net.nc` / time-varying `*_map.nc` / station-history `*_his.nc`
-> (NETCDF3_CLASSIC + NETCDF4/HDF5), `.pli` / `.ldb` / `.geojson` overlays, `.mdu` / model
-> folders, and `.d3dv.json` workspaces.
+> (NETCDF3_CLASSIC + NETCDF4/HDF5), ASCII `.xyz` bathymetry/point files, `.pli` / `.ldb` /
+> `.geojson` overlays, `.mdu` / model folders, and `.d3dv.json` workspaces.
 
 ## Features
 
@@ -331,6 +331,7 @@ GUI:
 ./target/release/d3dview path/to/grid_net.nc      # or open via button / drag-drop / Ctrl+O
 ./target/release/d3dview path/to/FlowFM_map.nc    # time-varying map (time bar + playback)
 ./target/release/d3dview path/to/FlowFM_his.nc    # station history (Station tab explorer)
+./target/release/d3dview path/to/bathymetry.xyz   # ASCII x y z point/bathymetry file (auto-binned)
 ./target/release/d3dview path/to/FlowFM.mdu       # .mdu / model folder discovery
 ./target/release/d3dview model.d3dv.json          # open a workspace
 ./target/release/d3dview --quality fast --backend cpu path/to/grid_net.nc
@@ -444,6 +445,15 @@ time-varying map layer and playback focus (canvas or time bar); `L` alone remain
   hex value, or palette swatches). Colors are undoable and persisted per layer in
   `.d3dv.json` (`style.color` hex `#RRGGBB`), also settable from the CLI/MCP via
   `workspace add-layer`/`set-style --color`.
+- **ASCII XYZ bathymetry / point files (`.xyz`)**: `x y z` lines (whitespace/comma/semicolon
+  separated, optional `#`/`%` comments and header) are auto-binned into a sparse regular grid
+  mesh (mean z per occupied cell, node z averaged from adjacent cells, capped at ~300k cells
+  and scaled down for tiny point sets). Open in the GUI by drag-drop / `Ctrl+O` /
+  `d3dview file.xyz`; it renders with the normal tiled scalar renderer, colorbar, picking,
+  Statistics, Inspector, workspace save/load and screenshot/export. CLI `inspect`, `probe`,
+  `times` (static), `stats`, `validate`, `query`, `render` and workspaces support `.xyz`
+  too; CRS is auto-detected as EPSG:4326 when lon/lat bounds fit, otherwise Unknown. XYZ is
+  static (no CF time axis; `animate` exits `3`).
 - Out of scope: classic structured `.grd/.enc/.dep`, grid editing via MeshKernel (Phase 3,
   `task118`).
 

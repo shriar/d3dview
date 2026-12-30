@@ -18,6 +18,7 @@ pub mod transform;
 pub mod types;
 pub mod ugrid;
 pub mod workspace;
+pub mod xyz;
 
 pub use crs::Crs;
 pub use mesh::{Bbox, DatasetInfo, Mesh, MeshMetadata, VariableClass, VariableInfo};
