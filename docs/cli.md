@@ -419,13 +419,21 @@ d3d-cli --json workspace set-style model.d3dv.json --id bathy --colormap bathyme
   [--range-min=-30] [--range-max=10] [--stretch symlog] [--reverse true] [--opacity 0.9] \
   [--edge-width 1.5] [--point-size 3] [--clip false] [--show-nan-swatch false] [--scalar z]
 d3d-cli --json workspace add-layer model.d3dv.json --id coast --source coast.ldb --kind polyline
-d3d-cli --json workspace add-layer model.d3dv.json --id geo --source basin.geojson --kind polyline
+d3d-cli --json workspace add-layer model.d3dv.json --id geo --source basin.geojson --kind polyline --color "#4DA9FF"
+d3d-cli --json workspace set-style model.d3dv.json --id coast --color "#FF44AA"
 d3d-cli --json workspace add-layer model.d3dv.json --id stn --source FlowFM_his.nc --kind stations
 d3d-cli --json workspace list model.d3dv.json
 d3d-cli --json workspace validate model.d3dv.json
 d3d-cli --json workspace inspect model.d3dv.json
 d3d-cli --json workspace remove-layer model.d3dv.json --id bathy
 ```
+
+- **Boundary/polyline colors:** new `polyline` layers get distinct default colors from a
+  12-color palette when `--color` is omitted; `--color "#RRGGBB"` (3- or 6-digit hex accepted,
+  normalized to `#RRGGBB`) sets an explicit color on `add-layer`/`set-style`; `--color none`
+  clears it. `style.color` is stored in `.d3dv.json` and edited in the GUI Inspector
+  (**Line color** picker + palette swatches). Invalid color exits `2`; workspace validation
+  reports `invalid_color`.
 
 - Kinds: `mesh_fill` (default), `mesh_edges`, `mesh_nodes`, `polyline` (alias `pli`),
   `stations` (alias `station`); stretches: `linear`, `symlog`, `power`. `add-layer` defaults

@@ -429,6 +429,42 @@ fn mcp_tools_inspect_series_query_batch_workspace_and_errors() {
     assert_eq!(list["isError"], false);
     let v: Value = serde_json::from_str(&tool_text(&list)).unwrap();
     assert_eq!(v["ok"], true);
+
+    // Polyline layers default to distinct palette colors and accept a hex `color`.
+    let p1 = dir.join("boundary1.pli");
+    let p2 = dir.join("boundary2.pli");
+    std::fs::write(&p1, "b1\n").unwrap();
+    std::fs::write(&p2, "b2\n").unwrap();
+    let add_b1 = c.call_tool(
+        "workspace",
+        json!({
+            "action": "add_layer", "workspace": ws, "id": "b1",
+            "source": p1, "kind": "polyline"
+        }),
+    );
+    assert_eq!(add_b1["isError"], false, "{}", tool_text(&add_b1));
+    let b1: Value = serde_json::from_str(&tool_text(&add_b1)).unwrap();
+    assert_eq!(b1["layer"]["style"]["color"], "#FFB84D");
+    let add_b2 = c.call_tool(
+        "workspace",
+        json!({
+            "action": "add_layer", "workspace": ws, "id": "b2",
+            "source": p2, "kind": "polyline"
+        }),
+    );
+    assert_eq!(add_b2["isError"], false, "{}", tool_text(&add_b2));
+    let b2: Value = serde_json::from_str(&tool_text(&add_b2)).unwrap();
+    assert_eq!(b2["layer"]["style"]["color"], "#4DA9FF");
+    let recolor = c.call_tool(
+        "workspace",
+        json!({
+            "action": "set_style", "workspace": ws, "id": "b1",
+            "color": "#00ccff"
+        }),
+    );
+    assert_eq!(recolor["isError"], false, "{}", tool_text(&recolor));
+    let b1: Value = serde_json::from_str(&tool_text(&recolor)).unwrap();
+    assert_eq!(b1["layer"]["style"]["color"], "#00CCFF");
     let _ = std::fs::remove_dir_all(&dir);
 
     c.finish();

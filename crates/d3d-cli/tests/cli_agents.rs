@@ -89,6 +89,107 @@ fn bad_args_json_exit_2_and_missing_file_exit_5() {
 }
 
 #[test]
+fn workspace_polyline_colors_default_distinct_and_settable() {
+    let dir = temp_dir("colors");
+    let ws = dir.join("colors.d3dv.json");
+    let ws_s = ws.to_str().unwrap();
+    let p1 = dir.join("a.pli");
+    let p2 = dir.join("b.pli");
+    std::fs::write(&p1, "a\n").unwrap();
+    std::fs::write(&p2, "b\n").unwrap();
+    let out = run(&["--json", "workspace", "create", ws_s]);
+    assert_eq!(code(&out), 0);
+
+    let out = run(&[
+        "--json",
+        "workspace",
+        "add-layer",
+        ws_s,
+        "--id",
+        "b1",
+        "--source",
+        p1.to_str().unwrap(),
+        "--kind",
+        "polyline",
+    ]);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(json_out(&out)["layer"]["style"]["color"], "#FFB84D");
+
+    let out = run(&[
+        "--json",
+        "workspace",
+        "add-layer",
+        ws_s,
+        "--id",
+        "b2",
+        "--source",
+        p2.to_str().unwrap(),
+        "--kind",
+        "polyline",
+    ]);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(json_out(&out)["layer"]["style"]["color"], "#4DA9FF");
+
+    let out = run(&[
+        "--json",
+        "workspace",
+        "set-style",
+        ws_s,
+        "--id",
+        "b1",
+        "--color",
+        "#00ff88",
+    ]);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(json_out(&out)["layer"]["style"]["color"], "#00FF88");
+
+    let out = run(&[
+        "--json",
+        "workspace",
+        "set-style",
+        ws_s,
+        "--id",
+        "b2",
+        "--color",
+        "none",
+    ]);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(json_out(&out)["layer"]["style"].get("color").is_none());
+
+    let out = run(&[
+        "--json",
+        "workspace",
+        "set-style",
+        ws_s,
+        "--id",
+        "b1",
+        "--color",
+        "not-a-color",
+    ]);
+    assert_eq!(code(&out), 2);
+    assert_eq!(json_out(&out)["error"]["code"], 2);
+
+    let out = run(&[
+        "--json",
+        "workspace",
+        "add-layer",
+        ws_s,
+        "--id",
+        "b3",
+        "--source",
+        p1.to_str().unwrap(),
+        "--kind",
+        "polyline",
+        "--color",
+        "#123",
+    ]);
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(json_out(&out)["layer"]["style"]["color"], "#112233");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn workspace_lifecycle_commands() {
     let dir = temp_dir("ws");
     let ws = dir.join("demo.d3dv.json");

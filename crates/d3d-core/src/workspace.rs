@@ -113,6 +113,15 @@ impl Workspace {
                     message: format!("opacity {} is outside 0..=1", l.style.opacity),
                 });
             }
+            if let Some(c) = &l.style.color
+                && crate::color::normalize_hex_color(c).is_none()
+            {
+                issues.push(WorkspaceIssue {
+                    kind: "invalid_color".into(),
+                    layer: Some(l.id.clone()),
+                    message: format!("invalid color `{c}` (expected hex #RRGGBB)"),
+                });
+            }
             if !self.view.pixels_per_meter.is_finite() || self.view.pixels_per_meter <= 0.0 {
                 issues.push(WorkspaceIssue {
                     kind: "invalid_view".into(),
@@ -170,6 +179,7 @@ mod tests {
         let mut l0 = layer("dup");
         l0.source.clear();
         l0.style.opacity = 1.5;
+        l0.style.color = Some("not-a-color".into());
         let ws = Workspace {
             schema_version: 99,
             layers: vec![l0, layer("dup")],
@@ -181,5 +191,6 @@ mod tests {
         assert!(kinds.contains(&"duplicate_id"));
         assert!(kinds.contains(&"empty_source"));
         assert!(kinds.contains(&"opacity_out_of_range"));
+        assert!(kinds.contains(&"invalid_color"));
     }
 }

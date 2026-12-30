@@ -5,7 +5,8 @@ use d3d_core::stats::MeshStats;
 use d3d_core::{LayerKind, LayerSpec, Quality, VariableClass};
 use d3d_render::AdapterReport;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke, Vec2,
+    self, Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke,
+    Vec2,
 };
 
 use crate::icons::{Icon, close_button, icon_button, small_icon_button};
@@ -122,6 +123,24 @@ pub enum ShellAction {
 #[derive(Debug, Clone)]
 struct DraggedLayer {
     id: String,
+}
+
+fn color32_from_hex(hex: &str) -> Color32 {
+    d3d_core::color::hex_to_rgb_u8(hex)
+        .map(|[r, g, b]| Color32::from_rgb(r, g, b))
+        .unwrap_or(Color32::WHITE)
+}
+
+fn layer_polyline_color(ws: &WorkspaceState, layer: &d3d_core::LayerSpec) -> (Color32, String) {
+    let idx = ws
+        .workspace
+        .layers
+        .iter()
+        .filter(|l| l.kind == LayerKind::Polyline)
+        .position(|l| l.id == layer.id)
+        .unwrap_or(0);
+    let hex = d3d_core::color::polyline_color_hex(&layer.style, idx);
+    (color32_from_hex(&hex), hex)
 }
 
 /// Small six-dot grip affordance (visual cue that a layer row can be dragged).
@@ -635,6 +654,11 @@ pub fn show_left_panel(
                                 };
                                 let layer_full_name = layer.name.clone();
                                 let row_label = layer_row_label(&layer.name, &display_name);
+                                let row_color = if layer.kind == LayerKind::Polyline {
+                                    Some(layer_polyline_color(ws, layer))
+                                } else {
+                                    None
+                                };
                                 let drag_id = egui::Id::unique(("layer_row_drag", &lid));
                                 let is_being_dragged = ui.ctx().is_being_dragged(drag_id);
                                 let row_frame = Frame::NONE
@@ -671,6 +695,30 @@ pub fn show_left_panel(
                                                         id: lid_for_row.clone(),
                                                         shift,
                                                     });
+                                                }
+                                                if let Some((swatch_color, hex)) = &row_color {
+                                                    let (rect, resp) = ui.allocate_exact_size(
+                                                        Vec2::new(14.0, 12.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    if ui.is_rect_visible(rect) {
+                                                        ui.painter().line_segment(
+                                                            [
+                                                                egui::pos2(
+                                                                    rect.left() + 1.0,
+                                                                    rect.center().y,
+                                                                ),
+                                                                egui::pos2(
+                                                                    rect.right() - 1.0,
+                                                                    rect.center().y,
+                                                                ),
+                                                            ],
+                                                            Stroke::new(2.5, *swatch_color),
+                                                        );
+                                                    }
+                                                    resp.on_hover_text(format!(
+                                                        "Boundary color {hex} — select layer and edit in Inspector"
+                                                    ));
                                                 }
                                                 let lbl = ui
                                                     .add(
@@ -1104,6 +1152,68 @@ pub fn show_right_panel(
                             }
                         });
                         ui.add_space(6.0);
+                        if layer.kind == LayerKind::Polyline {
+                            let hex0 = d3d_core::color::polyline_color_hex(&layer.style, 0);
+                            ui.label(
+                                RichText::new("Line color")
+                                    .size(11.5)
+                                    .color(palette.text_secondary),
+                            );
+                            let mut c = color32_from_hex(&hex0);
+                            let mut changed_hex: Option<String> = None;
+                            ui.horizontal(|ui| {
+                                let resp = ui.color_edit_button_srgba(&mut c);
+                                let new_hex =
+                                    format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b());
+                                ui.label(
+                                    RichText::new(&new_hex)
+                                        .monospace()
+                                        .size(11.0)
+                                        .color(palette.text_primary),
+                                );
+                                if resp.changed() {
+                                    changed_hex = Some(new_hex);
+                                }
+                            });
+                            if let Some(hex) = changed_hex
+                                && !hex.eq_ignore_ascii_case(&hex0)
+                            {
+                                actions.push(ShellAction::InspectorSnapshot);
+                                layer.style.color = Some(hex);
+                                actions.push(ShellAction::StyleChanged);
+                            }
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for preset in d3d_core::color::POLYLINE_PALETTE {
+                                    let pc = color32_from_hex(preset);
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::splat(16.0),
+                                        Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(rect, CornerRadius::same(3), pc);
+                                    let stroke = if hex0.eq_ignore_ascii_case(preset) {
+                                        Stroke::new(2.0, palette.text_primary)
+                                    } else if resp.hovered() {
+                                        Stroke::new(1.0, palette.text_primary)
+                                    } else {
+                                        Stroke::new(1.0, palette.border_strong)
+                                    };
+                                    ui.painter().rect_stroke(
+                                        rect,
+                                        CornerRadius::same(3),
+                                        stroke,
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let resp = resp.on_hover_text(*preset);
+                                    if resp.clicked() {
+                                        actions.push(ShellAction::InspectorSnapshot);
+                                        layer.style.color = Some((*preset).to_string());
+                                        actions.push(ShellAction::StyleChanged);
+                                    }
+                                }
+                            });
+                            ui.add_space(6.0);
+                        }
                         if matches!(layer.kind, LayerKind::MeshFill | LayerKind::MeshEdges) {
                             ui.label(
                                 RichText::new("Scalar field")

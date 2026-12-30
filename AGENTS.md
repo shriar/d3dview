@@ -69,7 +69,8 @@ d3d-cli --json workspace create model.d3dv.json
 d3d-cli --json workspace add-layer model.d3dv.json --id bathy --source grid_net.nc \
   --kind mesh_fill --scalar z
 d3d-cli --json workspace add-layer model.d3dv.json --id coast --source coast.ldb --kind polyline
-d3d-cli --json workspace add-layer model.d3dv.json --id geo --source basin.geojson --kind polyline
+d3d-cli --json workspace add-layer model.d3dv.json --id geo --source basin.geojson --kind polyline --color "#4DA9FF"
+d3d-cli --json workspace set-style model.d3dv.json --id geo --color "#FF44AA"
 d3d-cli --json workspace add-layer model.d3dv.json --id stn --source FlowFM_his.nc --kind stations
 d3d-cli --json workspace set-style model.d3dv.json --id bathy --clip false --show-nan-swatch false
 d3d-cli --json workspace validate model.d3dv.json
@@ -90,6 +91,18 @@ d3dview --screenshot shot.png --screenshot-delay 1.0 --screenshot-timeout 60 --b
 `.mdu` files and model folders are resolved by the GUI (`File → Open model folder… (.mdu)` /
 opening a `.mdu` / dropping a folder), not by `d3d-cli`; for the CLI pass the `*_net.nc` /
 `*_map.nc` and overlays/workspace directly.
+
+Boundary / polyline layers (`.pli`, `.ldb`, `.geojson` → `LayerKind::Polyline`) get distinct
+default colors from `d3d_core::color::POLYLINE_PALETTE` (12 colors, amber first) and are
+stored per-layer in `StyleSpec.color` (`Option<String>` hex `#RRGGBB`, serde default/skip None);
+new GUI layers use `WorkspaceState::next_polyline_color`, old workspaces get missing colors on
+GUI load via `d3d_core::color::ensure_polyline_colors`, and `Workspace::validate` reports
+`invalid_color` for bad values. GUI: line swatch in Layers rows; active polyline Inspector has
+**Line color** (egui color picker + hex label + 12 palette swatches; undoable via
+`InspectorSnapshot`, persisted when saving workspace, applied to canvas/export via
+`build_draw_list` `polyline_color_rgba`). CLI/MCP: `workspace add-layer|set-style --color
+"#RRGGBB"` (`none` clears; hex 3/6 digits normalized; invalid exits 2), MCP `workspace` field
+`color`.
 
 ## MCP server (`d3d-cli mcp`)
 

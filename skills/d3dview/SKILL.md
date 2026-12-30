@@ -207,6 +207,8 @@ d3d-cli --json workspace create model.d3dv.json
 d3d-cli --json workspace add-layer model.d3dv.json --id bathy \
   --source grid.nc --kind mesh_fill --scalar z
 d3d-cli --json workspace add-layer model.d3dv.json --id coast --source coast.ldb --kind polyline
+d3d-cli --json workspace add-layer model.d3dv.json --id geo --source basin.geojson --kind polyline --color "#4DA9FF"
+d3d-cli --json workspace set-style model.d3dv.json --id coast --color "#FF44AA"
 d3d-cli --json workspace add-layer model.d3dv.json --id stn --source FlowFM_his.nc --kind stations
 d3d-cli --json workspace set-style model.d3dv.json --id bathy \
   --colormap viridis --stretch symlog --clip false --show-nan-swatch false
@@ -216,6 +218,11 @@ d3d-cli --json workspace list model.d3dv.json
 
 - Kinds: `mesh_fill`, `mesh_edges`, `mesh_nodes`, `polyline`/`pli`, `stations`/`station`.
   `create` on an existing path needs `--force` (else exit 1); writes are atomic.
+- Boundary/polyline layers get distinct default colors from a 12-color palette; set/edit a
+  layer's line color with `--color "#RRGGBB"` on `add-layer`/`set-style` (or `--color none`
+  to clear; invalid hex exits 2). `style.color` persists in `.d3dv.json`; in the GUI, select
+  a boundary layer and use Inspector → **Line color** (color picker, hex, palette swatches).
+  Hex values are normalized to `#RRGGBB`.
 - `workspace validate` always exits 0 and reports `valid:false`/`issues` for invalid or
   missing/corrupt workspaces — inspect the JSON, don't rely on its exit code. Other workspace
   ops on a missing/corrupt file exit 5; duplicate/unknown layer ids exit 7.

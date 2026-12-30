@@ -143,6 +143,9 @@ pub struct StyleSpec {
     pub edge_width: f32,
     #[serde(default = "default_point_size")]
     pub point_size: f32,
+    /// Optional line/marker color as hex `#RRGGBB` (used by boundary / polyline layers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
     /// Clip out-of-range scalar values to the colormap ends (default true).
     #[serde(default = "default_true")]
     pub clip: bool,
@@ -162,6 +165,7 @@ impl Default for StyleSpec {
             opacity: 1.0,
             edge_width: 1.0,
             point_size: 2.0,
+            color: None,
             clip: true,
             show_nan_swatch: true,
         }

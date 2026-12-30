@@ -1201,7 +1201,10 @@ impl D3dApp {
 
     fn load_workspace_file(&mut self, path: &Path) {
         match WorkspaceState::read_workspace_file(path) {
-            Ok((ws, missing)) => {
+            Ok((mut ws, missing)) => {
+                // Older workspaces have no explicit boundary colors: assign distinct palette
+                // defaults (and normalize explicit colors) so each boundary file is separable.
+                d3d_core::color::ensure_polyline_colors(&mut ws);
                 self.ws.workspace = ws.clone();
                 self.ws.workspace_path = Some(path.to_path_buf());
                 self.ws.missing_sources = missing.clone();
@@ -1683,17 +1686,23 @@ impl D3dApp {
         let mut active_style = None;
         let active_id = self.ws.active_layer_id.clone();
         let layers = self.ws.workspace.layers.clone();
-        for l in layers {
+        for l in &layers {
             if !l.visible {
                 continue;
             }
             self.canvas.ensure_layer_uniforms(&l.id);
             match l.kind {
                 LayerKind::Polyline => {
+                    let idx = layers
+                        .iter()
+                        .filter(|x| x.kind == LayerKind::Polyline)
+                        .position(|x| x.id == l.id)
+                        .unwrap_or(0);
+                    let rgba = d3d_core::color::polyline_color_rgba(&l.style, idx);
                     draws.push(ResolvedDraw::Polyline {
                         source_key: l.source.clone(),
                         layer_id: l.id.clone(),
-                        color: [0.98, 0.72, 0.25, l.style.opacity.clamp(0.05, 1.0)],
+                        color: [rgba[0], rgba[1], rgba[2], l.style.opacity.clamp(0.05, 1.0)],
                     });
                 }
                 LayerKind::Stations => {

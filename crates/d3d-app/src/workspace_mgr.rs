@@ -337,6 +337,11 @@ impl WorkspaceState {
         }
     }
 
+    /// Next unused palette color for a new polyline/boundary layer.
+    pub fn next_polyline_color(&self) -> String {
+        d3d_core::color::next_polyline_color(&self.workspace)
+    }
+
     pub fn active_layer(&self) -> Option<&LayerSpec> {
         let id = self.active_layer_id.as_deref()?;
         self.workspace.layer(id)
@@ -420,6 +425,7 @@ impl WorkspaceState {
         let display = self.sources.get(source_key)?.display_name.clone();
         self.snapshot();
         let id = self.next_layer_id("pli");
+        let color = self.next_polyline_color();
         let layer = LayerSpec {
             id: id.clone(),
             name: format!("{display} (boundary)"),
@@ -429,6 +435,7 @@ impl WorkspaceState {
             style: StyleSpec {
                 opacity: 0.95,
                 edge_width: 1.5,
+                color: Some(color),
                 ..Default::default()
             },
             scalar: None,
@@ -506,6 +513,7 @@ impl WorkspaceState {
         let display = self.sources.get(source_key)?.display_name.clone();
         self.snapshot();
         let id = self.next_layer_id("ovl");
+        let color = self.next_polyline_color();
         let layer = LayerSpec {
             id: id.clone(),
             name: format!("{display} ({label})"),
@@ -516,6 +524,7 @@ impl WorkspaceState {
                 opacity: 0.95,
                 edge_width: 1.5,
                 point_size: 3.0,
+                color: Some(color),
                 ..Default::default()
             },
             scalar: None,
@@ -688,6 +697,9 @@ impl WorkspaceState {
         let new_id = self.next_layer_id("dup");
         copy.id = new_id.clone();
         copy.name = format!("{} (copy)", copy.name);
+        if copy.kind == LayerKind::Polyline {
+            copy.style.color = Some(self.next_polyline_color());
+        }
         let _ = self.workspace.add_layer(copy);
         self.active_layer_id = Some(new_id.clone());
         Some(new_id)

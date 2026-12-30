@@ -284,6 +284,9 @@ enum WorkspaceCmd {
         kind: String,
         #[arg(long)]
         scalar: Option<String>,
+        /// Line/marker color `#RRGGBB` (polyline/boundary layers default to a distinct palette color)
+        #[arg(long)]
+        color: Option<String>,
         /// Add the layer hidden (visible=false)
         #[arg(long)]
         hidden: bool,
@@ -315,6 +318,9 @@ enum WorkspaceCmd {
         show_nan_swatch: Option<bool>,
         #[arg(long)]
         scalar: Option<String>,
+        /// Line/marker color `#RRGGBB` (or `none` to clear the explicit color)
+        #[arg(long)]
+        color: Option<String>,
     },
     /// Remove a layer by id
     RemoveLayer {
@@ -1057,6 +1063,19 @@ fn parse_stretch(s: &str) -> Result<Stretch, D3dError> {
     }
 }
 
+fn parse_color_flag(s: &str) -> Result<Option<String>, D3dError> {
+    if s.is_empty() || s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("default") {
+        return Ok(None);
+    }
+    d3d_core::color::normalize_hex_color(s)
+        .map(Some)
+        .ok_or_else(|| {
+            D3dError::BadArgs(format!(
+                "invalid color `{s}` (expected hex #RRGGBB or `none`)"
+            ))
+        })
+}
+
 fn cmd_workspace(_cli: &Cli, cmd: &WorkspaceCmd) -> Result<Value, D3dError> {
     match cmd {
         WorkspaceCmd::Create { path, force } => {
@@ -1080,6 +1099,7 @@ fn cmd_workspace(_cli: &Cli, cmd: &WorkspaceCmd) -> Result<Value, D3dError> {
             source,
             kind,
             scalar,
+            color,
             hidden,
         } => {
             let mut ws = workspace_read(workspace)?;
@@ -1089,6 +1109,16 @@ fn cmd_workspace(_cli: &Cli, cmd: &WorkspaceCmd) -> Result<Value, D3dError> {
                 )));
             }
             let kind = parse_kind(kind)?;
+            let mut style = d3d_core::types::StyleSpec {
+                opacity: 1.0,
+                ..Default::default()
+            };
+            if let Some(raw) = color {
+                style.color = parse_color_flag(raw)?;
+            }
+            if kind == LayerKind::Polyline && style.color.is_none() {
+                style.color = Some(d3d_core::color::next_polyline_color(&ws));
+            }
             let layer = LayerSpec {
                 id: id.clone(),
                 name: if name.is_empty() {
@@ -1099,10 +1129,7 @@ fn cmd_workspace(_cli: &Cli, cmd: &WorkspaceCmd) -> Result<Value, D3dError> {
                 source: source.clone(),
                 kind,
                 visible: !hidden,
-                style: d3d_core::types::StyleSpec {
-                    opacity: 1.0,
-                    ..Default::default()
-                },
+                style,
                 scalar: scalar.clone(),
                 time_axis: None,
             };
@@ -1128,6 +1155,7 @@ fn cmd_workspace(_cli: &Cli, cmd: &WorkspaceCmd) -> Result<Value, D3dError> {
             clip,
             show_nan_swatch,
             scalar,
+            color,
         } => {
             let mut ws = workspace_read(workspace)?;
             let layer = ws
@@ -1167,6 +1195,9 @@ fn cmd_workspace(_cli: &Cli, cmd: &WorkspaceCmd) -> Result<Value, D3dError> {
             }
             if let Some(v) = scalar {
                 layer.scalar = Some(v.clone());
+            }
+            if let Some(v) = color {
+                layer.style.color = parse_color_flag(v)?;
             }
             let value =
                 serde_json::to_value(&*layer).map_err(|e| D3dError::Other(e.to_string()))?;
@@ -3007,7 +3038,7 @@ fn describe_value() -> Value {
             "validate": {"args": ["file", "--strict"], "output": "report.valid, report.issues; --strict exits 7 when invalid"},
             "query": {"args": ["file", "--lon X --lat Y | --face ID | --node ID | --points ..."], "output": "hit, face{face_id,nodes,centroid,z,area_m2}, nearest_node; CPU only (no GPU)"},
             "render": {"args": ["input", "-o out.png", "--width/--height", "--bbox|--fit", "--colormap", "--range|--auto-percentile", "--stretch", "--colorbar", "--scale-bar", "--graticule", "--edges", "--nodes", "--theme", "--quality", "--time idx|iso", "--var name", "--save-workspace"], "output": "png + pixel hash + scalar/time metadata"},
-            "workspace": {"subcommands": ["create", "add-layer", "set-style", "remove-layer", "list", "validate", "inspect"], "kinds": ["mesh_fill", "mesh_edges", "mesh_nodes", "polyline", "stations"], "stretches": ["linear", "symlog", "power"]},
+            "workspace": {"subcommands": ["create", "add-layer", "set-style", "remove-layer", "list", "validate", "inspect"], "kinds": ["mesh_fill", "mesh_edges", "mesh_nodes", "polyline", "stations"], "stretches": ["linear", "symlog", "power"], "color": "optional hex `#RRGGBB` for polyline/boundary layer style (`--color`, `none` clears; defaults follow a distinct palette)"},
             "animate": {"args": ["input", "-o out.mp4|webm|gif|dir/", "--width/--height", "--fps", "--format mp4|webm|gif|png|png_sequence|png-sequence|sequence", "--crf", "--time-range a:b (indices or ISO UTC; also a..b)", "--stride N", "--var", "--colormap", "--reverse", "--range", "--auto-percentile", "--stretch", "--colorbar", "--scale-bar", "--graticule", "--title", "--no-timestamp", "--edges auto|on|off", "--nodes auto|on|off", "--quality", "--layers id1,id2", "--progress-jsonl", "--ffmpeg path"], "output": "deterministic animation; final JSON output/frames/duration/hash/bytes; PNG sequence fallback when ffmpeg missing"},
             "batch": {"args": ["script.json|-"], "output": "JSON array of per-op results; each file loaded once"},
             "adapters": {"output": "list of wgpu adapters (device_type Cpu = software fallback)"},

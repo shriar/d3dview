@@ -1,3 +1,4 @@
+pub mod color;
 pub mod crs;
 pub mod encoder;
 pub mod geo;

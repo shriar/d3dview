@@ -438,6 +438,12 @@ time-varying map layer and playback focus (canvas or time bar); `L` alone remain
 - `.d3dv.json` workspaces (`schema_version: 1`, shared between GUI and CLI; layers include
   style `clip`/`show_nan_swatch`, optional time-layer metadata, and `stations` layers for
   `*_his.nc` station histories).
+- **Boundary/polyline styling**: `.pli` / `.ldb` / `.geojson` overlay layers get **distinct
+  default colors** from a 12-color palette (shown as line swatches in the Layers panel);
+  select a boundary layer and change its **Line color** in the Inspector (color picker,
+  hex value, or palette swatches). Colors are undoable and persisted per layer in
+  `.d3dv.json` (`style.color` hex `#RRGGBB`), also settable from the CLI/MCP via
+  `workspace add-layer`/`set-style --color`.
 - Out of scope: classic structured `.grd/.enc/.dep`, grid editing via MeshKernel (Phase 3,
   `task118`).
 

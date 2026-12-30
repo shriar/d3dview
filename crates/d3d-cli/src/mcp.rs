@@ -772,7 +772,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "workspace",
-            "Create or edit a .d3dv.json workspace shared with the d3dview GUI, or list/validate/inspect it. Actions: create (force?), add_layer (id, source; optional name/kind/scalar/hidden), set_style (id; optional style fields), remove_layer (id), list, validate, inspect. `workspace` is the workspace file path.",
+            "Create or edit a .d3dv.json workspace shared with the d3dview GUI, or list/validate/inspect it. Actions: create (force?), add_layer (id, source; optional name/kind/scalar/color/hidden), set_style (id; optional style fields including `color` hex `#RRGGBB` for boundary/polyline layers), remove_layer (id), list, validate, inspect. New polyline layers get distinct default palette colors. `workspace` is the workspace file path.",
             schema(
                 json!({
                     "action": {"type": "string", "enum": ["create", "add_layer", "set_style", "remove_layer", "list", "validate", "inspect"], "description": "Workspace operation"},
@@ -783,6 +783,7 @@ fn tool_definitions() -> Vec<Value> {
                     "source": {"type": "string", "description": "Layer source path (add_layer): NetCDF grid/map/history, .pli/.ldb/.geojson"},
                     "kind": {"type": "string", "enum": ["mesh_fill", "mesh_edges", "mesh_nodes", "polyline", "pli", "stations", "station"], "description": "Layer kind (add_layer; default mesh_fill)"},
                     "scalar": {"type": "string", "description": "Scalar variable/name (add_layer/set_style): z, area, edge_length or map variable"},
+                    "color": {"type": "string", "description": "add_layer/set_style: hex color `#RRGGBB` for boundary/polyline layers (or `none` to clear/default)"},
                     "hidden": {"type": "boolean", "description": "add_layer: add layer hidden"},
                     "colormap": {"type": "string", "description": "set_style: colormap"},
                     "range_min": {"type": "number", "description": "set_style: scalar range minimum"},
@@ -1173,6 +1174,7 @@ fn tool_workspace(a: &Args) -> Result<ToolOutput, String> {
             }
             a.opt("kind", "--kind", &mut cmd);
             a.opt("scalar", "--scalar", &mut cmd);
+            a.opt("color", "--color", &mut cmd);
             a.flag("hidden", "--hidden", &mut cmd);
         }
         "set_style" | "set-style" => {
@@ -1191,6 +1193,7 @@ fn tool_workspace(a: &Args) -> Result<ToolOutput, String> {
             a.opt_bool_value("clip", "--clip", &mut cmd);
             a.opt_bool_value("show_nan_swatch", "--show-nan-swatch", &mut cmd);
             a.opt("scalar", "--scalar", &mut cmd);
+            a.opt("color", "--color", &mut cmd);
         }
         "remove_layer" | "remove-layer" => {
             cmd.push("remove-layer".into());
