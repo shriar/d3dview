@@ -28,6 +28,7 @@ test -f "${PKG}/share/icons/hicolor/scalable/apps/d3dview.svg" || { echo "missin
 test -f "${PKG}/share/doc/d3dview/README.md" || { echo "missing README" >&2; exit 1; }
 test -f "${PKG}/share/doc/d3dview/skills/d3dview/SKILL.md" || { echo "missing agent skill in tarball" >&2; exit 1; }
 grep -q "^name: d3dview$" "${PKG}/share/doc/d3dview/skills/d3dview/SKILL.md" || { echo "invalid skill frontmatter" >&2; exit 1; }
+test -f "${PKG}/share/doc/d3dview/docs/mcp.md" || { echo "missing MCP docs in tarball" >&2; exit 1; }
 
 echo "-- ldd (d3d-cli)"
 ldd "${CLI}" || true
@@ -49,6 +50,7 @@ test -f "${INSTALL_PREFIX}/share/doc/d3dview/README.md" || { echo "installer mis
 test -f "${INSTALL_PREFIX}/share/doc/d3dview/examples/tiny_grid.nc" || { echo "installer missing examples/tiny_grid.nc" >&2; exit 1; }
 test -f "${INSTALL_PREFIX}/share/doc/d3dview/AGENTS.md" || { echo "installer missing AGENTS.md doc" >&2; exit 1; }
 test -f "${INSTALL_PREFIX}/share/doc/d3dview/skills/d3dview/SKILL.md" || { echo "installer missing agent skill" >&2; exit 1; }
+test -f "${INSTALL_PREFIX}/share/doc/d3dview/docs/mcp.md" || { echo "installer missing MCP docs" >&2; exit 1; }
 grep -q "^Exec=${INSTALL_PREFIX}/bin/d3dview %F$" "${INSTALL_PREFIX}/share/applications/d3dview.desktop" || { echo "desktop Exec not rewritten" >&2; exit 1; }
 grep -q "^TryExec=${INSTALL_PREFIX}/bin/d3dview$" "${INSTALL_PREFIX}/share/applications/d3dview.desktop" || { echo "desktop TryExec not rewritten" >&2; exit 1; }
 "${INSTALL_PREFIX}/bin/d3d-cli" --version
@@ -150,6 +152,43 @@ cat > "${WORK}/out/batch.json" <<EOF
 EOF
 "${CLI_ENV[@]}" "${CLI}" --json batch "${WORK}/out/batch.json" \
   | python3 -c "import sys,json; d=json.load(sys.stdin); assert isinstance(d,list) and d[0]['ok'], d; print('batch ok:', len(d), 'ops')"
+
+echo "-- MCP stdio server (headless)"
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"clean-env","version":"1"}}}' \
+  | "${CLI_ENV[@]}" "${CLI}" mcp | python3 -c "import sys,json; d=json.loads(sys.stdin.readline()); assert d['result']['serverInfo']['name']=='d3dview' and d['result']['protocolVersion']=='2025-06-18', d; print('mcp initialize ok:', d['result']['serverInfo'])"
+python3 - "${CLI}" "${TINY}" <<'PY'
+import json, os, subprocess, sys
+
+cli, tiny = sys.argv[1], sys.argv[2]
+env = dict(os.environ)
+for key in ("DISPLAY", "WAYLAND_DISPLAY"):
+    env.pop(key, None)
+p = subprocess.Popen(
+    [cli, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env
+)
+def call(mid, method, params=None):
+    msg = {"jsonrpc": "2.0", "id": mid, "method": method}
+    if params is not None:
+        msg["params"] = params
+    p.stdin.write(json.dumps(msg) + "\n")
+    p.stdin.flush()
+    return json.loads(p.stdout.readline())
+
+assert call(1, "initialize", {"protocolVersion": "2025-06-18"})["result"]["serverInfo"]["name"] == "d3dview"
+p.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+tools = call(2, "tools/list")["result"]["tools"]
+assert any(t["name"] == "inspect" for t in tools) and any(t["name"] == "render" for t in tools), tools
+res = call(3, "tools/call", {"name": "inspect", "arguments": {"file": tiny}})
+assert res["result"]["isError"] is False, res
+out = json.loads(res["result"]["content"][0]["text"])
+assert out["ok"] and out["counts"]["faces"] == 4, out
+err = call(4, "tools/call", {"name": "inspect", "arguments": {"file": "/tmp/does-not-exist.nc"}})
+assert err["result"]["isError"] is True, err
+p.stdin.close()
+assert p.wait(timeout=10) == 0
+print("mcp tools/errors ok:", len(tools), "tools")
+PY
 
 if [[ (-n "${WAYLAND_DISPLAY:-}" && -n "${XDG_RUNTIME_DIR:-}") || -n "${DISPLAY:-}" ]]; then
   echo "-- GUI smoke (display available) + --version/--help"

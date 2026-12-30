@@ -228,7 +228,7 @@ Prebuilt **64-bit Windows 10/11** packages from
 
 - `d3dview-0.1.0-windows-x86_64.zip` — **recommended**: portable folder with `d3dview.exe`,
   `d3d-cli.exe`, all required netCDF/HDF5/VC-runtime DLLs, `skills\d3dview\SKILL.md`,
-  `README-WINDOWS.txt`, docs and example grid. No installer and no separate NetCDF
+  `mcp.md`, `README-WINDOWS.txt`, docs and example grid. No installer and no separate NetCDF
   installation needed.
 - `d3dview.exe` + `.sha256` — standalone GUI executable (same binary as in the zip; it needs
   the DLLs from the zip in its folder to run, so most users should download the zip).
@@ -278,6 +278,48 @@ and batch jobs — using the CLI's JSON contract and exit codes.
 - **Repo checkout**: point your agent at `skills/d3dview` (or copy it to your global skills
   directory). The skill is concise and links to `docs/cli.md` and `d3d-cli --describe --json`
   for the full reference.
+
+## MCP server (for agents)
+
+`d3d-cli mcp` is a built-in **Model Context Protocol** stdio server (like the QGIS/RustGIS MCP
+integrations): MCP-aware coding agents get d3dview as native tools, resources and workflow
+prompts, with concise server instructions injected automatically.
+
+```bash
+# OpenCode (recommended; writes mcp.servers.d3dview to the global config)
+opencode mcp add d3dview --global -- d3d-cli mcp
+opencode mcp list        # ✓ d3dview connected
+```
+
+Manual config (`~/.config/opencode/opencode.json` or a project config):
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "d3dview": {
+        "type": "local",
+        "command": ["d3d-cli", "mcp"],
+        "protocol": "legacy"
+      }
+    }
+  }
+}
+```
+
+- **Tools**: `describe`, `self_check`, `adapters`, `inspect`, `probe`, `times`, `stations`,
+  `series`, `stats`, `validate`, `query`, `render` (returns render JSON **plus the PNG image**
+  for the agent to look at; `out` optional), `animate`, `workspace`, `batch`.
+- **Resources**: `d3dview://docs/skill`, `d3dview://docs/cli`, `d3dview://describe`.
+- **Prompts**: `inspect_grid`, `extract_series`, `render_preview`, `animate_map` (OpenCode:
+  `/d3dview:<prompt>`).
+- Works on Linux (`d3d-cli mcp`) and Windows (`d3d-cli.exe mcp`, keep the bundled DLLs beside
+  the exe); any stdio MCP client can launch it with no extra dependencies. `protocol` can be
+  omitted — the server declines OpenCode's 2026-07-28 probe so `auto` falls back to the legacy
+  handshake; `legacy` just skips the probe process.
+- Full tool/argument list, resources, prompts, protocol details and client examples:
+  [`docs/mcp.md`](docs/mcp.md).
 
 ## Quick start
 
@@ -439,6 +481,7 @@ time-varying map layer and playback focus (canvas or time bar); `L` alone remain
 
 - [`docs/ux-spec.md`](docs/ux-spec.md) — UX contract (layout, tokens, shortcuts, states)
 - [`docs/cli.md`](docs/cli.md) + [`AGENTS.md`](AGENTS.md) — headless CLI / agent guide
+- [`docs/mcp.md`](docs/mcp.md) — built-in MCP stdio server (`d3d-cli mcp`): tools, resources, prompts and client config
 - [`docs/benchmarks.md`](docs/benchmarks.md) — measured performance (M0/M2/M3/M5)
 - [`docs/adr/0001-panels.md`](docs/adr/0001-panels.md) — fixed collapsible panels decision
 - [`docs/usability-test.md`](docs/usability-test.md) — M6 usability test script & recorded walkthrough
@@ -482,7 +525,7 @@ WIN_TARGET_DIR=... WIN_NETCDF_ROOT=... bash scripts/package_windows.sh 0.1.0
 
 `scripts/package_windows.sh` stages `d3dview.exe`, `d3d-cli.exe`, the minimal transitive
 netcdf/HDF5/VC-runtime DLL closure (computed from PE imports), `README-WINDOWS.txt`,
-`examples/tiny_grid.nc`, `skills/d3dview/SKILL.md` and docs, then writes
+`examples/tiny_grid.nc`, `skills/d3dview/SKILL.md`, `mcp.md` and docs, then writes
 `dist/d3dview-<version>-windows-x86_64.zip` + `.sha256` and the standalone
 `dist/d3dview.exe` + `.sha256`. The zip + standalone exe/checksums are attached to
 [GitHub Releases](https://github.com/shriar/d3dview/releases/latest).

@@ -62,6 +62,7 @@ d3d-cli [--json] [--quiet] [--backend auto|vulkan|gl|dx12|cpu] [--adapter NAME|I
 | `animate <file\|workspace.d3dv.json> -o out [flags]` | Deterministic headless 2D map animation to MP4/WebM/GIF or PNG sequence; see `animate` below |
 | `workspace create\|add-layer\|set-style\|remove-layer\|list\|validate\|inspect` | Build `.d3dv.json` workspaces shared with the GUI |
 | `batch <script.json\|-> --json` | Run many ops (inspect/stats/validate/query/render; render accepts `time`/`var`) while loading each file only once; stdout is a JSON array |
+| `mcp` | Run a built-in Model Context Protocol (MCP) stdio server exposing tools/resources/prompts for AI agents (see [MCP server](mcp.md)) |
 | `adapters --json` | Enumerate wgpu adapters for the selected backend(s) (headless, no surface) |
 | `self-check --json` | Version, adapters, selected adapter (or null), ffmpeg path, netcdf linked, log/config paths |
 | `probe <file> [--all-vars] --json` | Raw NetCDF metadata (NETCDF3 + NETCDF4) under `metadata`; default filters variables to `mesh2d*`/`time*`/`crs*`/`wgs84` names, `--all-vars` shows all |
@@ -486,6 +487,29 @@ progress lines
 `batch: [i/n] ...` go to stderr (suppressed with `--quiet`). Any failing op aborts the batch
 with that op's error object and exit code; unknown op → exit `2`; missing script → exit `5`.
 `--timeout` applies only to ops that load the mesh (not `inspect`).
+
+### `mcp` — Model Context Protocol stdio server
+
+```bash
+d3d-cli mcp          # newline-delimited JSON-RPC 2.0 on stdin/stdout; stdout is protocol-only
+```
+
+Runs a built-in MCP server for AI agents (full details and client config:
+[`docs/mcp.md`](mcp.md)). It implements the classic `initialize` handshake (protocol revisions
+`2024-11-05` .. `2025-11-25`), declines the `2026-07-28` `server/discover` probe with `-32601`
+so auto-negotiating clients fall back, and exposes `tools`, `resources` and `prompts` plus
+server `instructions`. Tools wrap the CLI JSON contract by invoking the current executable with
+`--json`:
+
+- Tools: `describe`, `self_check`, `adapters`, `inspect`, `probe`, `times`, `stations`,
+  `series`, `stats`, `validate`, `query`, `render` (returns JSON + PNG image content; `out`
+  optional, temp path if omitted), `animate`, `workspace`, `batch`.
+- Resources: `d3dview://docs/skill`, `d3dview://docs/cli`, `d3dview://describe`.
+- Prompts: `inspect_grid`, `extract_series`, `render_preview`, `animate_map`.
+
+Global CLI flags are accepted when starting the server, but MCP tool calls take their own
+`backend`/`adapter`/`timeout` arguments. `--describe --json` includes `commands.mcp` with the
+tool/resource/prompt names.
 
 ## No-display / CI usage
 

@@ -69,6 +69,23 @@ ln -sfn ~/.local/share/doc/d3dview/skills/d3dview ~/.agents/skills/d3dview
 Agents load it when a Delft3D/NetCDF task matches; the skill points to
 `d3d-cli --describe --json` and `docs/cli.md` for the full CLI reference.
 
+### MCP server for agents
+
+The installed `d3d-cli` also runs a built-in **Model Context Protocol** stdio server, so
+MCP-aware agents get d3dview as native tools (`inspect`, `times`, `stations`, `series`,
+`stats`, `validate`, `query`, `render` with PNG image content, `animate`, `workspace`,
+`batch`), resources (`d3dview://docs/skill`, `d3dview://docs/cli`, `d3dview://describe`) and
+workflow prompts (`inspect_grid`, `extract_series`, `render_preview`, `animate_map`):
+
+```bash
+opencode mcp add d3dview --global -- d3d-cli mcp
+opencode mcp list        # ✓ d3dview connected
+# or manual opencode.json: mcp.servers.d3dview = {"type":"local","command":["d3d-cli","mcp"]}
+```
+
+No extra packages or daemons are required; any stdio MCP client can launch `d3d-cli mcp`
+(full tool/argument list and client examples: [`docs/mcp.md`](mcp.md)).
+
 ### Runtime dependencies
 
 The GUI needs:
@@ -214,8 +231,8 @@ The zip contains:
 | `d3dview.exe` | GUI binary (windowed subsystem) |
 | `d3d-cli.exe` | headless CLI |
 | `*.dll` | minimal dependency closure (`netcdf.dll`, `hdf5.dll`, `hdf5_hl.dll`, `libcurl.dll`, `libcrypto-3-x64.dll`, ICU, zlib, `vcruntime140*.dll`, `msvcp140*.dll`, …) |
-| `README-WINDOWS.txt` | quick start, requirements, agent skill, uninstall |
-| `README.md`, `installation.md`, `LICENSE` | documentation |
+| `README-WINDOWS.txt` | quick start, requirements, agent skill/MCP, uninstall |
+| `README.md`, `installation.md`, `mcp.md`, `LICENSE` | documentation |
 | `skills\d3dview\SKILL.md` | Agent Skill for coding agents |
 | `examples/tiny_grid.nc` | example UGRID grid for smoke tests |
 
@@ -225,6 +242,12 @@ directory — for example `%USERPROFILE%\.config\opencode\skills\d3dview` (OpenC
 `%USERPROFILE%\.agents\skills\d3dview` (shared agents directory) — and skill-aware agents will
 load it when a Delft3D/NetCDF task matches. You can also point your agent directly at the
 extracted `skills\d3dview\SKILL.md`.
+
+**MCP server on Windows:** the same `d3d-cli.exe` includes the built-in MCP stdio server; run
+it as `d3d-cli.exe mcp` from the extracted folder (or configure its full path in your MCP
+client, e.g. OpenCode `opencode.json`: `"command": ["C:\\path\\to\\d3dview-0.1.0-windows-x86_64\\d3d-cli.exe", "mcp"]`).
+The zip includes [`mcp.md`](mcp.md) with tools/resources/prompts and config examples. Keep the
+bundled DLLs beside the exe, just like the CLI/GUI.
 
 ### 3. Requirements
 
@@ -260,8 +283,8 @@ This builds `d3dview.exe` + `d3d-cli.exe`, stages a headers-only copy with LF li
 (conda-forge Windows `H5pubconf.h` is CRLF, which `hdf5-metno-sys`'s build script does not
 parse; `H5_VERSION` is aligned with the host `pkg-config --modversion hdf5` so the build
 script's cross-compile runtime check passes), and runs `scripts/package_windows.sh`, which
-computes the transitive DLL closure from PE imports, bundles `skills/d3dview/SKILL.md` and
-docs, and writes `dist/d3dview-0.1.0-windows-x86_64.zip` (+ `.sha256`) and
+computes the transitive DLL closure from PE imports, bundles `skills/d3dview/SKILL.md`,
+`mcp.md` and docs, and writes `dist/d3dview-0.1.0-windows-x86_64.zip` (+ `.sha256`) and
 `dist/d3dview.exe` (+ `.sha256`). With binaries already built:
 
 ```bash

@@ -1,6 +1,8 @@
 //! `d3d-cli` — headless, agent-friendly CLI (M4c / task121).
 //! Zero GUI dependencies: `cargo tree -p d3d-cli` must stay free of egui/eframe/winit/rfd.
 
+mod mcp;
+
 use std::collections::HashMap;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -255,6 +257,8 @@ enum Commands {
     },
     /// Run many operations while loading each file only once (JSON script or `-` stdin)
     Batch { script: String },
+    /// Run as a Model Context Protocol (MCP) stdio server for agents
+    Mcp,
     /// Print the machine-readable command description
     Describe,
 }
@@ -3009,6 +3013,14 @@ fn describe_value() -> Value {
             "adapters": {"output": "list of wgpu adapters (device_type Cpu = software fallback)"},
             "self-check": {"output": "version, adapters, selected adapter, ffmpeg, netcdf_c_linked, log/config paths"},
             "probe": {"args": ["file", "--all-vars"], "output": "raw netCDF dims/vars/attrs + container"},
+            "mcp": {
+                "args": [],
+                "transport": "stdio, newline-delimited JSON-RPC 2.0; legacy MCP initialize handshake (2024-11-05..2025-11-25; server/discover returns -32601 so auto clients fall back)",
+                "output": "MCP server exposing d3dview tools, resources and prompts to AI agents (logs/progress never touch stdout)",
+                "tools": mcp::TOOL_NAMES,
+                "resources": mcp::RESOURCE_URIS,
+                "prompts": mcp::PROMPT_NAMES,
+            },
         }
     })
 }
@@ -3044,6 +3056,9 @@ fn dispatch(cli: &Cli) -> Result<Outcome, D3dError> {
         Commands::Render { .. } => cmd_render(cli).map(Outcome::Ok),
         Commands::Workspace { cmd } => cmd_workspace(cli, cmd).map(Outcome::Ok),
         Commands::Batch { script } => cmd_batch(cli, script).map(Outcome::Ok),
+        Commands::Mcp => Err(D3dError::BadArgs(
+            "mcp runs as a stdio server; invoke `d3d-cli mcp` directly".into(),
+        )),
         Commands::Describe => Ok(Outcome::Ok(describe_value())),
     }
 }
@@ -3083,6 +3098,9 @@ fn main() -> ProcExitCode {
             return ProcExitCode::from(ExitCode::BadArgs.as_i32() as u8);
         }
     };
+    if !cli.describe && matches!(cli.command.as_ref(), Some(Commands::Mcp)) {
+        return mcp::serve();
+    }
     match dispatch(&cli) {
         Ok(Outcome::Ok(v)) => {
             print_plain(&cli, &v);

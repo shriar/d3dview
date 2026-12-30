@@ -85,6 +85,34 @@ d3d-cli --json batch script.json      # or: cat script.json | d3d-cli --json bat
 opening a `.mdu` / dropping a folder), not by `d3d-cli`; for the CLI pass the `*_net.nc` /
 `*_map.nc` and overlays/workspace directly.
 
+## MCP server (`d3d-cli mcp`)
+
+- Built-in stdio Model Context Protocol server in `crates/d3d-cli/src/mcp.rs` (integration
+  tests `crates/d3d-cli/tests/mcp.rs`, docs `docs/mcp.md`, `describe` -> `commands.mcp`). It
+  speaks newline-delimited JSON-RPC 2.0 on stdin/stdout; stdout is protocol-only (logs go to
+  the log file, diagnostics to stderr).
+- Protocol: legacy `initialize` handshake supports revisions `2024-11-05`, `2025-03-26`,
+  `2025-06-18`, `2025-11-25` (echoes supported requested version, else `2025-11-25`);
+  capabilities `tools`/`resources`/`prompts` + server `instructions`; `ping`;
+  `server/discover` returns `-32601` so OpenCode's default `auto` probe falls back to legacy
+  (config `"protocol":"legacy"` skips the probe process).
+- Tools: `describe`, `self_check`, `adapters`, `inspect`, `probe`, `times`, `stations`,
+  `series`, `stats`, `validate`, `query`, `render`, `animate`, `workspace`, `batch`. Each tool
+  invokes the current `d3d-cli` executable with `--json` (plus `--no-timing` for
+  inspect/stats/render) and returns CLI JSON text; non-zero exits become `isError:true` with
+  the CLI error JSON; argument errors use `kind:"invalid_arguments"` code 2. `render` returns
+  text JSON + base64 PNG image content (<=8 MiB, disable with `include_image:false`); if `out`
+  is omitted it renders to `<tmp>/d3dview-mcp/render-<pid>-<ms>-<n>.png`.
+- Resources: `d3dview://docs/skill` (embeds `skills/d3dview/SKILL.md`), `d3dview://docs/cli`
+  (embeds `docs/cli.md`), `d3dview://describe` (live `--describe --json`). Prompts:
+  `inspect_grid`, `extract_series`, `render_preview`, `animate_map`. Rebuild the binary when
+  the embedded skill/CLI docs change.
+- OpenCode registration: `opencode mcp add d3dview --global -- d3d-cli mcp` (writes
+  `mcp.servers.d3dview`; manual config `{"type":"local","command":["d3d-cli","mcp"],
+  "protocol":"legacy"}`; Windows uses `d3d-cli.exe mcp` full path with bundled DLLs beside it).
+  `README-WINDOWS.txt`/`docs/installation.md`/`README.md`/`docs/mcp.md` document clients; the
+  Windows zip bundles `mcp.md` + the skill.
+
 ## GUI comparison plot (Phase 2d, `d3dview` only)
 
 - Toolbar line-chart **Plot** button toggles the `Time-series comparison` pop-up; its active

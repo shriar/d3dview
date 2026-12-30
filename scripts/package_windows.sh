@@ -43,7 +43,7 @@ cp "${TARGET_DIR}/d3dview.exe" "${STAGE}/d3dview.exe"
 cp "${TARGET_DIR}/d3d-cli.exe" "${STAGE}/d3d-cli.exe"
 cp crates/d3d-cli/tests/fixtures/tiny_grid.nc "${STAGE}/examples/tiny_grid.nc" 2>/dev/null || true
 cp -r skills "${STAGE}/"
-cp README.md LICENSE docs/installation.md "${STAGE}/" 2>/dev/null || true
+cp README.md LICENSE docs/installation.md docs/mcp.md "${STAGE}/" 2>/dev/null || true
 
 python3 - "${STAGE}" "${NETCDF_ROOT}" <<'PY'
 import pathlib, re, shutil, subprocess, sys
@@ -155,6 +155,17 @@ Agent skill:
     %USERPROFILE%\.config\opencode\skills\d3dview
     %USERPROFILE%\.agents\skills\d3dview
   and the agent will load it when a Delft3D / NetCDF task matches.
+
+MCP server (for agents):
+  d3d-cli.exe mcp
+  Built-in stdio Model Context Protocol server (tools, resources, prompts; see mcp.md).
+  Example OpenCode config entry under "mcp": {"servers": {...}} in opencode.json:
+    "d3dview": {
+      "type": "local",
+      "command": ["C:\\path\\to\\d3dview-0.1.0-windows-x86_64\\d3d-cli.exe", "mcp"],
+      "protocol": "legacy"
+    }
+  Use the full path to the folder where you extracted this zip.
 
 Requirements:
   - 64-bit Windows 10/11.

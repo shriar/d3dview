@@ -9,6 +9,24 @@ description: Use d3d-cli (and d3dview) to inspect, validate, query, render, and 
 `d3d-render` engine, zero GUI dependencies). **Use `d3d-cli` for agent/CI work**: it never
 opens a window, needs no `DISPLAY`/`WAYLAND_DISPLAY`, and reads inputs read-only.
 
+## MCP server (prefer when available)
+
+`d3d-cli mcp` is a built-in stdio Model Context Protocol (MCP) server exposing the same
+functionality as native tools. If your harness connects the `d3dview` MCP server (or exposes
+tools named `d3dview_<tool>` / namespace `d3dview`), prefer those tools over shelling out:
+
+- Tools: `describe`, `self_check`, `adapters`, `inspect`, `probe`, `times`, `stations`,
+  `series`, `stats`, `validate`, `query`, `render` (returns JSON + PNG image content; `out`
+  optional), `animate`, `workspace`, `batch`.
+- Resources: `d3dview://docs/skill`, `d3dview://docs/cli`, `d3dview://describe`.
+- Prompts: `inspect_grid`, `extract_series`, `render_preview`, `animate_map`.
+
+Register in OpenCode with `opencode mcp add d3dview --global -- d3d-cli mcp` (or config
+`mcp.servers.d3dview: {type:"local", command:["d3d-cli","mcp"], protocol:"legacy"}`); full
+details are in `docs/mcp.md`. Tool failures set `isError:true` with the same JSON error object
+as the CLI. When MCP is not available (or shell/batch is simpler), use the `d3d-cli` commands
+below — both paths share the same contract.
+
 ## Find and verify the binary
 
 - Linux install: `d3d-cli` (usually `~/.local/bin/d3d-cli`, may need full path).
