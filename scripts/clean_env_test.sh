@@ -131,7 +131,19 @@ x y z
 0.5 0.5 25
 EOF
 "${CLI_ENV[@]}" "${CLI}" --json --no-timing inspect "${WORK}/out/tiny.xyz" \
-  | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['ok'] and d['container']=='XYZ' and d['xyz']['points']==5 and d['counts']['faces']>=1, d; print('xyz inspect ok:', d['counts'], d['xyz']['occupied_cells'], 'cells')"
+  | python3 -c "import sys,json; d=json.load(sys.stdin); assert d['ok'] and d['container']=='XYZ' and d['geometry']=='points' and d['xyz']['points']==5 and d['counts']=={'points': 5}, d; print('xyz inspect ok:', d['counts'])"
+
+echo "-- ASCII XYZ point render (CPU)"
+"${CLI_ENV[@]}" "${CLI}" --json --no-timing --backend cpu render "${WORK}/out/tiny.xyz" \
+  -o "${WORK}/out/tiny_xyz.png" --width 320 --height 240 --colorbar > "${WORK}/out/xyz_render.json"
+python3 - "${WORK}/out" <<'PY'
+import json, sys, pathlib
+out = pathlib.Path(sys.argv[1])
+r = json.loads((out / "xyz_render.json").read_text())
+assert r["ok"] and r["geometry"] == "points" and r["stats"]["points_submitted"] == 5, r
+assert (out / "tiny_xyz.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+print("xyz render ok:", r["points"], "points, hash:", r["pixel_hash"])
+PY
 
 echo "-- headless CPU render (no display)"
 "${CLI_ENV[@]}" "${CLI}" --json --no-timing --backend cpu render "${TINY}" \

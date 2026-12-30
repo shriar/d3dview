@@ -87,6 +87,17 @@ enum LoadEvent {
         z_range: Option<(f64, f64)>,
         add_default_layer: bool,
     },
+    PointsDone {
+        key: String,
+        path: PathBuf,
+        points: Vec<[f64; 3]>,
+        stats: Box<d3d_core::xyz::XyzStats>,
+        is_geographic: bool,
+        bounds: d3d_render::TileAabb,
+        z_range: Option<(f64, f64)>,
+        elapsed_ms: f64,
+        add_default_layer: bool,
+    },
     Failed {
         path: PathBuf,
         error: String,
@@ -168,6 +179,21 @@ struct SelectedFace {
     #[allow(dead_code)]
     face_id: u32,
     world_poly: Vec<[f64; 2]>,
+}
+
+#[derive(Debug, Clone)]
+struct SelectedPoint {
+    source_key: String,
+    layer_id: String,
+    layer_name: String,
+    index: usize,
+    /// Display coordinates [x, y] + z (Web Mercator for geographic point clouds).
+    world: [f64; 3],
+    /// Original file coordinates (lon/lat when `is_geographic`).
+    coord_x: f64,
+    coord_y: f64,
+    z: f64,
+    is_geographic: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -392,6 +418,7 @@ pub struct D3dApp {
     hover_layers_snap: Vec<(u32, String, String)>,
     hover_pick: Option<HoverPick>,
     selected_face: Option<SelectedFace>,
+    selected_point: Option<SelectedPoint>,
     log: AppLog,
     toasts: ToastQueue,
     error_dialog: Option<ErrorDialog>,
@@ -526,6 +553,7 @@ impl D3dApp {
             hover_layers_snap: Vec::new(),
             hover_pick: None,
             selected_face: None,
+            selected_point: None,
             log,
             toasts,
             error_dialog: None,
@@ -983,16 +1011,58 @@ impl D3dApp {
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("xyz"));
-            let mut info = if is_xyz {
-                None
-            } else {
-                inspect_dataset(&path_bg).ok()
-            };
-            let mut map_summary = if is_xyz {
-                None
-            } else {
-                inspect_map_file(&path_bg).ok()
-            };
+            if is_xyz {
+                let _ = tx.send(LoadEvent::Progress {
+                    stage: "reading XYZ points".into(),
+                    fraction: 0.25,
+                });
+                match d3d_core::xyz::read_xyz_points(&path_bg) {
+                    Ok(mut cloud) => {
+                        let is_geo = cloud.stats.crs.is_geographic();
+                        let mut bounds = d3d_render::TileAabb::empty();
+                        for p in &mut cloud.points {
+                            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                                continue;
+                            }
+                            if is_geo {
+                                let m = web_mercator_xy(
+                                    p[0].clamp(-180.0, 180.0),
+                                    p[1].clamp(-85.0, 85.0),
+                                );
+                                p[0] = m[0];
+                                p[1] = m[1];
+                            }
+                            bounds.include(p[0], p[1]);
+                        }
+                        let zs: Vec<f32> = cloud.points.iter().map(|p| p[2] as f32).collect();
+                        let z_range = zs
+                            .iter()
+                            .any(|v| v.is_finite())
+                            .then(|| smart_default_range(&zs, Colormap::Bathymetry));
+                        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        let _ = tx.send(LoadEvent::PointsDone {
+                            key,
+                            path: path_bg,
+                            points: cloud.points,
+                            stats: Box::new(cloud.stats),
+                            is_geographic: is_geo,
+                            bounds,
+                            z_range,
+                            elapsed_ms,
+                            add_default_layer,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = tx.send(LoadEvent::Failed {
+                            path: path_bg,
+                            error: e.to_string(),
+                        });
+                    }
+                }
+                return;
+            }
+            let mut info = inspect_dataset(&path_bg).ok();
+            let mut map_summary = inspect_map_file(&path_bg).ok();
             let meta_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let t_read = Instant::now();
             let opts = ReadOptions::new()
@@ -1003,21 +1073,7 @@ impl D3dApp {
                         fraction: ev.fraction * 0.75,
                     });
                 });
-            let read_result = if is_xyz {
-                let _ = tx.send(LoadEvent::Progress {
-                    stage: "reading XYZ".into(),
-                    fraction: 0.15,
-                });
-                let res = d3d_core::xyz::read_xyz_mesh(&path_bg);
-                let _ = tx.send(LoadEvent::Progress {
-                    stage: "tiling".into(),
-                    fraction: 0.75,
-                });
-                res
-            } else {
-                read_ugrid(&path_bg, &opts)
-            };
-            match read_result {
+            match read_ugrid(&path_bg, &opts) {
                 Ok(mut mesh) => {
                     // Phase 2: reproject into the workspace CRS when supported (EPSG:4326/3857/
                     // UTM 326xx/327xx); unsupported mismatches fail with a clear message.
@@ -1255,6 +1311,8 @@ impl D3dApp {
                 self.ws.workspace_path = Some(path.to_path_buf());
                 self.ws.missing_sources = missing.clone();
                 self.ws.active_layer_id = ws.layers.last().map(|l| l.id.clone());
+                self.selected_face = None;
+                self.selected_point = None;
                 // CLI-created workspaces leave the view at the default (0,0,1): auto-fit once
                 // sources are loaded instead of showing an empty map at world origin.
                 let view_default = ws.view.center_x.abs() < 1e-9
@@ -1410,6 +1468,7 @@ impl D3dApp {
     fn poll_loader(&mut self, ctx: &egui::Context) {
         let mut finished = false;
         let mut mesh_done = None;
+        let mut points_done = None;
         let mut failed = None;
         if let Some(load) = &mut self.active_load {
             while let Ok(ev) = load.rx.try_recv() {
@@ -1417,6 +1476,31 @@ impl D3dApp {
                     LoadEvent::Progress { stage, fraction } => {
                         load.stage = stage;
                         load.fraction = fraction;
+                    }
+                    LoadEvent::PointsDone {
+                        key,
+                        path,
+                        points,
+                        stats,
+                        is_geographic,
+                        bounds,
+                        z_range,
+                        elapsed_ms,
+                        add_default_layer,
+                    } => {
+                        points_done = Some((
+                            key,
+                            path,
+                            points,
+                            stats,
+                            is_geographic,
+                            bounds,
+                            z_range,
+                            elapsed_ms,
+                            add_default_layer,
+                        ));
+                        finished = true;
+                        break;
                     }
                     LoadEvent::MeshDone {
                         key,
@@ -1571,6 +1655,92 @@ impl D3dApp {
             let msg = format!(
                 "Loaded {short}: {faces} faces, {nodes} nodes, {tiles} tiles ({elapsed_ms:.0} ms)"
             );
+            self.log.push(LogLevel::Info, msg.clone());
+            self.toasts.push(LogLevel::Info, msg, None);
+        }
+
+        if let Some((
+            key,
+            path,
+            points,
+            stats,
+            is_geographic,
+            bounds,
+            z_range,
+            elapsed_ms,
+            add_default,
+        )) = points_done
+        {
+            let crs = stats.crs.clone();
+            if let Err(msg) = check_crs_compatible(self.ws.workspace_crs.as_ref(), &crs) {
+                self.show_error("CRS mismatch", &path.display().to_string(), &msg);
+                return;
+            }
+            if self.ws.workspace_crs.is_none() && !matches!(crs, Crs::Unknown) {
+                self.ws.workspace_crs = Some(crs.clone());
+            }
+            let short = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| key.clone());
+            let n_points = points.len();
+            self.canvas
+                .insert_points(key.clone(), &points, is_geographic);
+            self.ws.sources.insert(
+                key.clone(),
+                SourceEntry {
+                    canonical_key: key.clone(),
+                    path: path.clone(),
+                    display_name: short.clone(),
+                    crs,
+                    load_ms: elapsed_ms,
+                    data: SourceData::Points {
+                        points,
+                        stats: *stats,
+                        is_geographic,
+                        bounds,
+                    },
+                },
+            );
+            if add_default {
+                if let Some(lid) = self.ws.add_default_points_layer_with_range(&key, z_range) {
+                    self.ws.active_layer_id = Some(lid);
+                }
+            } else {
+                // Workspace restore: tolerate older workspaces that referenced a .xyz source
+                // with mesh_fill kind; treat it as a point cloud layer.
+                for l in &mut self.ws.workspace.layers {
+                    if l.source == key && l.kind == LayerKind::MeshFill {
+                        l.kind = LayerKind::Points;
+                        if l.scalar.is_none() {
+                            l.scalar = Some("z".into());
+                        }
+                        if l.style.point_size <= 0.0 {
+                            l.style.point_size = 2.5;
+                        }
+                    }
+                    if l.source == key && l.kind == LayerKind::Points {
+                        if l.scalar.is_none() {
+                            l.scalar = Some("z".into());
+                        }
+                        if let Some((lo, hi)) = z_range
+                            && l.style.range_min.is_none()
+                            && l.style.range_max.is_none()
+                        {
+                            l.style.range_min = Some(lo);
+                            l.style.range_max = Some(hi);
+                        }
+                    }
+                }
+            }
+            self.layout.push_recent(path.display().to_string());
+            self.layout_dirty = true;
+            if self.ws.sources.len() == 1 && add_default {
+                self.pending_fit = true;
+                self.auto_fit = true;
+            }
+            self.needs_render = true;
+            let msg = format!("Loaded {short}: {n_points} points ({elapsed_ms:.0} ms)");
             self.log.push(LogLevel::Info, msg.clone());
             self.toasts.push(LogLevel::Info, msg, None);
         }
@@ -1760,6 +1930,33 @@ impl D3dApp {
                         color: [0.16, 0.78, 1.0, l.style.opacity.clamp(0.05, 1.0)],
                     });
                 }
+                LayerKind::Points => {
+                    let cm = Colormap::parse(&l.style.colormap).unwrap_or(Colormap::Bathymetry);
+                    let style = ScalarStyle {
+                        active: true,
+                        domain: ScalarLocation::Node,
+                        name: "z".into(),
+                        units: "m".into(),
+                        colormap: cm,
+                        reverse: l.style.reverse,
+                        stretch: l.style.stretch,
+                        range_min: l.style.range_min.unwrap_or(-10.0),
+                        range_max: l.style.range_max.unwrap_or(10.0),
+                        clip: l.style.clip,
+                        show_nan_swatch: l.style.show_nan_swatch,
+                        nan_color: [0.33, 0.37, 0.41],
+                        opacity: l.style.opacity.clamp(0.05, 1.0),
+                    };
+                    if active_id.as_deref() == Some(l.id.as_str()) {
+                        active_style = Some(style.clone());
+                    }
+                    draws.push(ResolvedDraw::Points {
+                        source_key: l.source.clone(),
+                        layer_id: l.id.clone(),
+                        style,
+                        point_size: l.style.point_size.clamp(1.0, 16.0),
+                    });
+                }
                 LayerKind::MeshFill | LayerKind::MeshEdges | LayerKind::MeshNodes => {
                     self.canvas.touch_mesh(&l.source);
                     let domain = self
@@ -1859,7 +2056,12 @@ impl D3dApp {
             if !l.visible {
                 continue;
             }
-            if let Some(m) = self.canvas.mesh_bounds(&l.source) {
+            if let Some(m) = self.canvas.mesh_bounds(&l.source).or_else(|| {
+                self.ws
+                    .sources
+                    .get(&l.source)
+                    .and_then(|entry| entry.world_bounds())
+            }) {
                 total = total.union(m);
             }
         }
@@ -2111,6 +2313,13 @@ impl D3dApp {
                             .is_some_and(|s| s.source_key == source_key)
                         {
                             self.selected_face = None;
+                        }
+                        if self
+                            .selected_point
+                            .as_ref()
+                            .is_some_and(|s| s.source_key == source_key)
+                        {
+                            self.selected_point = None;
                         }
                         if self
                             .point_series
@@ -2552,6 +2761,19 @@ impl D3dApp {
         best.map(|(_, k, i)| (k, i))
     }
 
+    fn point_hit_at(&self, lx: f64, ly: f64, vw: f64, vh: f64, ppp: f32) -> Option<SelectedPoint> {
+        point_hit_in_layers(
+            &self.camera,
+            &self.ws.workspace.layers,
+            &self.ws.sources,
+            lx,
+            ly,
+            vw,
+            vh,
+            ppp,
+        )
+    }
+
     fn station_world_point(&self, p: [f64; 2], is_geographic: bool) -> [f64; 2] {
         if is_geographic
             && !self
@@ -2666,6 +2888,72 @@ impl D3dApp {
                 }
             }
         }
+    }
+
+    fn paint_selected_point_marker(
+        &self,
+        painter: &egui::Painter,
+        canvas_rect: egui::Rect,
+        ppp: f32,
+    ) {
+        let Some(sp) = self.selected_point.as_ref() else {
+            return;
+        };
+        if !self
+            .ws
+            .workspace
+            .layers
+            .iter()
+            .any(|l| l.id == sp.layer_id && l.visible)
+        {
+            return;
+        }
+        let (vw, vh) = self.last_canvas_px;
+        let s = self
+            .camera
+            .world_to_screen([sp.world[0], sp.world[1]], vw, vh);
+        let pos = egui::pos2(
+            canvas_rect.left() + (s[0] / ppp as f64) as f32,
+            canvas_rect.top() + (s[1] / ppp as f64) as f32,
+        );
+        if !canvas_rect.expand(64.0).contains(pos) {
+            return;
+        }
+        let painter = painter.with_clip_rect(canvas_rect);
+        let amber = egui::Color32::from_rgb(255, 205, 80);
+        painter.circle_stroke(pos, 8.0, egui::Stroke::new(2.5, amber));
+        painter.circle_stroke(
+            pos,
+            10.5,
+            egui::Stroke::new(1.0, egui::Color32::from_black_alpha(200)),
+        );
+        let coord = if sp.is_geographic {
+            format!("{:.5}°, {:.5}°", sp.coord_x, sp.coord_y)
+        } else {
+            format!("{:.2}, {:.2}", sp.coord_x, sp.coord_y)
+        };
+        let label = format!("Point #{} · z = {:.2} m · {}", sp.index, sp.z, coord);
+        let galley = painter.layout_no_wrap(
+            label,
+            egui::FontId::monospace(11.5),
+            egui::Color32::from_white_alpha(245),
+        );
+        let size = galley.size() + egui::vec2(12.0, 6.0);
+        let mut origin = pos + egui::vec2(14.0, -size.y - 6.0);
+        origin.x = origin
+            .x
+            .min(canvas_rect.right() - size.x - 4.0)
+            .max(canvas_rect.left() + 4.0);
+        origin.y = origin.y.max(canvas_rect.top() + 4.0);
+        let rect = egui::Rect::from_min_size(origin, size);
+        painter.rect_filled(rect, 4.0, egui::Color32::from_black_alpha(220));
+        painter.rect_stroke(
+            rect,
+            4.0,
+            egui::Stroke::new(1.0, amber),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(origin + egui::vec2(6.0, 3.0), galley, egui::Color32::WHITE);
     }
 
     fn start_station_series(&mut self, source_key: String, station_index: usize, var_name: String) {
@@ -3105,6 +3393,7 @@ impl D3dApp {
                 if let Some(summary) = summary {
                     self.station_ui.select(s_key, s_idx, summary);
                     self.selected_face = None;
+                    self.selected_point = None;
                     if let Some(prev) = self.saved_panels.take() {
                         self.layout.show_left = prev.show_left;
                         self.layout.show_log = prev.show_log;
@@ -3115,10 +3404,31 @@ impl D3dApp {
                     self.layout_dirty = true;
                     self.needs_render = true;
                 }
+            } else if let Some(sp) = self.point_hit_at(lx_f, ly_f, vw, vh, ppp) {
+                let msg = if sp.is_geographic {
+                    format!(
+                        "Point #{} · {} · z = {:.2} m · ({:.5}°, {:.5}°)",
+                        sp.index, sp.layer_name, sp.z, sp.coord_x, sp.coord_y
+                    )
+                } else {
+                    format!(
+                        "Point #{} · {} · z = {:.2} m · ({:.2}, {:.2})",
+                        sp.index, sp.layer_name, sp.z, sp.coord_x, sp.coord_y
+                    )
+                };
+                self.ws.active_layer_id = Some(sp.layer_id.clone());
+                self.selected_face = None;
+                self.selected_point = Some(sp);
+                self.layout.right_tab = crate::layout::RightTab::Inspector;
+                self.layout_dirty = true;
+                self.log.push(LogLevel::Info, msg.clone());
+                self.toasts.push(LogLevel::Info, msg, None);
+                self.needs_render = true;
             } else if let Some((_, sel)) = self.pick_at(lx, ly, vw as u32, vh as u32, pos) {
                 let s_key = sel.source_key.clone();
                 let s_face = sel.face_id as usize;
                 self.selected_face = Some(sel);
+                self.selected_point = None;
                 self.playback.has_focus = true;
                 self.spawn_point_series_for_face(&s_key, s_face);
                 self.needs_render = true;
@@ -3593,6 +3903,9 @@ impl eframe::App for D3dApp {
                     self.grid_menu = None;
                 } else if self.zoom_box_mode {
                     actions.push(ShellAction::ZoomBoxToggle);
+                } else if self.selected_point.is_some() {
+                    self.selected_point = None;
+                    self.needs_render = true;
                 } else if self.selected_face.is_some() {
                     self.selected_face = None;
                     self.needs_render = true;
@@ -3696,6 +4009,7 @@ impl eframe::App for D3dApp {
                             stats.as_ref().clone(),
                             Some(s.load_ms),
                         ),
+                        SourceData::Points { .. } => (true, None, Some(s.load_ms)),
                         SourceData::Polyline { .. }
                         | SourceData::Overlay { .. }
                         | SourceData::Stations { .. } => (false, None, Some(s.load_ms)),
@@ -3703,6 +4017,19 @@ impl eframe::App for D3dApp {
                     .unwrap_or((false, None, None));
                 let stats_loading =
                     self.stats_in_flight.is_some() && self.stats_in_flight == active_src;
+                let selected_point_text = self.selected_point.as_ref().map(|sp| {
+                    if sp.is_geographic {
+                        format!(
+                            "Point #{} · z = {:.2} m\n({:.5}°, {:.5}°)",
+                            sp.index, sp.z, sp.coord_x, sp.coord_y
+                        )
+                    } else {
+                        format!(
+                            "Point #{} · z = {:.2} m\n({:.2}, {:.2})",
+                            sp.index, sp.z, sp.coord_x, sp.coord_y
+                        )
+                    }
+                });
                 show_right_panel(
                     ui,
                     palette,
@@ -3718,6 +4045,7 @@ impl eframe::App for D3dApp {
                     &mut self.station_ui,
                     cur_t_idx,
                     n_t_steps,
+                    selected_point_text.as_deref(),
                     &mut actions,
                 );
             }
@@ -3808,6 +4136,7 @@ impl eframe::App for D3dApp {
                         .sense(egui::Sense::click_and_drag()),
                 );
                 self.paint_station_markers(ui.painter(), canvas_rect, ppp);
+                self.paint_selected_point_marker(ui.painter(), canvas_rect, ppp);
                 canvas_resp = Some(img);
             });
 
@@ -3858,7 +4187,10 @@ impl eframe::App for D3dApp {
                 .iter()
                 .filter(|l| {
                     l.visible
-                        && !matches!(l.kind, LayerKind::Polyline | LayerKind::Stations)
+                        && !matches!(
+                            l.kind,
+                            LayerKind::Polyline | LayerKind::Stations | LayerKind::Points
+                        )
                         && !self.canvas.has_mesh(&l.source)
                 })
                 .filter_map(|l| {
@@ -5217,5 +5549,184 @@ impl D3dApp {
                 });
             }
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn point_hit_in_layers(
+    camera: &Camera2D,
+    layers: &[d3d_core::LayerSpec],
+    sources: &std::collections::HashMap<String, SourceEntry>,
+    lx: f64,
+    ly: f64,
+    vw: f64,
+    vh: f64,
+    ppp: f32,
+) -> Option<SelectedPoint> {
+    let world_click = camera.screen_to_world([lx, ly], vw, vh);
+    let ppm = camera.pixels_per_meter;
+    let mut best: Option<(f64, SelectedPoint)> = None;
+    for l in layers.iter().rev() {
+        if !l.visible || l.kind != LayerKind::Points {
+            continue;
+        }
+        let Some(src) = sources.get(&l.source) else {
+            continue;
+        };
+        let SourceData::Points {
+            points,
+            is_geographic,
+            ..
+        } = &src.data
+        else {
+            continue;
+        };
+        let radius_px = (10.0 * ppp as f64).max(l.style.point_size as f64 * 0.75 + 4.0);
+        let world_r = radius_px / ppm;
+        for (i, p) in points.iter().enumerate() {
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                continue;
+            }
+            if (p[0] - world_click[0]).abs() > world_r || (p[1] - world_click[1]).abs() > world_r {
+                continue;
+            }
+            let sx = vw * 0.5 + (p[0] - camera.center_x) * ppm;
+            let sy = vh * 0.5 - (p[1] - camera.center_y) * ppm;
+            let d2 = (sx - lx).powi(2) + (sy - ly).powi(2);
+            if d2 <= radius_px * radius_px && best.as_ref().is_none_or(|(bd, _)| d2 < *bd) {
+                let (coord_x, coord_y) = if *is_geographic {
+                    let ll = inverse_web_mercator(p[0], p[1]);
+                    (ll[0], ll[1])
+                } else {
+                    (p[0], p[1])
+                };
+                best = Some((
+                    d2,
+                    SelectedPoint {
+                        source_key: l.source.clone(),
+                        layer_id: l.id.clone(),
+                        layer_name: l.name.clone(),
+                        index: i,
+                        world: *p,
+                        coord_x,
+                        coord_y,
+                        z: p[2],
+                        is_geographic: *is_geographic,
+                    },
+                ));
+            }
+        }
+    }
+    best.map(|(_, sp)| sp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn point_source(points: Vec<[f64; 3]>, is_geographic: bool) -> SourceEntry {
+        let crs = if is_geographic {
+            Crs::Geographic {
+                epsg: Some(4326),
+                wkt: None,
+            }
+        } else {
+            Crs::Unknown
+        };
+        SourceEntry {
+            canonical_key: "pts.xyz".into(),
+            path: PathBuf::from("pts.xyz"),
+            display_name: "pts.xyz".into(),
+            crs: crs.clone(),
+            load_ms: 0.0,
+            data: SourceData::Points {
+                points,
+                stats: d3d_core::xyz::XyzStats {
+                    points: 1,
+                    skipped_lines: 0,
+                    min_x: 0.0,
+                    max_x: 0.0,
+                    min_y: 0.0,
+                    max_y: 0.0,
+                    min_z: 0.0,
+                    max_z: 0.0,
+                    mean_z: 0.0,
+                    crs,
+                },
+                is_geographic,
+                bounds: TileAabb::empty(),
+            },
+        }
+    }
+
+    fn point_layer(source: &str, visible: bool) -> d3d_core::LayerSpec {
+        d3d_core::LayerSpec {
+            id: "pts".into(),
+            name: "Points".into(),
+            source: source.into(),
+            kind: LayerKind::Points,
+            visible,
+            style: d3d_core::StyleSpec {
+                point_size: 2.5,
+                ..Default::default()
+            },
+            scalar: Some("z".into()),
+            time_axis: None,
+        }
+    }
+
+    #[test]
+    fn click_hits_nearest_point_and_reports_value() {
+        let mut sources = HashMap::new();
+        sources.insert(
+            "pts.xyz".to_string(),
+            point_source(vec![[0.0, 0.0, 12.5], [30.0, 5.0, -40.0]], false),
+        );
+        let layers = vec![point_layer("pts.xyz", true)];
+        let camera = Camera2D {
+            center_x: 0.0,
+            center_y: 0.0,
+            pixels_per_meter: 1.0,
+        };
+        let hit = point_hit_in_layers(&camera, &layers, &sources, 103.0, 98.0, 200.0, 200.0, 1.0)
+            .expect("click near point should hit");
+        assert_eq!(hit.index, 0);
+        assert_eq!(hit.z, 12.5);
+        assert!((hit.coord_x).abs() < 1e-9 && (hit.coord_y).abs() < 1e-9);
+        assert!(!hit.is_geographic);
+        assert!(
+            point_hit_in_layers(&camera, &layers, &sources, 10.0, 10.0, 200.0, 200.0, 1.0)
+                .is_none()
+        );
+        let hidden = vec![point_layer("pts.xyz", false)];
+        assert!(
+            point_hit_in_layers(&camera, &hidden, &sources, 100.0, 100.0, 200.0, 200.0, 1.0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn click_geographic_point_reports_lon_lat_and_z() {
+        let lon = 80.25_f64;
+        let lat = 15.5_f64;
+        let xy = web_mercator_xy(lon, lat);
+        let mut sources = HashMap::new();
+        sources.insert(
+            "geo.xyz".to_string(),
+            point_source(vec![[xy[0], xy[1], -123.0]], true),
+        );
+        let layers = vec![point_layer("geo.xyz", true)];
+        let camera = Camera2D {
+            center_x: xy[0],
+            center_y: xy[1],
+            pixels_per_meter: 1.0,
+        };
+        let hit = point_hit_in_layers(&camera, &layers, &sources, 100.0, 100.0, 200.0, 200.0, 1.0)
+            .expect("center click should hit geographic point");
+        assert!((hit.coord_x - lon).abs() < 1e-4);
+        assert!((hit.coord_y - lat).abs() < 1e-4);
+        assert_eq!(hit.z, -123.0);
+        assert!(hit.is_geographic);
     }
 }

@@ -58,6 +58,14 @@ pub enum SourceData {
         points: Vec<[f64; 2]>,
         is_geographic: bool,
     },
+    /// ASCII XYZ point cloud (`.xyz`): raw points in display coords (Web Mercator when
+    /// geographic, otherwise native) + z values; rendered as GPU point sprites.
+    Points {
+        points: Vec<[f64; 3]>,
+        stats: d3d_core::xyz::XyzStats,
+        is_geographic: bool,
+        bounds: TileAabb,
+    },
 }
 
 pub struct SourceEntry {
@@ -160,6 +168,7 @@ impl SourceEntry {
                 }
                 out.is_valid().then_some(out)
             }
+            SourceData::Points { bounds, .. } => bounds.is_valid().then_some(*bounds),
             SourceData::Stations {
                 points,
                 is_geographic,
@@ -188,6 +197,16 @@ impl SourceEntry {
     }
 
     pub fn scalar_f32(&mut self, name: &str) -> Option<(ScalarLocation, Vec<f32>, &'static str)> {
+        if let SourceData::Points { points, .. } = &self.data {
+            return match name {
+                "z" => Some((
+                    ScalarLocation::Node,
+                    points.iter().map(|p| p[2] as f32).collect(),
+                    "m",
+                )),
+                _ => None,
+            };
+        }
         let SourceData::Mesh {
             mesh,
             node_z_f32,
@@ -414,6 +433,48 @@ impl WorkspaceState {
                 ..Default::default()
             },
             scalar,
+            time_axis: None,
+        };
+        let _ = self.workspace.add_layer(layer);
+        self.active_layer_id = Some(id.clone());
+        Some(id)
+    }
+
+    pub fn add_default_points_layer_with_range(
+        &mut self,
+        source_key: &str,
+        precomputed_range: Option<(f64, f64)>,
+    ) -> Option<String> {
+        let (display, range) = {
+            let entry = self.sources.get(source_key)?;
+            let SourceData::Points { stats, .. } = &entry.data else {
+                return None;
+            };
+            let zr = (stats.min_z.is_finite() && stats.max_z.is_finite())
+                .then(|| precomputed_range.unwrap_or((stats.min_z, stats.max_z)));
+            (entry.display_name.clone(), zr)
+        };
+        self.snapshot();
+        let id = self.next_layer_id("pts");
+        let (rmin, rmax) = range
+            .map(|(a, b)| (Some(a), Some(b)))
+            .unwrap_or((None, None));
+        let layer = LayerSpec {
+            id: id.clone(),
+            name: format!("{display} — points (z)"),
+            source: source_key.to_string(),
+            kind: LayerKind::Points,
+            visible: true,
+            style: StyleSpec {
+                colormap: "bathymetry".into(),
+                range_min: rmin,
+                range_max: rmax,
+                opacity: 1.0,
+                edge_width: 1.0,
+                point_size: 2.5,
+                ..Default::default()
+            },
+            scalar: Some("z".into()),
             time_axis: None,
         };
         let _ = self.workspace.add_layer(layer);

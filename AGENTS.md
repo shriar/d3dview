@@ -22,9 +22,10 @@ d3d-cli --json adapters                     # lists all adapters; Cpu = software
 # 2. Inspect a grid/map without loading the full mesh (~20 ms on 99 MB)
 d3d-cli --json --no-timing inspect grid_net.nc | jq '{counts,crs,bbox,data_variables}'
 d3d-cli --json --no-timing inspect grid_net.nc --all-vars   # include Aux/Index/GridMapping
-# ASCII XYZ bathymetry/point files (.xyz: x y z lines) are auto-binned into a sparse grid
-d3d-cli --json --no-timing inspect bathymetry.xyz | jq '{container,counts,crs,xyz}'
+# ASCII XYZ point clouds (.xyz: raw x y z scatter points colored by z; no binning/mesh)
+d3d-cli --json --no-timing inspect bathymetry.xyz | jq '{container,geometry,counts,crs,xyz}'
 d3d-cli --json --no-timing --backend cpu render bathymetry.xyz -o bathy.png --colorbar
+d3d-cli --json --no-timing query bathymetry.xyz --lon 90.0 --lat 21.0   # nearest raw point
 
 # 3. Time axis and variables (*_map.nc, *_his.nc, static grids; metadata only, no GPU)
 d3d-cli --json --no-timing times grid_map.nc | jq '{time, time_variables, variables}'
@@ -95,17 +96,27 @@ d3dview --screenshot shot.png --screenshot-delay 1.0 --screenshot-timeout 60 --b
 opening a `.mdu` / dropping a folder), not by `d3d-cli`; for the CLI pass the `*_net.nc` /
 `*_map.nc` and overlays/workspace directly.
 
-ASCII XYZ point/bathymetry files (`*.xyz`) are handled by `d3d-core/src/xyz.rs`: parse
-`x y z` lines (whitespace/comma/semicolon, comments/header skipped, malformed lines counted),
-auto-bin into a sparse regular grid mesh (`DEFAULT_XYZ_MAX_CELLS = 300_000`, scaled down for
-small point sets; mean z per occupied cell, node z averaged from adjacent cells, compact grid
-corners + undirected edge dedup; CRS EPSG:4326 when bounds fit lon/lat else Unknown; static
-`time_axis: None`). GUI `pump_load_queue` branches to `read_xyz_mesh` (info/map_summary None)
-and `enqueue_path`/workspace load accept `.xyz`; CLI `read_mesh_path`/`is_xyz_path` route
-stats/validate/query/render/workspace/batch; `inspect`/`probe`/`times` have XYZ branches
-(`container:"XYZ"` + `xyz` bin stats); `animate` exits 3. On the user's
-`12_BoB_bathy_merged.xyz` (3.79M points) it bins to ~248k faces / 250k nodes / 578x472 grid
-and loads/screenshot in a few seconds.
+ASCII XYZ point clouds (`*.xyz`) are handled by `d3d-core/src/xyz.rs`: parse `x y z` lines
+(whitespace/comma/semicolon, comments/header skipped, malformed lines counted) into raw
+`Vec<[f64; 3]>` points + stats (`XyzStats`: points, skipped_lines, bbox, min/max/mean z, CRS
+EPSG:4326 when bounds fit lon/lat else Unknown; static `time_axis: None`). No binning or
+synthetic mesh. Rendering uses the GPU instanced point-sprite pipeline in
+`crates/d3d-render/src/renderer.rs` (`PointCloudGpuResource` + `POINT_WGSL` +
+`SceneLayerDraw::Points`), colored by z through the shared scalar LUT/range/stretch pipeline
+with `StyleSpec.point_size` (px). GUI `pump_load_queue` branches to `read_xyz_points`
+(projected to Web Mercator for display), `SourceData::Points` + `LayerKind::Points` +
+`CanvasHost::insert_points`, default layer via `add_default_points_layer_with_range`;
+clicking a point uses CPU nearest-point hit test (`point_hit_in_layers`/`point_hit_at`),
+shows a callout + Inspector/log/toast value readout and a selected-point ring
+(`SelectedPoint`, `paint_selected_point_marker`), Escape clears it. CLI `is_xyz_path`
+branches handle inspect/probe/times/stats/validate/query/render/workspace/batch;
+`inspect` reports `container:"XYZ"`, `geometry:"points"`, `counts:{points}` and
+`xyz{points,skipped_lines,min_z,max_z,mean_z}`; `query` returns nearest raw point;
+`render` colors raw points via `render_xyz_points`; workspace `.xyz` sources auto-detect
+kind `points`; `animate` exits 3. On the user's `12_BoB_bathy_merged.xyz` (3.79M points) the
+CLI reads in ~1.5s, uploads ~45 MB point buffer, and CPU-renders a z-colored PNG.
+In the GUI, clicking a point shows its index/z/coordinates and colors come from the z
+colormap (bathymetry default with smart p2–p98 range).
 
 Boundary / polyline layers (`.pli`, `.ldb`, `.geojson` → `LayerKind::Polyline`) get distinct
 default colors from `d3d_core::color::POLYLINE_PALETTE` (12 colors, amber first) and are

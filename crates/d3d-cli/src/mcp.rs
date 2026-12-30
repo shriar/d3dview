@@ -56,10 +56,10 @@ pub const PROMPT_NAMES: &[&str] = &[
 ];
 
 const INSTRUCTIONS: &str = "\
-d3dview MCP server for headless Delft3D / D-Flow FM UGRID NetCDF grids (*_net.nc), time-varying maps (*_map.nc), station histories (*_his.nc) and .d3dv.json workspaces.
+d3dview MCP server for headless Delft3D / D-Flow FM UGRID NetCDF grids (*_net.nc), time-varying maps (*_map.nc), station histories (*_his.nc), ASCII XYZ point clouds (*.xyz, raw scatter points colored by z) and .d3dv.json workspaces.
 - Use these tools instead of guessing d3d-cli flags; they return the CLI's JSON contract (schema_version, ok, error{code,kind,message} on failure). Tool failures set isError:true and include the CLI error JSON.
-- Start with `inspect` (grid/map metadata, counts, CRS, bbox, time axis), `times` (map/his time axis and time-varying variables), or `stations` (station-history metadata), then `stats`, `validate`, `query`, `series`, `render`, `animate`, `workspace` or `batch`.
-- Face/node ids and time/station indices are 0-based. Time selectors accept a 0-based index or ISO-8601 UTC timestamp; `time_range` is inclusive (`a:b`, empty side = first/last; ISO timestamps with `:` work).
+- Start with `inspect` (grid/map/point metadata, counts, CRS, bbox, time axis), `times` (map/his time axis and time-varying variables), or `stations` (station-history metadata), then `stats`, `validate`, `query`, `series`, `render`, `animate`, `workspace` or `batch`.
+- Face/node ids and time/station indices are 0-based. Time selectors accept a 0-based index or ISO-8601 UTC timestamp; `time_range` is inclusive (`a:b`, empty side = first/last; ISO timestamps with `:` work). `.xyz` files are raw points (no mesh/grid); clicking a point in the GUI shows its value.
 - Inputs are read-only. `render` and `animate` write output files and embed the rendered PNG image in the `render` result when small enough; if `out` is omitted `render` writes a temporary PNG and reports its path.
 - Rendering needs a GPU adapter; on headless/CI machines pass backend \"cpu\" (requires a Cpu software adapter such as llvmpipe/lavapipe, otherwise the call fails rather than silently using a GPU).
 - Read resources `d3dview://docs/skill` (concise recipes) and `d3dview://docs/cli` (full CLI reference), or call `describe` for live flags/exit codes. Prompt workflows: inspect_grid, extract_series, render_preview, animate_map.
@@ -581,10 +581,10 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "inspect",
-            "Inspect a UGRID NetCDF grid/map (or any NetCDF): container, counts (nodes/faces/edges), CRS, bbox, fill values, time axis, data variables. Start with this on a new file. CPU-only, read-only.",
+            "Inspect a UGRID NetCDF grid/map, any NetCDF, or an ASCII XYZ point cloud: container, counts, CRS, bbox, fill values, time axis, data variables (XYZ reports raw point count and z stats). Start with this on a new file. CPU-only, read-only.",
             schema(
                 json!({
-                    "file": {"type": "string", "description": "Path to the NetCDF file (*_net.nc, *_map.nc, *_his.nc, ...)"},
+                    "file": {"type": "string", "description": "Path to the NetCDF file (*_net.nc, *_map.nc, *_his.nc, ...) or ASCII XYZ point file (*.xyz)"},
                     "all_vars": {"type": "boolean", "description": "Include Aux/Index/GridMapping variables (default false)"}
                 }),
                 &["file"],
@@ -641,11 +641,11 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "stats",
-            "Compute count/missing/min/p5/mean/median/p90/p95/max for grid z (node depth), geodesic WGS84 face area, edge_length, or a 1-D numeric NetCDF variable. CPU-only.",
+            "Compute count/missing/min/p5/mean/median/p90/p95/max for grid z (node depth), geodesic WGS84 face area, edge_length, a 1-D numeric NetCDF variable, or point-cloud x/y/z. CPU-only.",
             schema(
                 json!({
-                    "file": {"type": "string", "description": "Path to a UGRID grid/map NetCDF file"},
-                    "var": {"type": "string", "description": "z (default), area (or face_area), edge_length, or a numeric variable name"}
+                    "file": {"type": "string", "description": "Path to a UGRID grid/map NetCDF file or ASCII XYZ point file (*.xyz)"},
+                    "var": {"type": "string", "description": "z (default), x/y for XYZ, area (or face_area), edge_length, or a numeric variable name"}
                 }),
                 &["file"],
             ),
@@ -665,10 +665,10 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "query",
-            "CPU spatial query on a UGRID grid: point lon/lat to containing face + nearest node, lookup face/node by 0-based id, or many points. Provide exactly one of (lon+lat), face, node, or points.",
+            "CPU spatial query on a UGRID grid or XYZ point cloud: point lon/lat to containing face + nearest node (nearest raw point for XYZ), lookup face/node by 0-based id (mesh only), or many points. Provide exactly one of (lon+lat), face, node, or points.",
             schema(
                 json!({
-                    "file": {"type": "string", "description": "Path to a UGRID grid/map NetCDF file"},
+                    "file": {"type": "string", "description": "Path to a UGRID grid/map NetCDF file or ASCII XYZ point file (*.xyz)"},
                     "lon": {"type": "number", "description": "Longitude/CRS x coordinate (with lat)"},
                     "lat": {"type": "number", "description": "Latitude/CRS y coordinate (with lon)"},
                     "face": {"type": "integer", "minimum": 0, "description": "0-based face id to look up"},
@@ -681,10 +681,10 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "render",
-            "Render a deterministic PNG from a static grid, map time slice, or .d3dv.json workspace using the same renderer as the d3dview GUI. Returns the CLI render JSON (out, png_bytes, pixel_hash, style/scalar/time metadata) plus the PNG image content when possible. `out` is optional (a temp path is used and reported). Headless/CI: pass backend \"cpu\". Inputs are read-only.",
+            "Render a deterministic PNG from a static grid, map time slice, ASCII XYZ point cloud (raw points colored by z), or .d3dv.json workspace using the same renderer as the d3dview GUI. Returns the CLI render JSON (out, png_bytes, pixel_hash, style/scalar/time metadata) plus the PNG image content when possible. `out` is optional (a temp path is used and reported). Headless/CI: pass backend \"cpu\". Inputs are read-only.",
             schema(
                 json!({
-                    "input": {"type": "string", "description": "Path to a grid/map NetCDF file or .d3dv.json workspace"},
+                    "input": {"type": "string", "description": "Path to a grid/map NetCDF file, ASCII XYZ point file (*.xyz), or .d3dv.json workspace"},
                     "out": {"type": "string", "description": "Output PNG path; if omitted a temp PNG path under <tmp>/d3dview-mcp is generated and reported"},
                     "width": {"type": "integer", "minimum": 1, "maximum": 16384, "description": "Width in pixels (default 1280)"},
                     "height": {"type": "integer", "minimum": 1, "maximum": 16384, "description": "Height in pixels (default 800)"},
@@ -720,7 +720,7 @@ fn tool_definitions() -> Vec<Value> {
             schema(
                 json!({
                     "out": {"type": "string", "description": "Output PNG path; if omitted a temp path under <tmp>/d3dview-mcp is generated and reported"},
-                    "inputs": {"type": "array", "items": {"type": "string"}, "description": "Files/folders to open in d3dview: grids (*_net.nc), maps (*_map.nc), histories (*_his.nc), overlays (.pli/.ldb/.geojson), .mdu/model folders, workspaces (.d3dv.json). Omit to capture the welcome screen."},
+                    "inputs": {"type": "array", "items": {"type": "string"}, "description": "Files/folders to open in d3dview: grids (*_net.nc), maps (*_map.nc), histories (*_his.nc), ASCII XYZ point clouds (*.xyz), overlays (.pli/.ldb/.geojson), .mdu/model folders, workspaces (.d3dv.json). Omit to capture the welcome screen."},
                     "width": {"type": "integer", "minimum": 320, "maximum": 16384, "description": "Window inner width in logical pixels (default 1280; values below the 720 minimum may be clamped by the window manager)"},
                     "height": {"type": "integer", "minimum": 240, "maximum": 16384, "description": "Window inner height in logical pixels (default 800; values below the 480 minimum may be clamped)"},
                     "delay": {"type": "number", "minimum": 0, "description": "Settle delay in seconds after load/render is ready before capture (default 0.75)"},
@@ -772,7 +772,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "workspace",
-            "Create or edit a .d3dv.json workspace shared with the d3dview GUI, or list/validate/inspect it. Actions: create (force?), add_layer (id, source; optional name/kind/scalar/color/hidden), set_style (id; optional style fields including `color` hex `#RRGGBB` for boundary/polyline layers), remove_layer (id), list, validate, inspect. New polyline layers get distinct default palette colors. `workspace` is the workspace file path.",
+            "Create or edit a .d3dv.json workspace shared with the d3dview GUI, or list/validate/inspect it. Actions: create (force?), add_layer (id, source; optional name/kind/scalar/color/hidden; .xyz sources default to kind points with scalar z), set_style (id; optional style fields including `color` hex `#RRGGBB` for boundary/polyline layers and `point_size` for points), remove_layer (id), list, validate, inspect. New polyline layers get distinct default palette colors. `workspace` is the workspace file path.",
             schema(
                 json!({
                     "action": {"type": "string", "enum": ["create", "add_layer", "set_style", "remove_layer", "list", "validate", "inspect"], "description": "Workspace operation"},
@@ -780,8 +780,8 @@ fn tool_definitions() -> Vec<Value> {
                     "force": {"type": "boolean", "description": "create: overwrite an existing workspace"},
                     "id": {"type": "string", "description": "Layer id (add_layer/set_style/remove_layer)"},
                     "name": {"type": "string", "description": "Layer display name (add_layer; defaults to id)"},
-                    "source": {"type": "string", "description": "Layer source path (add_layer): NetCDF grid/map/history, .pli/.ldb/.geojson"},
-                    "kind": {"type": "string", "enum": ["mesh_fill", "mesh_edges", "mesh_nodes", "polyline", "pli", "stations", "station"], "description": "Layer kind (add_layer; default mesh_fill)"},
+                    "source": {"type": "string", "description": "Layer source path (add_layer): NetCDF grid/map/history, .xyz point cloud, .pli/.ldb/.geojson"},
+                    "kind": {"type": "string", "enum": ["mesh_fill", "mesh_edges", "mesh_nodes", "polyline", "pli", "stations", "station", "points", "point", "point_cloud"], "description": "Layer kind (add_layer; default mesh_fill, auto-detected as points for .xyz sources)"},
                     "scalar": {"type": "string", "description": "Scalar variable/name (add_layer/set_style): z, area, edge_length or map variable"},
                     "color": {"type": "string", "description": "add_layer/set_style: hex color `#RRGGBB` for boundary/polyline layers (or `none` to clear/default)"},
                     "hidden": {"type": "boolean", "description": "add_layer: add layer hidden"},

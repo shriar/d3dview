@@ -32,8 +32,8 @@ use d3d_core::ugrid::{inspect_dataset, read_node_bbox, read_ugrid, read_variable
 use d3d_core::{CancelToken, ReadOptions};
 use d3d_render::{
     AdapterOptions, Camera2D, Colormap, DEFAULT_TARGET_FACES, GpuContext, LayerDrawOptions,
-    QualityGovernor, ScalarRenderOptions, SceneRenderer, TileAabb, build_tiles, describe_adapters,
-    write_png,
+    QualityGovernor, ScalarRenderOptions, SceneLayerDraw, SceneRenderer, TileAabb, build_tiles,
+    describe_adapters, write_png,
 };
 use serde_json::{Value, json};
 
@@ -462,22 +462,31 @@ fn is_xyz_path(path: &Path) -> bool {
 
 fn read_mesh_path(cli: &Cli, path: &Path) -> Result<Mesh, D3dError> {
     if is_xyz_path(path) {
-        d3d_core::xyz::read_xyz_mesh(path)
-    } else {
-        read_ugrid(path, &read_opts(cli))
+        return Err(D3dError::UnsupportedFormat(
+            "XYZ files are raw point clouds (no UGRID mesh); use inspect/stats/query/render".into(),
+        ));
     }
+    read_ugrid(path, &read_opts(cli))
 }
 
 fn xyz_inspect_json(file: &Path, no_timing: bool) -> Result<Value, D3dError> {
     let t0 = Instant::now();
-    let xyz = d3d_core::xyz::read_xyz_with_stats(file, d3d_core::xyz::DEFAULT_XYZ_MAX_CELLS)?;
-    let m = &xyz.mesh;
-    let s = &xyz.stats;
+    let cloud = d3d_core::xyz::read_xyz_points(file)?;
+    let s = &cloud.stats;
+    let units_x = if s.crs.is_geographic() {
+        "degrees_east"
+    } else {
+        ""
+    };
+    let units_y = if s.crs.is_geographic() {
+        "degrees_north"
+    } else {
+        ""
+    };
     let vars = json!([
-        {"name": "mesh2d_node_x", "dtype": "Float(F64)", "dimensions": ["mesh2d_nNodes"], "classification": "data", "attributes": {"units": "degrees_east"}},
-        {"name": "mesh2d_node_y", "dtype": "Float(F64)", "dimensions": ["mesh2d_nNodes"], "classification": "data", "attributes": {"units": "degrees_north"}},
-        {"name": "mesh2d_node_z", "dtype": "Float(F64)", "dimensions": ["mesh2d_nNodes"], "classification": "data", "attributes": {"units": "m"}},
-        {"name": "mesh2d_face_nodes", "dtype": "Int(I32)", "dimensions": ["mesh2d_nFaces", "four"], "classification": "data", "attributes": {"cf_role": "face_node_connectivity"}}
+        {"name": "x", "dtype": "Float(F64)", "dimensions": ["points"], "classification": "data", "attributes": {"units": units_x}},
+        {"name": "y", "dtype": "Float(F64)", "dimensions": ["points"], "classification": "data", "attributes": {"units": units_y}},
+        {"name": "z", "dtype": "Float(F64)", "dimensions": ["points"], "classification": "data", "attributes": {"units": "m"}}
     ]);
     let mut out = json!({
         "schema_version": SCHEMA_VERSION,
@@ -485,29 +494,20 @@ fn xyz_inspect_json(file: &Path, no_timing: bool) -> Result<Value, D3dError> {
         "command": "inspect",
         "file": file.display().to_string(),
         "container": "XYZ",
-        "counts": {"nodes": m.node_count(), "faces": m.face_count(), "edges": m.edge_count()},
+        "geometry": "points",
+        "counts": {"points": s.points},
         "crs": s.crs,
-        "bbox": {"min_x": m.bbox.min_x, "max_x": m.bbox.max_x, "min_y": m.bbox.min_y, "max_y": m.bbox.max_y},
+        "bbox": {"min_x": s.min_x, "max_x": s.max_x, "min_y": s.min_y, "max_y": s.max_y},
         "bbox_order": ["min_x", "max_x", "min_y", "max_y"],
         "fill_values": {},
         "time_axis": null,
-        "mesh_variable": "mesh2d",
-        "node_x_variable": "mesh2d_node_x",
-        "node_y_variable": "mesh2d_node_y",
-        "face_nodes_variable": "mesh2d_face_nodes",
-        "edge_nodes_variable": "mesh2d_edge_nodes",
-        "node_z_variable": "mesh2d_node_z",
-        "data_variables": ["mesh2d_node_x", "mesh2d_node_y", "mesh2d_node_z"],
-        "hidden_variables": {"aux": 0, "index": 1, "grid_mapping": 0},
+        "mesh_variable": null,
+        "data_variables": ["x", "y", "z"],
+        "hidden_variables": {"aux": 0, "index": 0, "grid_mapping": 0},
         "variables": vars,
         "xyz": {
             "points": s.points,
             "skipped_lines": s.skipped_lines,
-            "occupied_cells": s.occupied_cells,
-            "grid_cols": s.grid_cols,
-            "grid_rows": s.grid_rows,
-            "cell_size_x": s.cell_size_x,
-            "cell_size_y": s.cell_size_y,
             "min_z": s.min_z,
             "max_z": s.max_z,
             "mean_z": s.mean_z
@@ -521,8 +521,18 @@ fn xyz_inspect_json(file: &Path, no_timing: bool) -> Result<Value, D3dError> {
 
 fn cmd_probe(_cli: &Cli, file: &Path, all_vars: bool) -> Result<Value, D3dError> {
     if is_xyz_path(file) {
-        let xyz = d3d_core::xyz::read_xyz_with_stats(file, d3d_core::xyz::DEFAULT_XYZ_MAX_CELLS)?;
-        let s = &xyz.stats;
+        let cloud = d3d_core::xyz::read_xyz_points(file)?;
+        let s = &cloud.stats;
+        let units_x = if s.crs.is_geographic() {
+            "degrees_east"
+        } else {
+            ""
+        };
+        let units_y = if s.crs.is_geographic() {
+            "degrees_north"
+        } else {
+            ""
+        };
         return Ok(json!({
             "schema_version": SCHEMA_VERSION,
             "ok": true,
@@ -530,23 +540,18 @@ fn cmd_probe(_cli: &Cli, file: &Path, all_vars: bool) -> Result<Value, D3dError>
             "metadata": {
                 "path": file.display().to_string(),
                 "container": "XYZ",
+                "geometry": "points",
                 "dimensions": [
-                    {"name": "points", "len": s.points},
-                    {"name": "cells", "len": s.occupied_cells}
+                    {"name": "points", "len": s.points}
                 ],
                 "variables": [
-                    {"name": "x", "dtype": "Float(F64)", "dimensions": ["points"], "attributes": {}},
-                    {"name": "y", "dtype": "Float(F64)", "dimensions": ["points"], "attributes": {}},
-                    {"name": "z", "dtype": "Float(F64)", "dimensions": ["points"], "attributes": {}}
+                    {"name": "x", "dtype": "Float(F64)", "dimensions": ["points"], "attributes": {"units": units_x}},
+                    {"name": "y", "dtype": "Float(F64)", "dimensions": ["points"], "attributes": {"units": units_y}},
+                    {"name": "z", "dtype": "Float(F64)", "dimensions": ["points"], "attributes": {"units": "m"}}
                 ],
                 "attributes": {
                     "points": s.points,
                     "skipped_lines": s.skipped_lines,
-                    "occupied_cells": s.occupied_cells,
-                    "grid_cols": s.grid_cols,
-                    "grid_rows": s.grid_rows,
-                    "cell_size_x": s.cell_size_x,
-                    "cell_size_y": s.cell_size_y,
                     "min_x": s.min_x, "max_x": s.max_x,
                     "min_y": s.min_y, "max_y": s.max_y,
                     "min_z": s.min_z, "max_z": s.max_z, "mean_z": s.mean_z,
@@ -775,9 +780,48 @@ fn stats_from_mesh(cli: &Cli, mesh: &Mesh, file: &Path, var: &str) -> Result<Val
     }
 }
 
+fn stats_from_xyz(
+    cli: &Cli,
+    cloud: &d3d_core::xyz::XyzPointCloud,
+    file: &Path,
+    var: &str,
+) -> Result<Value, D3dError> {
+    let (label, col) = match var {
+        "z" => ("z", 2usize),
+        "x" => ("x", 0usize),
+        "y" => ("y", 1usize),
+        other => {
+            return Err(D3dError::UnsupportedFormat(format!(
+                "XYZ point cloud has no mesh/derived variable `{other}` (use x|y|z)"
+            )));
+        }
+    };
+    let mut finite = Vec::with_capacity(cloud.points.len());
+    let mut missing = 0usize;
+    for p in &cloud.points {
+        let v = p[col];
+        if v.is_finite() {
+            finite.push(v);
+        } else {
+            missing += 1;
+        }
+    }
+    Ok(stats_json(
+        file, label, "point", &finite, missing, cli, None,
+    ))
+}
+
 fn cmd_stats(cli: &Cli, file: &Path, var: &str) -> Result<Value, D3dError> {
     // area/edge_length need mesh anyway; reading the mesh once is simplest and uniform.
     let t0 = Instant::now();
+    if is_xyz_path(file) {
+        let cloud = d3d_core::xyz::read_xyz_points(file)?;
+        let mut out = stats_from_xyz(cli, &cloud, file, var)?;
+        if !cli.no_timing {
+            out["timing"] = json!({ "load_ms": t0.elapsed().as_secs_f64() * 1000.0 });
+        }
+        return Ok(out);
+    }
     let mesh = read_mesh_path(cli, file)?;
     let mut out = stats_from_mesh(cli, &mesh, file, var)?;
     if !cli.no_timing {
@@ -886,9 +930,42 @@ fn validate_report(mesh: &Mesh, file: &Path) -> Value {
     })
 }
 
+fn validate_xyz_report(cloud: &d3d_core::xyz::XyzPointCloud, file: &Path) -> Value {
+    let s = &cloud.stats;
+    let mut issues: Vec<Value> = Vec::new();
+    if matches!(s.crs, d3d_core::Crs::Unknown) {
+        issues.push(json!({
+            "kind": "unknown_crs",
+            "severity": "warning",
+            "count": 1,
+            "message": "CRS could not be determined (coordinates outside lon/lat range)"
+        }));
+    }
+    json!({
+        "file": file.display().to_string(),
+        "container": "XYZ",
+        "geometry": "points",
+        "valid": issues.is_empty(),
+        "counts": { "points": s.points },
+        "issues": issues,
+        "summary": {
+            "points": s.points,
+            "skipped_lines": s.skipped_lines,
+            "crs": s.crs,
+            "min_z": s.min_z,
+            "max_z": s.max_z,
+        }
+    })
+}
+
 fn cmd_validate(cli: &Cli, file: &Path, strict: bool) -> Result<Outcome, D3dError> {
-    let mesh = read_mesh_path(cli, file)?;
-    let report = validate_report(&mesh, file);
+    let report = if is_xyz_path(file) {
+        let cloud = d3d_core::xyz::read_xyz_points(file)?;
+        validate_xyz_report(&cloud, file)
+    } else {
+        let mesh = read_mesh_path(cli, file)?;
+        validate_report(&mesh, file)
+    };
     let valid = report["valid"].as_bool().unwrap_or(false);
     if strict && !valid {
         let value = json!({
@@ -1068,6 +1145,80 @@ fn execute_query(
     }
 }
 
+fn xyz_nearest(points: &[[f64; 3]], x: f64, y: f64) -> Option<(usize, f64)> {
+    let mut best: Option<(usize, f64)> = None;
+    for (i, p) in points.iter().enumerate() {
+        if !p[0].is_finite() || !p[1].is_finite() {
+            continue;
+        }
+        let d2 = (p[0] - x).powi(2) + (p[1] - y).powi(2);
+        if best.is_none_or(|(_, bd)| d2 < bd) {
+            best = Some((i, d2));
+        }
+    }
+    best.map(|(i, d2)| (i, d2.sqrt()))
+}
+
+fn xyz_point_result(points: &[[f64; 3]], x: f64, y: f64) -> Value {
+    let nearest = xyz_nearest(points, x, y).and_then(|(i, d)| {
+        let p = points.get(i)?;
+        Some(json!({
+            "index": i,
+            "x": p[0],
+            "y": p[1],
+            "z": p[2],
+            "distance": d,
+        }))
+    });
+    json!({
+        "x": x,
+        "y": y,
+        "hit": nearest.is_some(),
+        "nearest_point": nearest,
+    })
+}
+
+fn execute_xyz_query(
+    cloud: &d3d_core::xyz::XyzPointCloud,
+    lon: Option<f64>,
+    lat: Option<f64>,
+    face: Option<usize>,
+    node: Option<usize>,
+    points: Option<&str>,
+) -> Result<Value, D3dError> {
+    if face.is_some() || node.is_some() {
+        return Err(D3dError::UnsupportedFormat(
+            "XYZ point cloud has no faces/nodes; query with --lon/--lat or --points".into(),
+        ));
+    }
+    let pts = &cloud.points;
+    if let Some(pts_arg) = points {
+        let queries = parse_points(pts_arg)?;
+        let results: Vec<Value> = queries
+            .iter()
+            .map(|&(x, y)| {
+                let mut v = xyz_point_result(pts, x, y);
+                v["input"] = json!([x, y]);
+                v
+            })
+            .collect();
+        return Ok(json!({
+            "mode": "points",
+            "count": results.len(),
+            "results": results,
+        }));
+    }
+    match (lon, lat) {
+        (Some(x), Some(y)) => Ok(json!({
+            "mode": "point",
+            "result": xyz_point_result(pts, x, y),
+        })),
+        _ => Err(D3dError::BadArgs(
+            "query needs exactly one of: --lon X --lat Y | --points ... (XYZ point cloud)".into(),
+        )),
+    }
+}
+
 fn cmd_query(
     cli: &Cli,
     file: &Path,
@@ -1077,6 +1228,24 @@ fn cmd_query(
     node: Option<usize>,
     points: Option<&str>,
 ) -> Result<Value, D3dError> {
+    if is_xyz_path(file) {
+        let cloud = d3d_core::xyz::read_xyz_points(file)?;
+        let body = execute_xyz_query(&cloud, lon, lat, face, node, points)?;
+        let mut out = json!({
+            "schema_version": SCHEMA_VERSION,
+            "ok": true,
+            "command": "query",
+            "file": file.display().to_string(),
+            "container": "XYZ",
+            "crs": cloud.stats.crs,
+        });
+        if let Value::Object(m) = body {
+            for (k, v) in m {
+                out[k] = v;
+            }
+        }
+        return Ok(out);
+    }
     let mesh = read_mesh_path(cli, file)?;
     let index = MeshQueryIndex::build(&mesh);
     let body = execute_query(&mesh, &index, lon, lat, face, node, points)?;
@@ -1149,8 +1318,9 @@ fn parse_kind(s: &str) -> Result<LayerKind, D3dError> {
         "mesh_nodes" | "meshnodes" => Ok(LayerKind::MeshNodes),
         "polyline" | "pli" => Ok(LayerKind::Polyline),
         "stations" | "station" => Ok(LayerKind::Stations),
+        "points" | "point" | "point_cloud" | "scatter" => Ok(LayerKind::Points),
         other => Err(D3dError::BadArgs(format!(
-            "unknown layer kind `{other}` (mesh_fill|mesh_edges|mesh_nodes|polyline|stations)"
+            "unknown layer kind `{other}` (mesh_fill|mesh_edges|mesh_nodes|polyline|stations|points)"
         ))),
     }
 }
@@ -1211,17 +1381,35 @@ fn cmd_workspace(_cli: &Cli, cmd: &WorkspaceCmd) -> Result<Value, D3dError> {
                     "layer id `{id}` already exists"
                 )));
             }
-            let kind = parse_kind(kind)?;
+            let source_is_xyz = Path::new(source)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("xyz"));
+            let kind = if source_is_xyz && kind == "mesh_fill" {
+                LayerKind::Points
+            } else {
+                parse_kind(kind)?
+            };
             let mut style = d3d_core::types::StyleSpec {
                 opacity: 1.0,
                 ..Default::default()
             };
+            if kind == LayerKind::Points {
+                style.point_size = 2.5;
+                if style.colormap.is_empty() {
+                    style.colormap = "bathymetry".into();
+                }
+            }
             if let Some(raw) = color {
                 style.color = parse_color_flag(raw)?;
             }
             if kind == LayerKind::Polyline && style.color.is_none() {
                 style.color = Some(d3d_core::color::next_polyline_color(&ws));
             }
+            let scalar = if kind == LayerKind::Points && scalar.is_none() {
+                Some("z".into())
+            } else {
+                scalar.clone()
+            };
             let layer = LayerSpec {
                 id: id.clone(),
                 name: if name.is_empty() {
@@ -1233,7 +1421,7 @@ fn cmd_workspace(_cli: &Cli, cmd: &WorkspaceCmd) -> Result<Value, D3dError> {
                 kind,
                 visible: !hidden,
                 style,
-                scalar: scalar.clone(),
+                scalar,
                 time_axis: None,
             };
             let value = serde_json::to_value(&layer).map_err(|e| D3dError::Other(e.to_string()))?;
@@ -1560,36 +1748,65 @@ fn cmd_batch(cli: &Cli, script: &str) -> Result<Value, D3dError> {
             }
             "stats" => {
                 let var = op.get("var").and_then(|v| v.as_str()).unwrap_or("z");
-                let mesh = cache.mesh(&file, cli)?;
-                let mut v = stats_from_mesh(cli, &mesh, &file, var)?;
+                let mut v = if is_xyz_path(&file) {
+                    let cloud = d3d_core::xyz::read_xyz_points(&file)?;
+                    stats_from_xyz(cli, &cloud, &file, var)?
+                } else {
+                    let mesh = cache.mesh(&file, cli)?;
+                    stats_from_mesh(cli, &mesh, &file, var)?
+                };
                 v["op"] = json!("stats");
                 v
             }
             "validate" => {
-                let mesh = cache.mesh(&file, cli)?;
-                let mut report = validate_report(&mesh, &file);
+                let mut report = if is_xyz_path(&file) {
+                    let cloud = d3d_core::xyz::read_xyz_points(&file)?;
+                    validate_xyz_report(&cloud, &file)
+                } else {
+                    let mesh = cache.mesh(&file, cli)?;
+                    validate_report(&mesh, &file)
+                };
                 report["op"] = json!("validate");
                 report["ok"] = json!(true);
                 report
             }
             "query" => {
-                let (mesh, index) = cache.index(&file, cli)?;
-                let body = execute_query(
-                    &mesh,
-                    &index,
-                    op.get("lon").and_then(|v| v.as_f64()),
-                    op.get("lat").and_then(|v| v.as_f64()),
-                    op.get("face").and_then(|v| v.as_u64()).map(|v| v as usize),
-                    op.get("node").and_then(|v| v.as_u64()).map(|v| v as usize),
-                    op.get("points").and_then(|v| v.as_str()),
-                )?;
-                let mut v = json!({ "op": "query", "ok": true, "file": file.display().to_string(), "crs": mesh.crs });
-                if let Value::Object(m) = body {
-                    for (k, val) in m {
-                        v[k] = val;
+                if is_xyz_path(&file) {
+                    let cloud = d3d_core::xyz::read_xyz_points(&file)?;
+                    let body = execute_xyz_query(
+                        &cloud,
+                        op.get("lon").and_then(|v| v.as_f64()),
+                        op.get("lat").and_then(|v| v.as_f64()),
+                        op.get("face").and_then(|v| v.as_u64()).map(|v| v as usize),
+                        op.get("node").and_then(|v| v.as_u64()).map(|v| v as usize),
+                        op.get("points").and_then(|v| v.as_str()),
+                    )?;
+                    let mut v = json!({ "op": "query", "ok": true, "file": file.display().to_string(), "container": "XYZ", "crs": cloud.stats.crs });
+                    if let Value::Object(m) = body {
+                        for (k, val) in m {
+                            v[k] = val;
+                        }
                     }
+                    v
+                } else {
+                    let (mesh, index) = cache.index(&file, cli)?;
+                    let body = execute_query(
+                        &mesh,
+                        &index,
+                        op.get("lon").and_then(|v| v.as_f64()),
+                        op.get("lat").and_then(|v| v.as_f64()),
+                        op.get("face").and_then(|v| v.as_u64()).map(|v| v as usize),
+                        op.get("node").and_then(|v| v.as_u64()).map(|v| v as usize),
+                        op.get("points").and_then(|v| v.as_str()),
+                    )?;
+                    let mut v = json!({ "op": "query", "ok": true, "file": file.display().to_string(), "crs": mesh.crs });
+                    if let Value::Object(m) = body {
+                        for (k, val) in m {
+                            v[k] = val;
+                        }
+                    }
+                    v
                 }
-                v
             }
             "render" => {
                 let spec = render_spec_from_json(op)?;
@@ -1800,6 +2017,36 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
         .input
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    if !is_workspace && is_xyz_path(&spec.input) {
+        return render_xyz_points(cli, spec, None, None, &spec.input);
+    }
+    if is_workspace {
+        let ws = workspace_read(&spec.input)?;
+        let wanted: Option<Vec<String>> = spec
+            .layers
+            .as_ref()
+            .map(|s| s.split(',').map(|v| v.trim().to_string()).collect());
+        let candidate = ws.layers.iter().rev().find(|l| {
+            l.visible
+                && !l.source.is_empty()
+                && matches!(
+                    l.kind,
+                    LayerKind::MeshFill
+                        | LayerKind::MeshEdges
+                        | LayerKind::MeshNodes
+                        | LayerKind::Points
+                )
+                && wanted
+                    .as_ref()
+                    .is_none_or(|ids| ids.iter().any(|id| id == &l.id))
+        });
+        if let Some(layer) = candidate
+            && layer.kind == LayerKind::Points
+        {
+            let src = resolve_workspace_source(&spec.input, &layer.source);
+            return render_xyz_points(cli, spec, Some(layer), Some(&ws), &src);
+        }
+    }
     let (mesh, layer, base_src): (Mesh, Option<LayerSpec>, PathBuf) = if is_workspace {
         let ws = workspace_read(&spec.input)?;
         let wanted: Option<Vec<String>> = spec
@@ -2329,6 +2576,300 @@ fn render_spec_execute(cli: &Cli, spec: &RenderSpec) -> Result<Value, D3dError> 
     Ok(out)
 }
 
+fn render_xyz_points(
+    cli: &Cli,
+    spec: &RenderSpec,
+    layer: Option<&LayerSpec>,
+    ws: Option<&Workspace>,
+    src: &Path,
+) -> Result<Value, D3dError> {
+    let t0 = Instant::now();
+    if spec.time.is_some() {
+        return Err(D3dError::UnsupportedFormat(
+            "time slicing (`--time`) requires a *_map.nc file with a CF time axis".into(),
+        ));
+    }
+    if let Some(var) = &spec.var
+        && !matches!(var.as_str(), "z" | "node_z" | "bathymetry" | "")
+    {
+        return Err(D3dError::UnsupportedFormat(format!(
+            "XYZ point cloud has only scalar `z` (got `--var {var}`)"
+        )));
+    }
+    let quality_mode = parse_quality(spec.quality.as_deref().unwrap_or("auto"))?;
+    let cloud = d3d_core::xyz::read_xyz_points(src)?;
+    let is_geo = cloud.stats.crs.is_geographic();
+    let (w, h) = (spec.width.unwrap_or(1280), spec.height.unwrap_or(800));
+    if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
+        return Err(D3dError::BadArgs(format!(
+            "render dimensions must be 1..=16384 (got {w}x{h})"
+        )));
+    }
+    let ws_style = layer.map(|l| &l.style);
+    let colormap_name = spec
+        .colormap
+        .clone()
+        .or_else(|| {
+            ws_style
+                .map(|s| s.colormap.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "bathymetry".into());
+    if matches!(
+        colormap_name.to_ascii_lowercase().as_str(),
+        "flat" | "none" | "off"
+    ) {
+        return Err(D3dError::BadArgs(
+            "flat colormap is not supported for XYZ point clouds (points are colored by z)".into(),
+        ));
+    }
+    let cmap = Colormap::parse(&colormap_name).ok_or_else(|| {
+        D3dError::BadArgs(format!(
+            "unknown colormap `{colormap_name}` (bathymetry|viridis|turbo|inferno|grayscale)"
+        ))
+    })?;
+    let range = if let Some(r) = &spec.range {
+        let parts: Vec<f64> = r
+            .split(',')
+            .map(|t| t.trim().parse::<f64>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| D3dError::BadArgs("--range needs two numbers min,max".into()))?;
+        if parts.len() != 2 {
+            return Err(D3dError::BadArgs(
+                "--range needs two numbers min,max".into(),
+            ));
+        }
+        (Some(parts[0]), Some(parts[1]))
+    } else {
+        (
+            ws_style.and_then(|s| s.range_min),
+            ws_style.and_then(|s| s.range_max),
+        )
+    };
+    let auto_percentile = if let Some(ap) = &spec.auto_percentile {
+        let parts: Vec<f64> = ap
+            .split(',')
+            .map(|t| t.trim().parse::<f64>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| D3dError::BadArgs("--auto-percentile needs two numbers lo,hi".into()))?;
+        if parts.len() != 2 {
+            return Err(D3dError::BadArgs(
+                "--auto-percentile needs two numbers lo,hi".into(),
+            ));
+        }
+        Some((parts[0], parts[1]))
+    } else {
+        None
+    };
+    let stretch = match &spec.stretch {
+        Some(s) => parse_stretch(s)?,
+        None => ws_style.map(|s| s.stretch).unwrap_or_default(),
+    };
+    let reverse = spec.reverse || ws_style.is_some_and(|s| s.reverse);
+    let opacity = ws_style
+        .map(|s| s.opacity)
+        .filter(|v| *v > 0.0 && *v <= 1.0)
+        .unwrap_or(1.0);
+    let point_size = ws_style
+        .map(|s| s.point_size)
+        .filter(|v| *v > 0.0)
+        .unwrap_or(2.5)
+        .clamp(1.0, 16.0);
+    let zvals: Vec<f32> = cloud.points.iter().map(|p| p[2] as f32).collect();
+    let scalar_opts = ScalarRenderOptions {
+        domain: ScalarLocation::Node,
+        name: "z".into(),
+        units: "m".into(),
+        values: zvals,
+        colormap: cmap,
+        reverse,
+        stretch,
+        range_min: range.0,
+        range_max: range.1,
+        auto_percentile,
+        clip: ws_style.is_none_or(|s| s.clip),
+        show_nan_swatch: ws_style.is_none_or(|s| s.show_nan_swatch),
+        nan_color: [0.33, 0.37, 0.41],
+        opacity,
+        draw_edges: false,
+        force_edges: false,
+    };
+    let style = scalar_opts.resolve_style();
+
+    let opts = adapter_opts(cli);
+    let ctx = GpuContext::new(&opts).map_err(map_render_err)?;
+    let mut renderer = SceneRenderer::new(&ctx.device);
+    let points = renderer.create_point_cloud_resource(&ctx.device, &cloud.points, is_geo);
+    let uniforms = renderer.create_layer_uniforms(&ctx.device);
+    let bounds: TileAabb = if let Some(bb) = &spec.bbox {
+        let nums: Vec<f64> = bb
+            .split(',')
+            .map(|t| t.trim().parse::<f64>())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| D3dError::BadArgs("--bbox needs 4 numbers x0,y0,x1,y1".into()))?;
+        if nums.len() != 4 {
+            return Err(D3dError::BadArgs(
+                "--bbox needs 4 numbers x0,y0,x1,y1".into(),
+            ));
+        }
+        let (a, b) = if is_geo {
+            let a = d3d_core::geo::web_mercator_xy(nums[0], nums[1]);
+            let b = d3d_core::geo::web_mercator_xy(nums[2], nums[3]);
+            (a, b)
+        } else {
+            ([nums[0], nums[1]], [nums[2], nums[3]])
+        };
+        TileAabb {
+            min_x: a[0].min(b[0]),
+            max_x: a[0].max(b[0]),
+            min_y: a[1].min(b[1]),
+            max_y: a[1].max(b[1]),
+        }
+    } else {
+        points.bounds
+    };
+    let camera = Camera2D::fit_bounds(bounds, w as f64, h as f64, 0.04);
+    let decision = QualityGovernor::default().decide(quality_mode);
+    let mut overlays = OverlayConfig {
+        colorbar: spec.colorbar,
+        scale_bar: spec.scale_bar,
+        graticule: spec.graticule,
+        title: None,
+        timestamp: None,
+        nan_swatch: style.show_nan_swatch,
+    };
+    if let Some(ws) = ws {
+        overlays.colorbar |= ws.overlays.colorbar;
+        overlays.scale_bar |= ws.overlays.scale_bar;
+        overlays.graticule |= ws.overlays.graticule;
+        if let Some(t) = &ws.overlays.title {
+            overlays.title = Some(t.clone());
+        }
+        if let Some(t) = &ws.overlays.timestamp {
+            overlays.timestamp = Some(t.clone());
+        }
+    }
+    let clear = wgpu::Color {
+        r: 0.045,
+        g: 0.055,
+        b: 0.075,
+        a: 1.0,
+    };
+    let draw = SceneLayerDraw::Points {
+        points: &points,
+        uniforms: &uniforms,
+        style: &style,
+        point_size,
+    };
+    let (rgba, mut stats) = renderer
+        .render_layers_to_image(
+            &ctx.device,
+            &ctx.queue,
+            &[draw],
+            &camera,
+            decision,
+            &overlays,
+            Some(&style),
+            (w, h),
+            clear,
+        )
+        .map_err(map_render_err)?;
+    stats.gpu_bytes = points.gpu_bytes;
+    let png = write_png(w, h, &rgba).map_err(map_render_err)?;
+    if let Some(parent) = spec.out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&spec.out, &png)?;
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    if let Some(ws_path) = &spec.save_workspace {
+        let ws = Workspace {
+            overlays: overlays.clone(),
+            layers: vec![LayerSpec {
+                id: "points".into(),
+                name: spec
+                    .input
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("points")
+                    .to_string(),
+                source: spec.input.display().to_string(),
+                kind: LayerKind::Points,
+                visible: true,
+                style: ws_style
+                    .cloned()
+                    .unwrap_or_else(|| d3d_core::types::StyleSpec {
+                        colormap: colormap_name.clone(),
+                        point_size,
+                        opacity,
+                        ..Default::default()
+                    }),
+                scalar: Some("z".into()),
+                time_axis: None,
+            }],
+            ..Default::default()
+        };
+        workspace_write(ws_path, &ws)?;
+    }
+
+    let mut out = json!({
+        "schema_version": SCHEMA_VERSION,
+        "ok": true,
+        "command": "render",
+        "input": spec.input.display().to_string(),
+        "out": spec.out.display().to_string(),
+        "width": w,
+        "height": h,
+        "png_bytes": png.len(),
+        "pixel_hash": fnv1a64_hex(&rgba),
+        "pixel_hash_kind": "fnv1a64",
+        "geometry": "points",
+        "points": cloud.stats.points,
+        "adapter": { "name": ctx.report.name, "backend": ctx.report.backend, "device_type": ctx.report.device_type },
+        "stats": {
+            "visible_tiles": stats.visible_tiles,
+            "total_tiles": stats.total_tiles,
+            "uploaded_tiles": stats.uploaded_tiles,
+            "triangles_submitted": stats.triangles_submitted,
+            "lines_submitted": stats.lines_submitted,
+            "points_submitted": stats.points_submitted,
+            "used_preview": stats.used_preview,
+            "drew_edges": stats.drew_edges,
+            "drew_nodes": stats.drew_nodes,
+            "sample_count": stats.sample_count,
+            "gpu_bytes": stats.gpu_bytes,
+            "edges_lod_hidden": stats.edges_lod_hidden,
+            "geom_uploads_since_style": stats.geom_uploads_since_style,
+        },
+        "style": {
+            "colormap": spec.colormap,
+            "range": spec.range,
+            "auto_percentile": spec.auto_percentile,
+            "stretch": spec.stretch,
+            "theme": spec.theme,
+            "layers": spec.layers,
+        },
+        "scalar": {
+            "active": style.active,
+            "domain": style.domain,
+            "name": style.name,
+            "units": style.units,
+            "colormap": style.colormap.id(),
+            "reverse": style.reverse,
+            "stretch": style.stretch,
+            "range_min": style.range_min,
+            "range_max": style.range_max,
+        },
+        "time": Value::Null,
+    });
+    if !cli.no_timing {
+        out["timing"] = json!({ "load_ms": load_ms });
+    }
+    Ok(out)
+}
+
 fn time_axis_json(axis: &d3d_core::time::TimeAxis) -> Value {
     let iso = axis.iso_all();
     let bnds_iso: Option<Vec<[String; 2]>> = axis.bnds_secs.as_ref().map(|b| {
@@ -2375,11 +2916,12 @@ fn cmd_times(file: &Path) -> Result<Value, D3dError> {
             "command": "times",
             "file": file.display().to_string(),
             "container": "XYZ",
-            "mesh_variable": "mesh2d",
+            "geometry": "points",
+            "mesh_variable": null,
             "time": null,
             "time_variables": [],
             "variables": [
-                {"name": "mesh2d_node_z", "location": "node", "units": "m", "is_time_varying": false}
+                {"name": "z", "location": "point", "units": "m", "is_time_varying": false}
             ],
             "note": "XYZ point file is static (no CF time axis)"
         }));
@@ -2700,7 +3242,10 @@ fn cmd_animate(cli: &Cli) -> Result<Value, D3dError> {
                     && !l.source.is_empty()
                     && matches!(
                         l.kind,
-                        LayerKind::MeshFill | LayerKind::MeshEdges | LayerKind::MeshNodes
+                        LayerKind::MeshFill
+                            | LayerKind::MeshEdges
+                            | LayerKind::MeshNodes
+                            | LayerKind::Points
                     )
                     && wanted
                         .as_ref()
@@ -2712,6 +3257,11 @@ fn cmd_animate(cli: &Cli) -> Result<Value, D3dError> {
                     "workspace has no matching visible mesh layer with a source".into(),
                 )
             })?;
+        if layer.kind == LayerKind::Points {
+            return Err(D3dError::UnsupportedFormat(
+                "animate requires a time-varying *_map.nc file with a CF time axis; XYZ point clouds are static".into(),
+            ));
+        }
         let src = resolve_workspace_source(input, &layer.source);
         let mesh = read_mesh_path(cli, &src)?;
         (mesh, Some(layer), src)
@@ -2720,7 +3270,7 @@ fn cmd_animate(cli: &Cli) -> Result<Value, D3dError> {
     };
     if is_xyz_path(&base_src) {
         return Err(D3dError::UnsupportedFormat(
-            "animate requires a time-varying *_map.nc file with a CF time axis; XYZ is static"
+            "animate requires a time-varying *_map.nc file with a CF time axis; XYZ point clouds are static"
                 .into(),
         ));
     }
@@ -3149,7 +3699,7 @@ fn describe_value() -> Value {
         },
         "contract": {
             "stdout": "single JSON object with --json; logs/progress only stderr/file",
-            "input_formats": "UGRID NetCDF (*_net.nc/*_map.nc/*_his.nc, NETCDF3/4), ASCII XYZ point files (*.xyz, auto-binned static grid), .d3dv.json workspaces",
+            "input_formats": "UGRID NetCDF (*_net.nc/*_map.nc/*_his.nc, NETCDF3/4), ASCII XYZ point clouds (*.xyz, raw scatter points colored by z; no mesh/grid), .d3dv.json workspaces",
             "workspace_schema_version": SCHEMA_VERSION,
             "workspace_file": ".d3dv.json (shared d3d-core serde schema; atomic writes)",
             "batch_script": "JSON array of {op,file,...} or {\"ops\":[...]}; ops: inspect|stats|validate|query|render; files loaded once",
@@ -3161,11 +3711,11 @@ fn describe_value() -> Value {
             "times": {"args": ["file"], "output": "time{units,calendar,count,seconds,iso,bnds_iso,range_iso,range_seconds} + variables[{name,location,units,long_name,is_time_varying,length}]"},
             "stations": {"args": ["file"], "output": "stations[{index,name,id,x,y}], crs, time, station_variables[], static_variables[], global_variables[]"},
             "series": {"args": ["file", "--station idx|name", "--var name", "--time-range a:b"], "output": "kind(station|global|static), station, var, times_iso, times_seconds, values (null for fill/NaN), stats, time_range"},
-            "stats": {"args": ["file", "--var z|area|edge_length|<column>", "--percentiles"], "output": "count, missing, min, p5, mean, median, p90, p95, max"},
+            "stats": {"args": ["file", "--var z|x|y|area|edge_length|<column>", "--percentiles"], "output": "count, missing, min, p5, mean, median, p90, p95, max"},
             "validate": {"args": ["file", "--strict"], "output": "report.valid, report.issues; --strict exits 7 when invalid"},
-            "query": {"args": ["file", "--lon X --lat Y | --face ID | --node ID | --points ..."], "output": "hit, face{face_id,nodes,centroid,z,area_m2}, nearest_node; CPU only (no GPU)"},
-            "render": {"args": ["input", "-o out.png", "--width/--height", "--bbox|--fit", "--colormap", "--range|--auto-percentile", "--stretch", "--colorbar", "--scale-bar", "--graticule", "--edges", "--nodes", "--theme", "--quality", "--time idx|iso", "--var name", "--save-workspace"], "output": "png + pixel hash + scalar/time metadata"},
-            "workspace": {"subcommands": ["create", "add-layer", "set-style", "remove-layer", "list", "validate", "inspect"], "kinds": ["mesh_fill", "mesh_edges", "mesh_nodes", "polyline", "stations"], "stretches": ["linear", "symlog", "power"], "color": "optional hex `#RRGGBB` for polyline/boundary layer style (`--color`, `none` clears; defaults follow a distinct palette)"},
+            "query": {"args": ["file", "--lon X --lat Y | --face ID | --node ID | --points ..."], "output": "mesh: hit, face{face_id,nodes,centroid,z,area_m2}, nearest_node; XYZ: hit, nearest_point{index,x,y,z,distance}; CPU only (no GPU)"},
+            "render": {"args": ["input", "-o out.png", "--width/--height", "--bbox|--fit", "--colormap", "--range|--auto-percentile", "--stretch", "--colorbar", "--scale-bar", "--graticule", "--edges", "--nodes", "--theme", "--quality", "--time idx|iso", "--var name", "--save-workspace"], "output": "png + pixel hash + scalar/time metadata (XYZ point clouds render raw z-colored points)"},
+            "workspace": {"subcommands": ["create", "add-layer", "set-style", "remove-layer", "list", "validate", "inspect"], "kinds": ["mesh_fill", "mesh_edges", "mesh_nodes", "polyline", "stations", "points"], "stretches": ["linear", "symlog", "power"], "color": "optional hex `#RRGGBB` for polyline/boundary layer style (`--color`, `none` clears; defaults follow a distinct palette)", "points": "`.xyz` sources default to kind points (scalar z, --point-size for sprite size)"},
             "animate": {"args": ["input", "-o out.mp4|webm|gif|dir/", "--width/--height", "--fps", "--format mp4|webm|gif|png|png_sequence|png-sequence|sequence", "--crf", "--time-range a:b (indices or ISO UTC; also a..b)", "--stride N", "--var", "--colormap", "--reverse", "--range", "--auto-percentile", "--stretch", "--colorbar", "--scale-bar", "--graticule", "--title", "--no-timestamp", "--edges auto|on|off", "--nodes auto|on|off", "--quality", "--layers id1,id2", "--progress-jsonl", "--ffmpeg path"], "output": "deterministic animation; final JSON output/frames/duration/hash/bytes; PNG sequence fallback when ffmpeg missing"},
             "batch": {"args": ["script.json|-"], "output": "JSON array of per-op results; each file loaded once"},
             "adapters": {"output": "list of wgpu adapters (device_type Cpu = software fallback)"},

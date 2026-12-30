@@ -1,6 +1,6 @@
 //! M4c agent-contract tests for `d3d-cli` (JSON stdout, exit codes, workspace, batch).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::Value;
@@ -644,47 +644,81 @@ fn xyz_point_file_cli_support() {
     let v = json_out(&out);
     assert_eq!(v["ok"], true);
     assert_eq!(v["container"], "XYZ");
+    assert_eq!(v["geometry"], "points");
     assert_eq!(v["xyz"]["points"], 5);
     assert_eq!(v["xyz"]["skipped_lines"], 2); // header + malformed data line
-    assert_eq!(v["counts"]["faces"], v["xyz"]["occupied_cells"]);
-    assert!(v["counts"]["faces"].as_u64().unwrap() >= 1);
+    assert_eq!(v["counts"]["points"], 5);
+    assert!(v["counts"].get("faces").is_none());
+    assert_eq!(v["xyz"]["min_z"], 10.0);
+    assert_eq!(v["xyz"]["max_z"], 50.0);
+    assert_eq!(v["xyz"]["mean_z"], 30.0);
 
     let out = run(&["--json", "stats", s, "--var", "z"]);
     assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
     let v = json_out(&out);
     assert_eq!(v["ok"], true);
-    assert!(v["count"].as_u64().unwrap() >= 4);
+    assert_eq!(v["location"], "point");
+    assert_eq!(v["count"], 5);
+    assert_eq!(v["min"], 10.0);
+    assert_eq!(v["max"], 50.0);
+    let out = run(&["--json", "stats", s, "--var", "area"]);
+    assert_eq!(code(&out), 3);
 
     let out = run(&["--json", "validate", s]);
     assert_eq!(code(&out), 0);
-    assert_eq!(json_out(&out)["report"]["valid"], true);
+    let v = json_out(&out);
+    assert_eq!(v["report"]["valid"], true);
+    assert_eq!(v["report"]["counts"]["points"], 5);
 
-    let out = run(&["--json", "query", s, "--face", "0"]);
+    let out = run(&["--json", "query", s, "--lon", "2", "--lat", "2"]);
     assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
     let v = json_out(&out);
     assert_eq!(v["ok"], true);
-    assert_eq!(v["mode"], "face");
-    assert_eq!(v["face"]["face_id"], 0);
+    assert_eq!(v["mode"], "point");
+    assert_eq!(v["result"]["hit"], true);
+    assert_eq!(v["result"]["nearest_point"]["index"], 4);
+    assert_eq!(v["result"]["nearest_point"]["z"], 50.0);
+    let out = run(&["--json", "query", s, "--face", "0"]);
+    assert_eq!(code(&out), 3);
 
     let png = dir.join("xyz.png");
-    let out = run(&[
-        "--json",
-        "--no-timing",
-        "--backend",
-        "cpu",
-        "render",
-        s,
-        "-o",
-        png.to_str().unwrap(),
-        "--width",
-        "320",
-        "--height",
-        "240",
-        "--colorbar",
-    ]);
+    let render_xyz = |out_png: &Path, range: Option<&str>| {
+        let mut args = vec![
+            "--json",
+            "--no-timing",
+            "--backend",
+            "cpu",
+            "render",
+            s,
+            "-o",
+            out_png.to_str().unwrap(),
+            "--width",
+            "320",
+            "--height",
+            "240",
+            "--colorbar",
+        ];
+        if let Some(r) = range {
+            args.extend(["--range", r]);
+        }
+        run(&args)
+    };
+    let out = render_xyz(&png, None);
     assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
-    assert_eq!(json_out(&out)["ok"], true);
+    let v = json_out(&out);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["geometry"], "points");
+    assert_eq!(v["points"], 5);
+    assert_eq!(v["stats"]["points_submitted"], 5);
     assert!(png.is_file());
+
+    // Points are colored by value: changing the scalar range changes the pixels.
+    let png_b = dir.join("xyz_b.png");
+    let out = render_xyz(&png_b, Some("48,52"));
+    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
+    let v_b = json_out(&out);
+    assert_eq!(v_b["ok"], true);
+    assert_ne!(v["pixel_hash"], v_b["pixel_hash"]);
 
     let ws = dir.join("xyz.d3dv.json");
     let out = run(&["--json", "workspace", "create", ws.to_str().unwrap()]);
@@ -704,6 +738,9 @@ fn xyz_point_file_cli_support() {
         "z",
     ]);
     assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
+    let v = json_out(&out);
+    assert_eq!(v["layer"]["kind"], "points");
+    assert_eq!(v["layer"]["scalar"], "z");
     let out = run(&[
         "--json",
         "--no-timing",
@@ -719,7 +756,10 @@ fn xyz_point_file_cli_support() {
         "240",
     ]);
     assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
-    assert_eq!(json_out(&out)["ok"], true);
+    let v = json_out(&out);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["geometry"], "points");
+    assert_eq!(v["stats"]["points_submitted"], 5);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

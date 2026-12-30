@@ -1,6 +1,6 @@
 ---
 name: d3dview
-description: Use d3d-cli (and d3dview) to inspect, validate, query, render, and animate Delft3D / D-Flow FM UGRID NetCDF files — grids (*_net.nc), time-varying maps (*_map.nc), station histories (*_his.nc), and .d3dv.json workspaces. Use for mesh/bathymetry statistics, station or model-wide time series, spatial queries, deterministic headless PNG renders and animations, and NetCDF mesh health checks on Linux or Windows.
+description: Use d3d-cli (and d3dview) to inspect, validate, query, render, and animate Delft3D / D-Flow FM UGRID NetCDF files — grids (*_net.nc), time-varying maps (*_map.nc), station histories (*_his.nc), ASCII XYZ point clouds (*.xyz), and .d3dv.json workspaces. Use for mesh/bathymetry statistics, station or model-wide time series, spatial queries, deterministic headless PNG renders and animations, and NetCDF mesh health checks on Linux or Windows.
 ---
 
 # d3dview / d3d-cli
@@ -76,17 +76,23 @@ If `d3d-cli` is missing, install d3dview or use the release package; do not inve
 ## Discover the data first
 
 File roles: `*_net.nc` static UGRID grid, `*_map.nc` time-varying map, `*_his.nc` station
-history (no UGRID mesh), `*.xyz` ASCII `x y z` point/bathymetry files. `inspect`/`probe`
-classify NetCDF files by content, so don't rely only on names. `.xyz` files are auto-binned
-into a sparse grid mesh (mean z per cell, ~300k-cell cap, static/no time axis); `inspect`
-returns `container:"XYZ"` plus `xyz{points,skipped_lines,occupied_cells,grid_cols,grid_rows,
-cell_size_x,cell_size_y,min_z,max_z,mean_z}` and `stats`/`validate`/`query`/`render`/
-`workspace` work normally (`animate` exits 3). In the GUI, open `.xyz` like any grid
-(drag-drop, `Ctrl+O`, or `d3dview file.xyz`).
+history (no UGRID mesh), `*.xyz` ASCII `x y z` point clouds. `inspect`/`probe` classify
+NetCDF files by content, so don't rely only on names. `.xyz` files are **raw points** (no
+binning/gridding, static/no time axis): `inspect` returns `container:"XYZ"`,
+`geometry:"points"`, `counts:{points}` plus `xyz{points,skipped_lines,min_z,max_z,mean_z}`;
+`stats --var z|x|y` gives point stats; `query --lon/--lat` or `--points` returns the nearest
+raw point (`nearest_point{index,x,y,z,distance}`; `--face/--node` exit 3); `validate`,
+`render` (points colored by z) and `points` workspace layers work (`animate` exits 3). In
+the GUI, open `.xyz` by drag-drop / `Ctrl+O` / `d3dview file.xyz`; points are colored by z
+and **clicking a point shows its value** (index, z, coordinates) in the canvas callout,
+Inspector, log and toast.
 
 ```bash
 d3d-cli --json --no-timing inspect grid.nc | jq '{counts,crs,bbox,data_variables}'
 d3d-cli --json --no-timing inspect grid.nc --all-vars      # include Aux/Index/GridMapping
+d3d-cli --json --no-timing inspect points.xyz | jq '{container,geometry,counts,xyz}'
+d3d-cli --json --no-timing --backend cpu render points.xyz -o points.png --colorbar
+d3d-cli --json --no-timing query points.xyz --lon 90.0 --lat 21.0   # nearest raw point
 d3d-cli --json --no-timing probe file.nc                  # raw NetCDF metadata (dims/vars/attrs)
 d3d-cli --json --no-timing times grid_map.nc | jq '{time,time_variables,variables}'
 d3d-cli --json --no-timing times FlowFM_his.nc             # note + station variables, mesh_variable:null

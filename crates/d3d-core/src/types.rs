@@ -107,6 +107,8 @@ pub enum LayerKind {
     Polyline,
     /// Station point layer for `*_his.nc` history files (no UGRID mesh).
     Stations,
+    /// Scatter/point cloud layer for `.xyz` ASCII point files (no mesh/grid).
+    Points,
 }
 
 fn default_true() -> bool {
@@ -325,6 +327,16 @@ mod tests {
         assert_eq!(layer.kind, LayerKind::Stations);
         let json = serde_json::to_string(&layer).unwrap();
         assert!(json.contains("\"kind\":\"stations\""));
+    }
+
+    #[test]
+    fn points_layer_kind_roundtrips() {
+        let layer: LayerSpec =
+            serde_json::from_str(r#"{"id":"p1","source":"bathy.xyz","kind":"points"}"#)
+                .expect("points layer parses");
+        assert_eq!(layer.kind, LayerKind::Points);
+        let json = serde_json::to_string(&layer).unwrap();
+        assert!(json.contains("\"kind\":\"points\""));
     }
 
     #[test]

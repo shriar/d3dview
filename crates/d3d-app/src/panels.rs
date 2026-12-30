@@ -651,6 +651,7 @@ pub fn show_left_panel(
                                         _ => "pli",
                                     },
                                     LayerKind::Stations => "stn",
+                                    LayerKind::Points => "pts",
                                 };
                                 let layer_full_name = layer.name.clone();
                                 let row_label = layer_row_label(&layer.name, &display_name);
@@ -1061,6 +1062,7 @@ pub fn show_right_panel(
     station_ui: &mut StationUiState,
     current_time_idx: usize,
     n_time_steps: usize,
+    selected_point: Option<&str>,
     actions: &mut Vec<ShellAction>,
 ) {
     let frame = Frame::NONE
@@ -1151,6 +1153,20 @@ pub fn show_right_panel(
                                 actions.push(ShellAction::ZoomToLayer(layer.id.clone()));
                             }
                         });
+                        if let Some(sp) = selected_point {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Selected point")
+                                    .size(11.5)
+                                    .color(palette.text_secondary),
+                            );
+                            ui.label(
+                                RichText::new(sp)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(palette.text_primary),
+                            );
+                        }
                         ui.add_space(6.0);
                         if layer.kind == LayerKind::Polyline {
                             let hex0 = d3d_core::color::polyline_color_hex(&layer.style, 0);
@@ -1214,56 +1230,80 @@ pub fn show_right_panel(
                             });
                             ui.add_space(6.0);
                         }
-                        if matches!(layer.kind, LayerKind::MeshFill | LayerKind::MeshEdges) {
+                        if matches!(
+                            layer.kind,
+                            LayerKind::MeshFill | LayerKind::MeshEdges | LayerKind::Points
+                        ) {
                             ui.label(
                                 RichText::new("Scalar field")
                                     .size(11.5)
                                     .color(palette.text_secondary),
                             );
-                            let cur_s = layer.scalar.as_deref().unwrap_or("");
-                            let cur_label: String = match cur_s {
-                                "" => "Flat / solid".into(),
-                                "z" | "mesh2d_node_z" => "z (node, m)".into(),
-                                "area" => "area (face, m²)".into(),
-                                "edge_length" => "edge_length (edge, m)".into(),
-                                other => format!("{other} (map variable)"),
+                            let is_points = layer.kind == LayerKind::Points;
+                            let cur_s = if is_points {
+                                "z"
+                            } else {
+                                layer.scalar.as_deref().unwrap_or("")
                             };
-                            egui::ComboBox::from_id_salt("scalar_choice")
-                                .selected_text(cur_label)
-                                .width(220.0)
-                                .show_ui(ui, |ui| {
-                                    if has_z
-                                        && ui
-                                            .selectable_label(cur_s == "z", "z (node, m)")
+                            let cur_label: String = if is_points {
+                                "z (point, m)".into()
+                            } else {
+                                match cur_s {
+                                    "" => "Flat / solid".into(),
+                                    "z" | "mesh2d_node_z" => "z (node, m)".into(),
+                                    "area" => "area (face, m²)".into(),
+                                    "edge_length" => "edge_length (edge, m)".into(),
+                                    other => format!("{other} (map variable)"),
+                                }
+                            };
+                            if is_points {
+                                ui.label(
+                                    RichText::new(cur_label)
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(palette.text_primary),
+                                );
+                            } else {
+                                egui::ComboBox::from_id_salt("scalar_choice")
+                                    .selected_text(cur_label)
+                                    .width(220.0)
+                                    .show_ui(ui, |ui| {
+                                        if has_z
+                                            && ui
+                                                .selectable_label(cur_s == "z", "z (node, m)")
+                                                .clicked()
+                                        {
+                                            actions.push(ShellAction::SetLayerScalar(Some(
+                                                "z".into(),
+                                            )));
+                                        }
+                                        if ui
+                                            .selectable_label(cur_s == "area", "area (face, m²)")
                                             .clicked()
-                                    {
-                                        actions.push(ShellAction::SetLayerScalar(Some("z".into())));
-                                    }
-                                    if ui
-                                        .selectable_label(cur_s == "area", "area (face, m²)")
-                                        .clicked()
-                                    {
-                                        actions
-                                            .push(ShellAction::SetLayerScalar(Some("area".into())));
-                                    }
-                                    if ui
-                                        .selectable_label(
-                                            cur_s == "edge_length",
-                                            "edge_length (edge, m)",
-                                        )
-                                        .clicked()
-                                    {
-                                        actions.push(ShellAction::SetLayerScalar(Some(
-                                            "edge_length".into(),
-                                        )));
-                                    }
-                                    if ui
-                                        .selectable_label(cur_s.is_empty(), "Flat / solid")
-                                        .clicked()
-                                    {
-                                        actions.push(ShellAction::SetLayerScalar(None));
-                                    }
-                                });
+                                        {
+                                            actions.push(ShellAction::SetLayerScalar(Some(
+                                                "area".into(),
+                                            )));
+                                        }
+                                        if ui
+                                            .selectable_label(
+                                                cur_s == "edge_length",
+                                                "edge_length (edge, m)",
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(ShellAction::SetLayerScalar(Some(
+                                                "edge_length".into(),
+                                            )));
+                                        }
+                                        if ui
+                                            .selectable_label(cur_s.is_empty(), "Flat / solid")
+                                            .clicked()
+                                        {
+                                            actions.push(ShellAction::SetLayerScalar(None));
+                                        }
+                                    });
+                            }
 
                             if !cur_s.is_empty() {
                                 ui.add_space(8.0);
@@ -1394,18 +1434,25 @@ pub fn show_right_panel(
                             layer.style.opacity = op;
                             actions.push(ShellAction::StyleChanged);
                         }
-                        let mut ew = layer.style.edge_width;
-                        if ui
-                            .add(egui::Slider::new(&mut ew, 0.25..=4.0).text("Edge width"))
-                            .changed()
-                        {
-                            actions.push(ShellAction::InspectorSnapshot);
-                            layer.style.edge_width = ew;
-                            actions.push(ShellAction::StyleChanged);
+                        if layer.kind != LayerKind::Points {
+                            let mut ew = layer.style.edge_width;
+                            if ui
+                                .add(egui::Slider::new(&mut ew, 0.25..=4.0).text("Edge width"))
+                                .changed()
+                            {
+                                actions.push(ShellAction::InspectorSnapshot);
+                                layer.style.edge_width = ew;
+                                actions.push(ShellAction::StyleChanged);
+                            }
                         }
                         let mut ps = layer.style.point_size;
+                        let (ps_label, ps_range) = if layer.kind == LayerKind::Points {
+                            ("Point size (px)", 1.0..=16.0)
+                        } else {
+                            ("Node size", 1.0..=8.0)
+                        };
                         if ui
-                            .add(egui::Slider::new(&mut ps, 1.0..=8.0).text("Node size"))
+                            .add(egui::Slider::new(&mut ps, ps_range).text(ps_label))
                             .changed()
                         {
                             actions.push(ShellAction::InspectorSnapshot);

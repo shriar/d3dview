@@ -30,9 +30,9 @@ pub use pick::{
 };
 pub use quality::{QualityDecision, QualityGovernor};
 pub use renderer::{
-    FrameStats, LayerDrawOptions, LayerGpuUniforms, MeshGpuResource, PolylineGpuResource,
-    ReadbackRing, ScalarRenderOptions, ScalarStyle, SceneLayerDraw, SceneRenderer,
-    colorize_preview_cpu,
+    FrameStats, LayerDrawOptions, LayerGpuUniforms, MeshGpuResource, PointCloudGpuResource,
+    PolylineGpuResource, ReadbackRing, ScalarRenderOptions, ScalarStyle, SceneLayerDraw,
+    SceneRenderer, colorize_preview_cpu,
 };
 pub use target::{
     OffscreenTarget, TARGET_FORMAT, readback_rgba, render_only, render_to_png, render_to_rgba,

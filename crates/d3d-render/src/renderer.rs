@@ -243,6 +243,118 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PointVertex {
+    pos: [f32; 2],
+    scalar: f32,
+}
+
+const POINT_WGSL: &str = r#"
+struct Camera {
+    viewport_scale: vec4<f32>,
+    color: vec4<f32>,
+};
+
+struct Tile {
+    rel_origin: vec2<f32>,
+    // x = point diameter in pixels; y unused
+    half_size: vec2<f32>,
+};
+
+struct ScalarParams {
+    range: vec4<f32>,
+    flags: vec4<u32>,
+    nan_color: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> cam: Camera;
+@group(1) @binding(0) var<uniform> tile: Tile;
+@group(2) @binding(0) var<uniform> sp: ScalarParams;
+@group(2) @binding(1) var lut_sampler: sampler;
+@group(2) @binding(2) var lut_tex: texture_2d<f32>;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) val: f32,
+    @location(2) nan_flag: f32,
+};
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vid: u32,
+    @location(0) local_pos: vec2<f32>,
+    @location(1) scalar: f32,
+) -> VsOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(1.0, -1.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, 1.0),
+    );
+    let corner = corners[vid];
+    let world_rel = local_pos + tile.rel_origin;
+    let ppm = cam.viewport_scale.z;
+    let vp = cam.viewport_scale.xy;
+    let size_px = max(tile.half_size.x, 1.0);
+    let finite = (scalar >= -3.4e37) && (scalar <= 3.4e37);
+    var out: VsOut;
+    out.pos = vec4<f32>(
+        (world_rel.x * ppm + corner.x * size_px * 0.5) / (vp.x * 0.5),
+        (world_rel.y * ppm + corner.y * size_px * 0.5) / (vp.y * 0.5),
+        0.0,
+        1.0
+    );
+    out.uv = corner;
+    out.val = select(0.0, scalar, finite);
+    out.nan_flag = select(1.0, 0.0, finite);
+    return out;
+}
+
+fn symlog(v: f32, lt: f32) -> f32 {
+    return sign(v) * log(1.0 + abs(v) / max(lt, 1e-6));
+}
+
+@fragment
+fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    if (dot(in.uv, in.uv) > 1.0) {
+        discard;
+    }
+    let v = in.val;
+    if (in.nan_flag > 0.0 || !(v >= -3.4e37 && v <= 3.4e37)) {
+        if (sp.flags.z != 0u) {
+            return vec4<f32>(sp.nan_color.rgb, sp.range.w);
+        }
+        discard;
+    }
+    let lo = min(sp.range.x, sp.range.y);
+    let hi = max(sp.range.x, sp.range.y);
+    let span = max(hi - lo, 1e-6);
+    var u = 0.5;
+    if (sp.flags.x == 0u) {
+        u = (v - lo) / span;
+    } else if (sp.flags.x == 1u) {
+        let lt = max(sp.range.z, 1e-6);
+        let a = symlog(lo, lt);
+        let b = symlog(hi, lt);
+        u = (symlog(v, lt) - a) / max(b - a, 1e-6);
+    } else {
+        let lin = clamp((v - lo) / span, 0.0, 1.0);
+        u = sqrt(lin);
+    }
+    if (sp.flags.y != 0u) {
+        u = clamp(u, 0.0, 1.0);
+    } else if (u < 0.0 || u > 1.0) {
+        discard;
+    }
+    let c = textureSample(lut_tex, lut_sampler, vec2<f32>(u, 0.5));
+    return vec4<f32>(c.rgb, c.a * sp.range.w);
+}
+"#;
+
 /// Style parameters for scalar coloring (uniform/LUT updates — zero geometry re-uploads).
 #[derive(Debug, Clone)]
 pub struct ScalarStyle {
@@ -865,6 +977,7 @@ pub struct FrameStats {
     pub uploaded_tiles: usize,
     pub triangles_submitted: u64,
     pub lines_submitted: u64,
+    pub points_submitted: u64,
     pub used_preview: bool,
     pub drew_edges: bool,
     pub edges_lod_hidden: bool,
@@ -949,10 +1062,23 @@ struct SamplePipelines {
     edges_flat: wgpu::RenderPipeline,
     edges_scalar: wgpu::RenderPipeline,
     nodes_flat: wgpu::RenderPipeline,
+    points_scalar: wgpu::RenderPipeline,
     preview: wgpu::RenderPipeline,
     overlay_lines: wgpu::RenderPipeline,
     overlay_tris: wgpu::RenderPipeline,
     text: TextRenderer,
+}
+
+/// GPU point cloud resource for ASCII XYZ / scatter layers (one instanced sprite per point).
+pub struct PointCloudGpuResource {
+    pub origin: [f64; 2],
+    pub bounds: TileAabb,
+    pub point_count: usize,
+    pub gpu_bytes: usize,
+    pub is_geographic: bool,
+    vb: wgpu::Buffer,
+    ub: wgpu::Buffer,
+    tile_bg: wgpu::BindGroup,
 }
 
 /// GPU vector overlay resource (uploaded once from `.pli`, `.ldb`, or `.geojson`).
@@ -1000,6 +1126,12 @@ pub enum SceneLayerDraw<'a> {
         polyline: &'a PolylineGpuResource,
         uniforms: &'a LayerGpuUniforms,
         color: [f32; 4],
+    },
+    Points {
+        points: &'a PointCloudGpuResource,
+        uniforms: &'a LayerGpuUniforms,
+        style: &'a ScalarStyle,
+        point_size: f32,
     },
 }
 
@@ -1238,12 +1370,66 @@ fn make_pipelines(
         })
     };
 
+    let point_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("d3d-point-shader"),
+        source: wgpu::ShaderSource::Wgsl(POINT_WGSL.into()),
+    });
+    let point_vb = wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<PointVertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Instance,
+        attributes: &[
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32,
+                offset: 8,
+                shader_location: 1,
+            },
+        ],
+    };
+    let points_scalar = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("d3d-points-scalar"),
+        layout: Some(&scalar_pl),
+        vertex: wgpu::VertexState {
+            module: &point_shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[Some(point_vb)],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            ..Default::default()
+        },
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState {
+            count: sample_count,
+            mask: !0,
+            alpha_to_coverage_enabled: false,
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &point_shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: TARGET_FORMAT,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    });
+
     SamplePipelines {
         fill_flat: make_flat("d3d-fill-flat", wgpu::PrimitiveTopology::TriangleList),
         fill_scalar: make_scalar("d3d-fill-scalar", wgpu::PrimitiveTopology::TriangleList),
         edges_flat: make_flat("d3d-edges-flat", wgpu::PrimitiveTopology::LineList),
         edges_scalar: make_scalar("d3d-edges-scalar", wgpu::PrimitiveTopology::LineList),
         nodes_flat: make_flat("d3d-nodes-flat", wgpu::PrimitiveTopology::PointList),
+        points_scalar,
         preview,
         overlay_lines: make_overlay("d3d-overlay-lines", wgpu::PrimitiveTopology::LineList),
         overlay_tris: make_overlay("d3d-overlay-tris", wgpu::PrimitiveTopology::TriangleList),
@@ -1652,6 +1838,94 @@ impl SceneRenderer {
         }
     }
 
+    /// Uploads an ASCII XYZ point cloud as one instanced point-sprite buffer (no binning/mesh).
+    pub fn create_point_cloud_resource(
+        &self,
+        device: &wgpu::Device,
+        points: &[[f64; 3]],
+        is_geographic: bool,
+    ) -> PointCloudGpuResource {
+        let mut bounds = TileAabb::empty();
+        for p in points {
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                continue;
+            }
+            let xy = if is_geographic {
+                d3d_core::geo::web_mercator_xy(p[0], p[1])
+            } else {
+                [p[0], p[1]]
+            };
+            if xy[0].is_finite() && xy[1].is_finite() {
+                bounds.include(xy[0], xy[1]);
+            }
+        }
+        if !bounds.is_valid() {
+            bounds = TileAabb {
+                min_x: 0.0,
+                min_y: 0.0,
+                max_x: 1.0,
+                max_y: 1.0,
+            };
+        }
+        let origin = bounds.center();
+        let mut verts: Vec<PointVertex> = Vec::with_capacity(points.len());
+        for p in points {
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                continue;
+            }
+            let xy = if is_geographic {
+                d3d_core::geo::web_mercator_xy(p[0], p[1])
+            } else {
+                [p[0], p[1]]
+            };
+            if xy[0].is_finite() && xy[1].is_finite() {
+                verts.push(PointVertex {
+                    pos: [(xy[0] - origin[0]) as f32, (xy[1] - origin[1]) as f32],
+                    scalar: p[2] as f32,
+                });
+            }
+        }
+        let point_count = verts.len();
+        if verts.is_empty() {
+            verts.push(PointVertex {
+                pos: [0.0, 0.0],
+                scalar: 0.0,
+            });
+        }
+        let gpu_bytes = std::mem::size_of_val(verts.as_slice());
+        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("d3d-points-vb"),
+            contents: bytemuck::cast_slice(&verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let ub = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("d3d-points-ub"),
+            contents: bytemuck::bytes_of(&TileUniform {
+                rel_origin: [0.0, 0.0],
+                half_size: [2.0, 0.0],
+            }),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let tile_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("d3d-points-bg"),
+            layout: &self.tile_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: ub.as_entire_binding(),
+            }],
+        });
+        PointCloudGpuResource {
+            origin,
+            bounds,
+            point_count,
+            gpu_bytes,
+            is_geographic,
+            vb,
+            ub,
+            tile_bg,
+        }
+    }
+
     /// Renders multiple mesh & polyline layers bottom→top in a single render pass with
     /// completely independent colormaps/ranges/stretches/opacities, plus optional highlighted
     /// face outline (in display coordinates) and renderer-owned overlays.
@@ -1776,64 +2050,7 @@ impl SceneRenderer {
                 } => {
                     is_geo |= mesh.is_geographic;
                     if opts.scalar.active {
-                        let lut_key = (opts.scalar.colormap, opts.scalar.reverse);
-                        if uniforms.cached_lut.get() != Some(lut_key) {
-                            let lut = build_lut_rgba(lut_key.0, lut_key.1);
-                            queue.write_texture(
-                                wgpu::TexelCopyTextureInfo {
-                                    texture: &uniforms.lut_tex,
-                                    mip_level: 0,
-                                    origin: wgpu::Origin3d::ZERO,
-                                    aspect: wgpu::TextureAspect::All,
-                                },
-                                &lut,
-                                wgpu::TexelCopyBufferLayout {
-                                    offset: 0,
-                                    bytes_per_row: Some((LUT_SIZE * 4) as u32),
-                                    rows_per_image: Some(1),
-                                },
-                                wgpu::Extent3d {
-                                    width: LUT_SIZE as u32,
-                                    height: 1,
-                                    depth_or_array_layers: 1,
-                                },
-                            );
-                            uniforms.cached_lut.set(Some(lut_key));
-                        }
-                        let stretch_code = match opts.scalar.stretch {
-                            Stretch::Linear => 0u32,
-                            Stretch::Symlog => 1u32,
-                            Stretch::Power => 2u32,
-                        };
-                        let lt =
-                            symlog_linthresh(opts.scalar.range_min, opts.scalar.range_max) as f32;
-                        let u = ScalarUniform {
-                            range: [
-                                opts.scalar.range_min as f32,
-                                opts.scalar.range_max as f32,
-                                lt,
-                                opts.scalar.opacity.clamp(0.0, 1.0),
-                            ],
-                            flags: [
-                                stretch_code,
-                                u32::from(opts.scalar.clip),
-                                u32::from(opts.scalar.show_nan_swatch),
-                                0,
-                            ],
-                            nan_color: [
-                                opts.scalar.nan_color[0],
-                                opts.scalar.nan_color[1],
-                                opts.scalar.nan_color[2],
-                                1.0,
-                            ],
-                        };
-                        let mut raw = [0u8; std::mem::size_of::<ScalarUniform>()];
-                        raw.copy_from_slice(bytemuck::bytes_of(&u));
-                        if uniforms.cached_scalar.get() != Some(raw) {
-                            queue.write_buffer(&uniforms.scalar_buf, 0, &raw);
-                            uniforms.cached_scalar.set(Some(raw));
-                            self.style_updates += 1;
-                        }
+                        self.upload_scalar_to_layer(queue, uniforms, &opts.scalar);
                     }
                     queue.write_buffer(
                         &uniforms.fill_cam_buf,
@@ -1929,6 +2146,34 @@ impl SceneRenderer {
                         bytemuck::bytes_of(&TileUniform {
                             rel_origin: rel,
                             half_size: [1.0, 1.0],
+                        }),
+                    );
+                    layer_vis.push(Vec::new());
+                    layer_use_preview.push(false);
+                }
+                SceneLayerDraw::Points {
+                    points,
+                    uniforms,
+                    style,
+                    point_size,
+                } => {
+                    is_geo |= points.is_geographic;
+                    self.upload_scalar_to_layer(queue, uniforms, style);
+                    queue.write_buffer(
+                        &uniforms.fill_cam_buf,
+                        0,
+                        bytemuck::bytes_of(&CameraUniform {
+                            viewport_scale: [vw, vh, ppm as f32, 0.0],
+                            color: [1.0, 1.0, 1.0, 1.0],
+                        }),
+                    );
+                    let rel = camera.tile_rel_origin(points.origin);
+                    queue.write_buffer(
+                        &points.ub,
+                        0,
+                        bytemuck::bytes_of(&TileUniform {
+                            rel_origin: rel,
+                            half_size: [point_size.max(1.0), 0.0],
                         }),
                     );
                     layer_vis.push(Vec::new());
@@ -2128,6 +2373,20 @@ impl SceneRenderer {
                             }
                         }
                     }
+                    SceneLayerDraw::Points {
+                        points, uniforms, ..
+                    } => {
+                        if points.point_count > 0 && points.bounds.intersects(&view_bounds) {
+                            pass.set_pipeline(&pipes.points_scalar);
+                            pass.set_bind_group(0, &uniforms.fill_cam_bg, &[]);
+                            pass.set_bind_group(1, &points.tile_bg, &[]);
+                            pass.set_bind_group(2, &uniforms.scalar_bg, &[]);
+                            pass.set_vertex_buffer(0, points.vb.slice(..));
+                            pass.draw(0..6, 0..points.point_count as u32);
+                            stats.points_submitted += points.point_count as u64;
+                            stats.drew_nodes = true;
+                        }
+                    }
                 }
             }
 
@@ -2182,6 +2441,71 @@ impl SceneRenderer {
             );
         }
         (encoder, stats)
+    }
+
+    fn upload_scalar_to_layer(
+        &mut self,
+        queue: &wgpu::Queue,
+        uniforms: &LayerGpuUniforms,
+        style: &ScalarStyle,
+    ) {
+        let lut_key = (style.colormap, style.reverse);
+        if uniforms.cached_lut.get() != Some(lut_key) {
+            let lut = build_lut_rgba(lut_key.0, lut_key.1);
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &uniforms.lut_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &lut,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some((LUT_SIZE * 4) as u32),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: LUT_SIZE as u32,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            uniforms.cached_lut.set(Some(lut_key));
+        }
+        let stretch_code = match style.stretch {
+            Stretch::Linear => 0u32,
+            Stretch::Symlog => 1u32,
+            Stretch::Power => 2u32,
+        };
+        let lt = symlog_linthresh(style.range_min, style.range_max) as f32;
+        let u = ScalarUniform {
+            range: [
+                style.range_min as f32,
+                style.range_max as f32,
+                lt,
+                style.opacity.clamp(0.0, 1.0),
+            ],
+            flags: [
+                stretch_code,
+                u32::from(style.clip),
+                u32::from(style.show_nan_swatch),
+                0,
+            ],
+            nan_color: [
+                style.nan_color[0],
+                style.nan_color[1],
+                style.nan_color[2],
+                1.0,
+            ],
+        };
+        let mut raw = [0u8; std::mem::size_of::<ScalarUniform>()];
+        raw.copy_from_slice(bytemuck::bytes_of(&u));
+        if uniforms.cached_scalar.get() != Some(raw) {
+            queue.write_buffer(&uniforms.scalar_buf, 0, &raw);
+            uniforms.cached_scalar.set(Some(raw));
+            self.style_updates += 1;
+        }
     }
 
     /// Uploads only the 256×1 LUT texture and `ScalarUniform` (zero geometry writes).

@@ -16,8 +16,8 @@ use d3d_core::pli::PliFile;
 use d3d_render::target::{OffscreenTarget, render_only};
 use d3d_render::{
     AsyncPickResult, Camera2D, FacePicker, FrameStats, LayerGpuUniforms, MeshCpuTiles,
-    MeshGpuResource, PickHit, PickSubmit, PolylineGpuResource, QualityDecision, ScalarStyle,
-    SceneLayerDraw, SceneRenderer,
+    MeshGpuResource, PickHit, PickSubmit, PointCloudGpuResource, PolylineGpuResource,
+    QualityDecision, ScalarStyle, SceneLayerDraw, SceneRenderer,
 };
 use eframe::egui;
 use eframe::egui_wgpu;
@@ -38,6 +38,7 @@ pub struct CanvasHost {
     renderer: Arc<egui::mutex::RwLock<egui_wgpu::Renderer>>,
     scene: SceneRenderer,
     meshes: HashMap<String, CachedMesh>,
+    points: HashMap<String, PointCloudGpuResource>,
     polylines: HashMap<String, PolylineGpuResource>,
     layer_uniforms: HashMap<String, LayerGpuUniforms>,
     picker: FacePicker,
@@ -71,6 +72,7 @@ impl CanvasHost {
             renderer,
             scene,
             meshes: HashMap::new(),
+            points: HashMap::new(),
             polylines: HashMap::new(),
             layer_uniforms: HashMap::new(),
             picker,
@@ -118,6 +120,16 @@ impl CanvasHost {
             .or_else(|| self.polylines.get(key).map(|p| p.bounds))
     }
 
+    /// Uploads a point cloud whose `points` are already in display coordinates (Web Mercator
+    /// for geographic data); `is_geographic` documents the original CRS for overlays.
+    pub fn insert_points(&mut self, key: String, points: &[[f64; 3]], is_geographic: bool) {
+        let mut res = self
+            .scene
+            .create_point_cloud_resource(&self.device, points, false);
+        res.is_geographic = is_geographic;
+        self.points.insert(key, res);
+    }
+
     pub fn insert_polyline(&mut self, key: String, pli: &PliFile, is_geographic: bool) {
         let res = self
             .scene
@@ -141,6 +153,7 @@ impl CanvasHost {
     /// Releases all GPU resources (mesh tiles, overlay/polyline buffers) for an unloaded source.
     pub fn remove_source(&mut self, key: &str) {
         self.meshes.remove(key);
+        self.points.remove(key);
         self.polylines.remove(key);
     }
 
@@ -195,6 +208,7 @@ impl CanvasHost {
 
     pub fn total_gpu_bytes(&self) -> usize {
         self.meshes.values().map(|m| m.gpu.gpu_bytes).sum::<usize>()
+            + self.points.values().map(|p| p.gpu_bytes).sum::<usize>()
             + self.polylines.values().map(|p| p.gpu_bytes).sum::<usize>()
     }
 
@@ -360,6 +374,24 @@ impl CanvasHost {
                         });
                     }
                 }
+                ResolvedDraw::Points {
+                    source_key,
+                    layer_id,
+                    style,
+                    point_size,
+                } => {
+                    if let (Some(p), Some(u)) = (
+                        self.points.get(source_key),
+                        self.layer_uniforms.get(layer_id),
+                    ) {
+                        draws.push(SceneLayerDraw::Points {
+                            points: p,
+                            uniforms: u,
+                            style,
+                            point_size: *point_size,
+                        });
+                    }
+                }
             }
         }
         if draws.is_empty() {
@@ -429,6 +461,24 @@ impl CanvasHost {
                             polyline: p,
                             uniforms: u,
                             color: *color,
+                        });
+                    }
+                }
+                ResolvedDraw::Points {
+                    source_key,
+                    layer_id,
+                    style,
+                    point_size,
+                } => {
+                    if let (Some(p), Some(u)) = (
+                        self.points.get(source_key),
+                        self.layer_uniforms.get(layer_id),
+                    ) {
+                        draws.push(SceneLayerDraw::Points {
+                            points: p,
+                            uniforms: u,
+                            style,
+                            point_size: *point_size,
                         });
                     }
                 }
@@ -526,5 +576,11 @@ pub enum ResolvedDraw {
         source_key: String,
         layer_id: String,
         color: [f32; 4],
+    },
+    Points {
+        source_key: String,
+        layer_id: String,
+        style: ScalarStyle,
+        point_size: f32,
     },
 }

@@ -27,8 +27,8 @@ d3d-cli [--json] [--quiet] [--backend auto|vulkan|gl|dx12|cpu] [--adapter NAME|I
   by the GUI open path) · `5` missing file / non-NetCDF file / corrupt workspace / unreadable
   batch script · `6` no suitable adapter (including invalid `--backend` and unmatched
   `--adapter`) · `7` validation failed (`validate --strict`, out-of-range
-  `query --face/--node`, duplicate/unknown workspace layer id, workspace with no eligible mesh
-  layer, unknown station or variable in `series`) · `8` timeout/cancelled.
+  `query --face/--node`, duplicate/unknown workspace layer id, workspace with no eligible
+  mesh/points layer, unknown station or variable in `series`) · `8` timeout/cancelled.
 - No interactive prompts. stdin is only read when a command is explicitly passed `-`
   (e.g. `batch -`).
 - `--backend cpu` strictly requires a `Cpu` software adapter (llvmpipe/lavapipe) for commands
@@ -51,29 +51,31 @@ d3d-cli [--json] [--quiet] [--backend auto|vulkan|gl|dx12|cpu] [--adapter NAME|I
 
 - UGRID NetCDF: `*_net.nc` static grids, `*_map.nc` time-varying maps, `*_his.nc` station
   histories (NETCDF3_CLASSIC and NETCDF4/HDF5).
-- ASCII XYZ point/bathymetry files (`*.xyz`): `x y z` per line (whitespace, comma or
-  semicolon separated; optional `#`/`%`/`//` comments and non-numeric header; extra columns
-  ignored; malformed lines skipped). Points are auto-binned into a sparse regular grid mesh
-  (mean z per occupied cell, node z = mean of adjacent cells; grid capped at ~300k cells and
-  scaled down for small point sets). CRS is detected as EPSG:4326 when coordinates fit
-  lon/lat bounds, otherwise Unknown. XYZ is static (no CF time axis). `inspect`/`probe`/`times`/
-  `stats`/`validate`/`query`/`render`/`workspace` support `.xyz`; `animate` exits `3`.
-  `inspect` reports `container:"XYZ"` plus `xyz{points,skipped_lines,occupied_cells,grid_cols,
-  grid_rows,cell_size_x,cell_size_y,min_z,max_z,mean_z}`.
+- ASCII XYZ point clouds (`*.xyz`): `x y z` per line (whitespace, comma or semicolon
+  separated; optional `#`/`%`/`//` comments and non-numeric header; extra columns ignored;
+  malformed lines skipped). Points are kept **raw** (no binning/gridding) and rendered as GPU
+  point sprites **colored by z** through the colormap/stretch/range; clicking a point in the
+  GUI shows its index, z and coordinates. CRS is detected as EPSG:4326 when coordinates fit
+  lon/lat bounds, otherwise Unknown. XYZ is static (no CF time axis).
+  `inspect`/`probe`/`times`/`stats`/`validate`/`query`/`render`/`workspace` support `.xyz`;
+  `animate` exits `3`. `inspect` reports `container:"XYZ"`, `geometry:"points"`,
+  `counts:{points}` plus `xyz{points,skipped_lines,min_z,max_z,mean_z}`; `stats --var z|x|y`
+  reports point statistics; `query --lon/--lat` or `--points` returns the nearest raw point
+  (`nearest_point{index,x,y,z,distance}`; `--face`/`--node` exit `3`).
 - `.d3dv.json` workspaces (shared with the GUI), plus `.pli`/`.ldb`/`.geojson` overlay layers.
 
 ## Commands
 
 | Command | Purpose |
 |---|---|
-| `inspect <file> [--all-vars] --json` | Classification (Data/Aux/Index/GridMapping), counts, CRS, bbox, fill values, time axis, variables, timing.load_ms; for `*.xyz` returns `container:"XYZ"` + `xyz` binning stats |
+| `inspect <file> [--all-vars] --json` | Classification (Data/Aux/Index/GridMapping), counts, CRS, bbox, fill values, time axis, variables, timing.load_ms; for `*.xyz` returns `container:"XYZ"`, `geometry:"points"` + point stats |
 | `times <file> --json` | CF time axis + time-varying variables for `*_map.nc`, `*_his.nc` and static NetCDF; metadata-only, no GPU |
 | `stations <file> --json` | `*_his.nc` station/history metadata: CRS, CF time axis, `stations[{index,id,name,x,y}]`, station/static/model-wide variable metadata; CPU-only |
 | `series <file> --var <name> [--station <idx\|name>] [--time-range a:b] --json` | Station/static/model-wide series (or static value) + stats from a `*_his.nc` file; CPU-only |
-| `stats <file> [--var z\|area\|edge_length\|<column>] [--percentiles] --json` | count/missing/min/p5/mean/median/p90/p95/max; location node/face/edge. `--percentiles` is accepted but all percentiles are always emitted. `face_area` aliases `area`; any other name reads a 1-D numeric variable and infers location by length (else exit 3) |
-| `validate <file> [--strict] --json` | Issue kinds: `isolated_nodes`, `degenerate_faces`, `missing_node_z`, `unknown_crs`, `edge_self_loops`, `no_faces`; non-strict always exits 0 with `ok:true`; `--strict` exits 7 with `ok:false` + `report` when invalid |
-| `query <file> --lon X --lat Y` / `--face ID` / `--node ID` / `--points ...` | CPU-only spatial queries (uniform face grid + nearest-node ring search); 0-based ids; out-of-range face/node exits 7 |
-| `render <file\|workspace.d3dv.json> -o out.png [flags]` | Deterministic headless PNG render (same path as GUI), including `--time idx\|ISO` / `--var` map slices and static `.xyz` binned grids; see `render` below |
+| `stats <file> [--var z\|area\|edge_length\|<column>] [--percentiles] --json` | count/missing/min/p5/mean/median/p90/p95/max; location node/face/edge (XYZ points: `x`/`y`/`z`, location `point`). `--percentiles` is accepted but all percentiles are always emitted. `face_area` aliases `area`; any other name reads a 1-D numeric variable and infers location by length (else exit 3) |
+| `validate <file> [--strict] --json` | Issue kinds: `isolated_nodes`, `degenerate_faces`, `missing_node_z`, `unknown_crs`, `edge_self_loops`, `no_faces`; non-strict always exits 0 with `ok:true`; `--strict` exits 7 with `ok:false` + `report` when invalid. XYZ point clouds report `container:"XYZ"`, `counts:{points}` and `unknown_crs` if applicable |
+| `query <file> --lon X --lat Y` / `--face ID` / `--node ID` / `--points ...` | CPU-only spatial queries (uniform face grid + nearest-node ring search); 0-based ids; out-of-range face/node exits 7. For `.xyz`, returns the nearest raw point for `--lon/--lat` or `--points` (`--face/--node` exit 3) |
+| `render <file\|workspace.d3dv.json> -o out.png [flags]` | Deterministic headless PNG render (same path as GUI), including `--time idx\|ISO` / `--var` map slices and XYZ point clouds (raw points colored by z); see `render` below |
 | `animate <file\|workspace.d3dv.json> -o out [flags]` | Deterministic headless 2D map animation to MP4/WebM/GIF or PNG sequence; see `animate` below |
 | `workspace create\|add-layer\|set-style\|remove-layer\|list\|validate\|inspect` | Build `.d3dv.json` workspaces shared with the GUI |
 | `batch <script.json\|-> --json` | Run many ops (inspect/stats/validate/query/render; render accepts `time`/`var`) while loading each file only once; stdout is a JSON array |
@@ -259,7 +261,7 @@ Time-series response shape (`kind` is `"station"` or `"global"`):
 ### `render`
 
 ```
-d3d-cli render <grid_net.nc|*_map.nc|workspace.d3dv.json> -o out.png [--width 1280] [--height 800] \
+d3d-cli render <grid_net.nc|*_map.nc|*.xyz|workspace.d3dv.json> -o out.png [--width 1280] [--height 800] \
   [--bbox x0,y0,x1,y1] [--fit] [--layers id1,id2] [--edges auto|on|off] [--nodes auto|on|off] \
   [--colormap bathymetry|viridis|turbo|inferno|grayscale|flat] [--reverse] \
   [--range min,max | --auto-percentile 2,98] [--stretch linear|symlog|power] \
@@ -301,24 +303,34 @@ d3d-cli render <grid_net.nc|*_map.nc|workspace.d3dv.json> -o out.png [--width 12
 - Output JSON keys: `input`, `out`, `width`, `height`, `png_bytes`, `pixel_hash` (FNV-1a 64 of
   RGBA, `pixel_hash_kind: "fnv1a64"`), `adapter {name, backend, device_type}`, `stats`
   (`visible_tiles`, `total_tiles`, `uploaded_tiles`, `triangles_submitted`, `lines_submitted`,
-  `used_preview`, `drew_edges`, `drew_nodes`, `sample_count`, `gpu_bytes`, `edges_lod_hidden`,
-  `geom_uploads_since_style`), `style {colormap, range, auto_percentile, stretch, theme, layers}`,
-  `scalar` (object `{active, domain, name, units, colormap, reverse, stretch, range_min,
-  range_max}` or `null`), `time` (object above or `null`), and `timing {load_ms}` unless
-  `--no-timing`.
+  `points_submitted`, `used_preview`, `drew_edges`, `drew_nodes`, `sample_count`, `gpu_bytes`,
+  `edges_lod_hidden`, `geom_uploads_since_style`), `style {colormap, range, auto_percentile,
+  stretch, theme, layers}`, `scalar` (object `{active, domain, name, units, colormap, reverse,
+  stretch, range_min, range_max}` or `null`), `time` (object above or `null`), and
+  `timing {load_ms}` unless `--no-timing`.
+- **XYZ point clouds:** `*.xyz` (or a workspace `points` layer) renders the raw points as
+  GPU point sprites colored by `z` — the same colormap/range/stretch/reverse/colorbar/pixel
+  pipeline as grids. Output also includes `"geometry":"points"` and `"points": N`;
+  `stats.points_submitted` is the point count; `--var z` is accepted (`--var` other than `z`
+  exits `3`), `--time` exits `3`, and `--colormap flat` is rejected (exit `2`) because points
+  are always colored by value. Workspace `points` layers use `style.colormap`, range,
+  stretch, reverse, opacity, clip/show_nan_swatch and `style.point_size` (1–16 px; default
+  2.5 in the GUI, 2.0 for CLI-created workspace layers). `--save-workspace` writes a
+  one-layer workspace with `kind:"points"`, `scalar:"z"`.
 - Deterministic: same args + same backend/adapter → identical PNG bytes; cross-adapter
   comparisons should use per-pixel/perceptual tolerance.
 - `--theme` is accepted and echoed in `style.theme`; it is not applied to rendering.
 - `--save-workspace PATH` writes a one-layer `.d3dv.json` after rendering (`id:"grid"`,
   `scalar:"z"`, `source` = input path as given, overlays from CLI flags).
-- Workspace input (`.json` extension) renders the topmost visible non-polyline mesh layer
+- Workspace input (`.json` extension) renders the topmost visible mesh or points layer
   (last layer in file order), or the last matching layer when `--layers id1,id2` is given.
   The layer's style (`colormap`, `range_min`/`range_max`, `stretch`, `reverse`, `opacity`,
-  `clip`, `show_nan_swatch`) is applied; workspace overlay flags (`colorbar`, `scale_bar`,
-  `graticule`, `title`, `timestamp`) are OR'd with CLI flags. Relative `source` paths resolve
-  against the workspace file directory. No eligible layer → exit `7` (`ValidationFailed`).
-  Polyline layers (`.pli`, `.ldb`, `.geojson`) are skipped for mesh selection and are not
-  drawn by `d3d-cli render` (the GUI renders them).
+  `clip`, `show_nan_swatch`, `point_size`) is applied; workspace overlay flags (`colorbar`,
+  `scale_bar`, `graticule`, `title`, `timestamp`) are OR'd with CLI flags. Relative `source`
+  paths resolve against the workspace file directory. No eligible mesh/points layer → exit
+  `7` (`ValidationFailed`). Polyline/station layers (`.pli`, `.ldb`, `.geojson`, `stations`)
+  are skipped for selection and are not drawn by `d3d-cli render`/`animate` (the GUI renders
+  them); a points workspace renders via the point-cloud path.
 - **Scalar coloring (M3):** default scalar is node `z` with `bathymetry` colormap and smart
   p2–p98 / 0 m-anchored default range; `--range min,max` overrides, `--auto-percentile lo,hi`
   or `--stretch linear|symlog|power` tune normalization; `stats.geom_uploads_since_style`
@@ -437,6 +449,7 @@ d3d-cli --json workspace add-layer model.d3dv.json --id coast --source coast.ldb
 d3d-cli --json workspace add-layer model.d3dv.json --id geo --source basin.geojson --kind polyline --color "#4DA9FF"
 d3d-cli --json workspace set-style model.d3dv.json --id coast --color "#FF44AA"
 d3d-cli --json workspace add-layer model.d3dv.json --id stn --source FlowFM_his.nc --kind stations
+d3d-cli --json workspace add-layer model.d3dv.json --id bathy_pts --source bathymetry.xyz --kind points
 d3d-cli --json workspace list model.d3dv.json
 d3d-cli --json workspace validate model.d3dv.json
 d3d-cli --json workspace inspect model.d3dv.json
@@ -451,11 +464,14 @@ d3d-cli --json workspace remove-layer model.d3dv.json --id bathy
   reports `invalid_color`.
 
 - Kinds: `mesh_fill` (default), `mesh_edges`, `mesh_nodes`, `polyline` (alias `pli`),
-  `stations` (alias `station`); stretches: `linear`, `symlog`, `power`. `add-layer` defaults
-  `name` to `id`, `kind` to `mesh_fill`, and uses style defaults `opacity: 1.0`,
-  `edge_width: 1.0`, `point_size: 2.0`, `clip: true`, `show_nan_swatch: true`,
-  `stretch: "linear"`, `reverse: false` (colormap/range unset until `set-style`); `--hidden`
-  sets `visible: false`. Unknown kind/stretch exits `2`; duplicate/unknown layer id exits `7`.
+  `stations` (alias `station`), `points` (aliases `point`, `point_cloud`, `scatter`);
+  stretches: `linear`, `symlog`, `power`. `add-layer` defaults `name` to `id`, `kind` to
+  `mesh_fill` (auto-detected as `points` when `--source` ends in `.xyz`), and uses style
+  defaults `opacity: 1.0`, `edge_width: 1.0`, `point_size: 2.0`, `clip: true`,
+  `show_nan_swatch: true`, `stretch: "linear"`, `reverse: false` (colormap/range unset until
+  `set-style`); `.xyz` point layers default to `scalar:"z"`, `colormap:"bathymetry"`,
+  `point_size: 2.5`. `--hidden` sets `visible: false`. Unknown kind/stretch exits `2`;
+  duplicate/unknown layer id exits `7`.
 - **Vector overlays:** `polyline` layers can point at `.pli`, `.ldb` (Delft3D land boundaries)
   or `.geojson` (FeatureCollection/Feature/GeometryCollection/bare geometry with
   Point/MultiPoint/LineString/MultiLineString/Polygon/MultiPolygon; polygon outer rings are
@@ -467,8 +483,12 @@ d3d-cli --json workspace remove-layer model.d3dv.json --id bathy
   loads it as cyan station markers with names and enables the Station tab (variable list,
   series plot, time-range filter). `d3d-cli render`/`animate` skip `stations` layers for mesh
   selection and do not draw them (a workspace containing only station/polyline layers has no
-  eligible mesh layer → exit `7`). CLI `workspace validate` only checks that the source exists,
-  not that it is a valid station file.
+  eligible mesh/points layer → exit `7`). CLI `workspace validate` only checks that the source
+  exists, not that it is a valid station file.
+- **Point layers:** `points` layers reference an ASCII `.xyz` point cloud; the GUI loads the
+  raw points as z-colored sprites (click a point to see its value), and `d3d-cli render`
+  renders them (workspaces containing only point layers are valid; `animate` exits `3`).
+  `workspace inspect`/`validate`/list include the layer like any other.
 - `set-style` supports `--clip true|false` and `--show-nan-swatch true|false` in addition to
   colormap/range/stretch/reverse/opacity/edge-width/point-size/scalar; `add-layer` and
   `set-style` return the updated `layer` object including `style.clip` and

@@ -66,9 +66,12 @@ All tools return a text block containing the CLI JSON result (success or error).
 failure, `isError` is `true` and the CLI error JSON is returned. `inspect`, `stats` and
 `render` use `--no-timing` for stable output. Paths are resolved in the server's working
 directory (OpenCode starts local servers in the workspace directory by default). Static ASCII
-`.xyz` bathymetry/point files (`x y z`) are accepted by `inspect` (`container:"XYZ"` + `xyz`
-binning stats), `probe`, `times` (static), `stats`, `validate`, `query`, `render` and
-workspace layers; they are auto-binned into a sparse grid mesh (capped ~300k cells).
+`.xyz` point clouds (`x y z`) are accepted by `inspect` (`container:"XYZ"`,
+`geometry:"points"`, `counts:{points}` + `xyz` point/z stats), `probe`, `times` (static),
+`stats` (`z`/`x`/`y` point stats), `validate`, `query` (nearest raw point for `--lon/--lat`
+or `--points`), `render` and workspace `points` layers (auto-detected for `.xyz` sources).
+Points stay raw — no binning/mesh — and are rendered as GPU sprites colored by z; clicking
+a point in the GUI shows its index, z and coordinates.
 
 | Tool | Purpose / key arguments |
 |---|---|
